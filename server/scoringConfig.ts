@@ -1,0 +1,125 @@
+import type { Position } from '../src/types/fpl';
+
+export interface SeasonScoringRules {
+  season: string;
+  version: string;
+  appearanceUnder60: number;
+  appearance60Plus: number;
+  goalPoints: Record<Position, number>;
+  assistPoints: number;
+  cleanSheetPoints: Record<Position, number>;
+  savesPerPoint: number;
+  penaltySavePoints: number;
+  goalsConcededPerPenalty: Record<Position, number>;
+  penaltyMissPoints: number;
+  ownGoalPoints: number;
+  yellowCardPoints: number;
+  redCardPoints: number;
+  bonusMax: number;
+  defConThreshold: Record<Position, number>;
+  defConPoints: number;
+  squadLimits: {
+    size: number;
+    maxPerClub: number;
+    budget: number;
+    counts: Record<Position, number>;
+    legalFormations: Array<{ def: number; mid: number; fwd: number }>;
+  };
+  transferHitCost: number;
+  maxBankedFreeTransfers: number;
+}
+
+export const FPL_2026_27_RULES: SeasonScoringRules = {
+  season: '2026/27',
+  version: '2026-27.v1',
+  appearanceUnder60: 1,
+  appearance60Plus: 2,
+  goalPoints: { GKP: 10, DEF: 6, MID: 5, FWD: 4 },
+  assistPoints: 3,
+  cleanSheetPoints: { GKP: 4, DEF: 4, MID: 1, FWD: 0 },
+  savesPerPoint: 3,
+  penaltySavePoints: 5,
+  goalsConcededPerPenalty: { GKP: 2, DEF: 2, MID: 0, FWD: 0 },
+  penaltyMissPoints: -2,
+  ownGoalPoints: -2,
+  yellowCardPoints: -1,
+  redCardPoints: -3,
+  bonusMax: 3,
+  defConThreshold: { GKP: 999, DEF: 10, MID: 12, FWD: 12 },
+  defConPoints: 2,
+  squadLimits: {
+    size: 15,
+    maxPerClub: 3,
+    budget: 100.0,
+    counts: { GKP: 2, DEF: 5, MID: 5, FWD: 3 },
+    legalFormations: [
+      { def: 3, mid: 4, fwd: 3 },
+      { def: 3, mid: 5, fwd: 2 },
+      { def: 4, mid: 3, fwd: 3 },
+      { def: 4, mid: 4, fwd: 2 },
+      { def: 4, mid: 5, fwd: 1 },
+      { def: 5, mid: 3, fwd: 2 },
+      { def: 5, mid: 4, fwd: 1 },
+    ],
+  },
+  transferHitCost: 4,
+  maxBankedFreeTransfers: 5,
+};
+
+export function elementTypeToPosition(elementType: number): Position {
+  switch (elementType) {
+    case 1:
+      return 'GKP';
+    case 2:
+      return 'DEF';
+    case 3:
+      return 'MID';
+    default:
+      return 'FWD';
+  }
+}
+
+export interface MatchStatInput {
+  position: Position;
+  minutes: number;
+  goalsScored: number;
+  assists: number;
+  cleanSheet: boolean;
+  saves: number;
+  penaltiesSaved: number;
+  goalsConceded: number;
+  penaltiesMissed: number;
+  ownGoals: number;
+  yellowCards: number;
+  redCards: number;
+  bonus: number;
+  defensiveContribution: number;
+}
+
+export function calculateMatchPoints(
+  stats: MatchStatInput,
+  rules: SeasonScoringRules = FPL_2026_27_RULES,
+): number {
+  let pts = 0;
+  if (stats.minutes >= 60) pts += rules.appearance60Plus;
+  else if (stats.minutes > 0) pts += rules.appearanceUnder60;
+
+  pts += stats.goalsScored * rules.goalPoints[stats.position];
+  pts += stats.assists * rules.assistPoints;
+
+  if (stats.minutes >= 60 && stats.cleanSheet) pts += rules.cleanSheetPoints[stats.position];
+  if (stats.position === 'GKP') pts += Math.floor(stats.saves / rules.savesPerPoint);
+  pts += stats.penaltiesSaved * rules.penaltySavePoints;
+
+  const gcStep = rules.goalsConcededPerPenalty[stats.position];
+  if (gcStep > 0 && stats.goalsConceded >= gcStep) pts -= Math.floor(stats.goalsConceded / gcStep);
+
+  pts += stats.penaltiesMissed * rules.penaltyMissPoints;
+  pts += stats.ownGoals * rules.ownGoalPoints;
+  pts += stats.yellowCards * rules.yellowCardPoints;
+  pts += stats.redCards * rules.redCardPoints;
+  pts += Math.min(rules.bonusMax, Math.max(0, stats.bonus));
+
+  if (stats.defensiveContribution >= rules.defConThreshold[stats.position]) pts += rules.defConPoints;
+  return pts;
+}

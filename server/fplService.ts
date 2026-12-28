@@ -1,0 +1,1822 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  DashboardPayload,
+  LeagueStandingsResponse,
+  ManagerProfileResponse,
+  ManualPlayerOverride,
+  PlayerDetailData,
+  PlayerPrediction,
+  RecentMatchSummary,
+  SnapshotChangeItem,
+  SnapshotChangesResponse,
+  TeamStanding,
+  TimeWindow,
+  UpcomingFixture,
+  WhatIfScheduleMap,
+} from '../src/types/fpl';
+import {
+  aggregatePlayerDraws,
+  analyzeSquad,
+  buildCaptainRecommendations,
+  buildRating10,
+  clamp,
+  combinePlayerFixtureDraws,
+  computeFixtureGoalLambdas,
+  computeTeamRestStats,
+  computeTeamStrengthsPreDeadline,
+  extractPlayerFixtureFeatures,
+  isFixtureComplete,
+  normalizeClubStartProbs,
+  predictFromModel,
+  round1,
+  round2,
+  runWalkForwardBacktest,
+  scoreFixturePrediction,
+  simulateMatchFixture10k,
+  type FeatureVector,
+  type FixtureRecord,
+  type HistoricalPlayerMatch,
+  type JointCaptainDrawSet,
+  type MatchSimPlayerInput,
+  type PlayerDrawDistribution,
+  type TeamStrengths,
+} from './predictionEngine';
+import type { FplChipName } from './transferSolver';
+import { getMultiSeasonPriors, normalizePlayerName, type MultiSeasonPlayerPrior } from './historyArchive';
+import { elementTypeToPosition, FPL_2026_27_RULES } from './scoringConfig';
+
+const FPL_BASE = 'https://fantasy.premierleague.com/api';
+const UA_HEADER = {
+  'User-Agent': 'PitchMetric-FPL/1.0 (+analytics-client)',
+  Accept: 'application/json',
+};
+
+interface FplRawBundle {
+  fetchedAt: number;
+  bootstrap: any;
+  fixtures: any[];
+  allMatches: HistoricalPlayerMatch[];
+  latestGW: number;
+  completedGW: number;
+  nextGW: number;
+  isLiveGWInProgress: boolean;
+  activeEventName: string;
+  nextGWDeadline: string | null;
+  liveGWNumber: number;
+  liveFixturesFinished: number;
+  liveFixturesInPlay: number;
+  liveFixturesUpcoming: number;
+  liveFixturesTotal: number;
+  liveActivePlayers: number;
+  postponedFixturesCount: number;
+}
+
+const RAW_TTL_MS = 120_000;
+const RAW_LIVE_TTL_MS = 25_000;
+const DASH_TTL_MS = 90_000;
+const DASH_LIVE_TTL_MS = 25_000;
+
+let rawBundleCache: FplRawBundle | null = null;
+const dashboardCache = new Map<TimeWindow, { payload: DashboardPayload; expiresAt: number }>();
+const jointDrawsCache = new Map<TimeWindow, Map<number, JointCaptainDrawSet>>();
+const playerDetailCache = new Map<number, { data: PlayerDetailData; expiresAt: number }>();
+
+async function fetchFplJson<T = any>(path: string, noStore = false): Promise<T> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 14_000);
+  try {
+    const res = await fetch(`${FPL_BASE}${path}`, {
+      headers: noStore
+        ? { ...UA_HEADER, 'Cache-Control': 'no-cache, no-store', Pragma: 'no-cache' }
+        : UA_HEADER,
+      cache: noStore ? 'no-store' : 'default',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`FPL API returned ${res.status} for ${path}`);
+    }
+    return (await res.json()) as T;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export interface GameweekProgress {
+  completedGW: number;
+  latestGW: number;
+  nextGW: number;
+  isLiveGWInProgress: boolean;
+  liveGWNumber: number;
+  liveFixturesFinished: number;
+  liveFixturesInPlay: number;
+  liveFixturesUpcoming: number;
+  liveFixturesTotal: number;
+  activeEventName: string;
+  nextGWDeadline: string | null;
+  postponedFixturesCount: number;
+}
+
+export function deriveGameweekProgress(events: any[], fixtures: any[]): GameweekProgress {
+  const finishedEvents = events.filter((e) => Boolean(e.finished));
+  const rawCompletedGW = finishedEvents.length > 0 ? Math.max(...finishedEvents.map((e) => Number(e.id))) : 0;
+  const currentEv = events.find((e) => Boolean(e.is_current)) ?? null;
+  const nextEv = events.find((e) => Boolean(e.is_next)) ?? null;
+  const latestGW = currentEv ? Number(currentEv.id) : rawCompletedGW;
+
+  const currentFixtures = currentEv
+    ? fixtures.filter((f) => Number(f.event) === Number(currentEv.id))
+    : [];
+  // FPL sets finished_provisional=true at full-time and only flips finished=true after bonus/lockdown
+  const currentFinished = currentFixtures.filter(
+    (f) => Boolean(f.finished) || Boolean(f.finished_provisional),
+  ).length;
+  const currentInPlay = currentFixtures.filter(
+    (f) => Boolean(f.started) && !Boolean(f.finished) && !Boolean(f.finished_provisional),
+  ).length;
+  const currentTotal = currentFixtures.length;
+  const currentUpcoming = Math.max(0, currentTotal - currentFinished - currentInPlay);
+
+  // If every scheduled fixture in the current GW has been played (e.g. 10/10 FT), finalize the GW immediately
+  const allCurrentFixturesPlayed = Boolean(
+    currentEv &&
+      currentTotal > 0 &&
+      currentFinished === currentTotal &&
+      currentInPlay === 0 &&
+      currentUpcoming === 0,
+  );
+
+  const isLiveGWInProgress = Boolean(currentEv && !currentEv.finished && !allCurrentFixturesPlayed);
+  const completedGW =
+    currentEv && (Boolean(currentEv.finished) || allCurrentFixturesPlayed)
+      ? Math.max(rawCompletedGW, Number(currentEv.id))
+      : rawCompletedGW;
+  const nextGW = nextEv ? Number(nextEv.id) : Math.min(38, completedGW + 1);
+  const activeEventName = currentEv?.name ?? (nextEv ? nextEv.name : `Gameweek ${latestGW}`);
+  const nextGWDeadline = nextEv?.deadline_time ?? null;
+
+  const liveGWNumber = isLiveGWInProgress ? latestGW : completedGW;
+  const liveFixtures =
+    currentEv && liveGWNumber === Number(currentEv.id)
+      ? currentFixtures
+      : fixtures.filter((f) => Number(f.event) === liveGWNumber);
+  const liveFixturesFinished = liveFixtures.filter(
+    (f) => Boolean(f.finished) || Boolean(f.finished_provisional),
+  ).length;
+  const liveFixturesInPlay = liveFixtures.filter(
+    (f) => Boolean(f.started) && !Boolean(f.finished) && !Boolean(f.finished_provisional),
+  ).length;
+  const liveFixturesTotal = liveFixtures.length;
+  const liveFixturesUpcoming = Math.max(0, liveFixturesTotal - liveFixturesFinished - liveFixturesInPlay);
+  const postponedFixturesCount = fixtures.filter((f) => f.event === null).length;
+
+  return {
+    completedGW,
+    latestGW,
+    nextGW,
+    isLiveGWInProgress,
+    liveGWNumber,
+    liveFixturesFinished,
+    liveFixturesInPlay,
+    liveFixturesUpcoming,
+    liveFixturesTotal,
+    activeEventName,
+    nextGWDeadline,
+    postponedFixturesCount,
+  };
+}
+
+async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
+  const activeRawTtl = rawBundleCache?.isLiveGWInProgress ? RAW_LIVE_TTL_MS : RAW_TTL_MS;
+  if (!forceRefresh && rawBundleCache && Date.now() - rawBundleCache.fetchedAt < activeRawTtl) {
+    return rawBundleCache;
+  }
+
+  const [bootstrap, fixtures] = await Promise.all([
+    fetchFplJson<any>('/bootstrap-static/', forceRefresh),
+    fetchFplJson<any[]>('/fixtures/', forceRefresh),
+  ]);
+
+  const events: any[] = Array.isArray(bootstrap.events) ? bootstrap.events : [];
+  const {
+    completedGW,
+    latestGW,
+    nextGW,
+    isLiveGWInProgress,
+    liveGWNumber,
+    liveFixturesFinished,
+    liveFixturesInPlay,
+    liveFixturesUpcoming,
+    liveFixturesTotal,
+    activeEventName,
+    nextGWDeadline,
+    postponedFixturesCount,
+  } = deriveGameweekProgress(events, fixtures);
+
+  // Map element metadata and fixture metadata
+  const elMeta = new Map<number, { teamId: number; position: ReturnType<typeof elementTypeToPosition> }>();
+  for (const el of bootstrap.elements ?? []) {
+    elMeta.set(Number(el.id), {
+      teamId: Number(el.team),
+      position: elementTypeToPosition(Number(el.element_type)),
+    });
+  }
+
+  const fixtureById = new Map<number, any>();
+  for (const f of fixtures) {
+    fixtureById.set(Number(f.id), f);
+  }
+
+  // Fetch per-GW live stats in parallel batches (only ~17 fast requests!)
+  const maxFetchGW = Math.max(1, latestGW);
+  const gwNumbers: number[] = [];
+  for (let gw = 1; gw <= maxFetchGW; gw++) gwNumbers.push(gw);
+
+  const gwResponses = await Promise.allSettled(
+    gwNumbers.map((gw) => fetchFplJson<any>(`/event/${gw}/live/`, forceRefresh).then((data) => ({ gw, data }))),
+  );
+
+  const allMatches: HistoricalPlayerMatch[] = [];
+  for (const settled of gwResponses) {
+    if (settled.status !== 'fulfilled') continue;
+    const { gw, data } = settled.value;
+    const els: any[] = Array.isArray(data?.elements) ? data.elements : [];
+
+    for (const entry of els) {
+      const playerId = Number(entry.id);
+      const meta = elMeta.get(playerId);
+      if (!meta) continue;
+      const st = entry.stats ?? {};
+      const explainArr: any[] = Array.isArray(entry.explain) ? entry.explain : [];
+
+      if (explainArr.length === 0) continue;
+      // Match first fixture in explain for team opponent/kickoff (handle DGWs per fixture below)
+      for (const exp of explainArr) {
+        const fx = fixtureById.get(Number(exp.fixture));
+        if (!fx) continue;
+        // Skip fixtures that have not started yet
+        if (!fx.started && !fx.finished && !fx.finished_provisional && Number(st.minutes ?? 0) === 0) continue;
+        const wasHome = Number(fx.team_h) === meta.teamId;
+        const opponentId = wasHome ? Number(fx.team_a) : Number(fx.team_h);
+        const scale = explainArr.length > 1 ? 1 / explainArr.length : 1;
+
+        allMatches.push({
+          playerId,
+          teamId: meta.teamId,
+          opponentId,
+          position: meta.position,
+          event: gw,
+          wasHome,
+          minutes: Math.round(Number(st.minutes ?? 0) * scale),
+          starts: Number(st.starts ?? 0) > 0 ? 1 : 0,
+          totalPoints: Number(st.total_points ?? 0) * scale,
+          goalsScored: Number(st.goals_scored ?? 0) * scale,
+          assists: Number(st.assists ?? 0) * scale,
+          cleanSheets: Number(st.clean_sheets ?? 0) > 0 ? 1 : 0,
+          goalsConceded: Number(st.goals_conceded ?? 0) * scale,
+          saves: Number(st.saves ?? 0) * scale,
+          yellowCards: Number(st.yellow_cards ?? 0) * scale,
+          redCards: Number(st.red_cards ?? 0) * scale,
+          bonus: Number(st.bonus ?? 0) * scale,
+          bps: Number(st.bps ?? 0) * scale,
+          creativity: Number(st.creativity ?? 0) * scale,
+          threat: Number(st.threat ?? 0) * scale,
+          influence: Number(st.influence ?? 0) * scale,
+          defCon: Number(st.defensive_contribution ?? 0) * scale,
+          xG: Number(st.expected_goals ?? 0) * scale,
+          xA: Number(st.expected_assists ?? 0) * scale,
+          xGC: Number(st.expected_goals_conceded ?? 0) * scale,
+          kickoffTime: fx.kickoff_time ?? null,
+        });
+      }
+    }
+  }
+
+  const liveActivePlayerIds = new Set<number>();
+  for (const m of allMatches) {
+    if (m.event === liveGWNumber && m.minutes > 0) liveActivePlayerIds.add(m.playerId);
+  }
+
+  rawBundleCache = {
+    fetchedAt: Date.now(),
+    bootstrap,
+    fixtures,
+    allMatches,
+    latestGW,
+    completedGW,
+    nextGW,
+    isLiveGWInProgress,
+    activeEventName,
+    nextGWDeadline,
+    liveGWNumber,
+    liveFixturesFinished,
+    liveFixturesInPlay,
+    liveFixturesUpcoming,
+    liveFixturesTotal,
+    liveActivePlayers: liveActivePlayerIds.size,
+    postponedFixturesCount,
+  };
+  return rawBundleCache;
+}
+
+function buildFixtureRecords(rawFixtures: any[]): FixtureRecord[] {
+  return rawFixtures.map((f) => ({
+    id: Number(f.id),
+    event: f.event !== null && f.event !== undefined ? Number(f.event) : null,
+    teamH: Number(f.team_h),
+    teamA: Number(f.team_a),
+    teamHScore: f.team_h_score !== null ? Number(f.team_h_score) : null,
+    teamAScore: f.team_a_score !== null ? Number(f.team_a_score) : null,
+    teamHDifficulty: Number(f.team_h_difficulty ?? 3),
+    teamADifficulty: Number(f.team_a_difficulty ?? 3),
+    finished: Boolean(f.finished),
+    finishedProvisional: Boolean(f.finished_provisional),
+    started: Boolean(f.started),
+    minutes: Number(f.minutes ?? 0),
+    kickoffTime: f.kickoff_time ?? null,
+  }));
+}
+
+function getTeamUpcomingFixtures(
+  fixtures: FixtureRecord[],
+  teamId: number,
+  fromGW: number,
+  teamShortById: Map<number, string>,
+  limit = 6,
+): UpcomingFixture[] {
+  return fixtures
+    .filter(
+      (f) =>
+        (f.teamH === teamId || f.teamA === teamId) &&
+        f.event !== null &&
+        f.event >= fromGW &&
+        !isFixtureComplete(f),
+    )
+    .sort((a, b) => (a.event ?? 99) - (b.event ?? 99))
+    .slice(0, limit)
+    .map((f) => {
+      const isHome = f.teamH === teamId;
+      const oppId = isHome ? f.teamA : f.teamH;
+      return {
+        event: f.event ?? 0,
+        opponentId: oppId,
+        opponentShort: teamShortById.get(oppId) ?? 'TBD',
+        isHome,
+        fdr: isHome ? f.teamHDifficulty : f.teamADifficulty,
+        kickoffTime: f.kickoffTime,
+      };
+    });
+}
+
+export function deriveAvailabilityFactor(el: any): { chance: number; factor: number } {
+  const status = String(el?.status ?? 'a');
+  const rawChance = el?.chance_of_playing_next_round;
+  const hasChance =
+    rawChance !== null &&
+    rawChance !== undefined &&
+    String(rawChance).trim() !== '' &&
+    Number.isFinite(Number(rawChance));
+  if (status === 'i' || status === 's' || status === 'u' || status === 'n') {
+    const chance = hasChance ? clamp(Number(rawChance), 0, 100) : 0;
+    return { chance, factor: chance <= 0 ? 0 : chance / 100 };
+  }
+  if (hasChance) {
+    const chance = clamp(Number(rawChance), 0, 100);
+    return { chance, factor: chance / 100 };
+  }
+  if (status === 'd') {
+    // Conservative fallback when FPL marks a player doubtful ('d') without a numeric percentage
+    return { chance: 50, factor: 0.5 };
+  }
+  return { chance: 100, factor: 1.0 };
+}
+
+const MONTH_INDEX: Record<string, number> = {
+  jan: 0, january: 0,
+  feb: 1, february: 1,
+  mar: 2, march: 2,
+  apr: 3, april: 3,
+  may: 4, may_: 4,
+  jun: 5, june: 5,
+  jul: 6, july: 6,
+  aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9,
+  nov: 10, november: 10,
+  dec: 11, december: 11,
+};
+
+function parseFplReturnDateMs(dayStr: string, monthStr: string, anchorMs: number): number | null {
+  const day = Number(dayStr);
+  const mon = MONTH_INDEX[monthStr.toLowerCase()];
+  if (!Number.isFinite(day) || day < 1 || day > 31 || mon === undefined) return null;
+  const anchorYear = new Date(anchorMs).getUTCFullYear();
+  // Pick year in [anchorYear - 1, anchorYear + 1] closest to anchorMs (handles Dec -> Jan wrap cleanly)
+  let bestMs = Date.UTC(anchorYear, mon, day, 12, 0, 0);
+  let bestDist = Math.abs(bestMs - anchorMs);
+  for (const yr of [anchorYear - 1, anchorYear + 1]) {
+    const cand = Date.UTC(yr, mon, day, 12, 0, 0);
+    const dist = Math.abs(cand - anchorMs);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestMs = cand;
+    }
+  }
+  return bestMs;
+}
+
+/**
+ * Multi-GW availability factor parser using FPL status + structured `news` return dates:
+ * distinguishes 1-match suspensions, explicit "Expected back DD Mon" / "Suspended until DD Mon",
+ * long-term "Unknown return date", and unavailable/loaned players ('u') against each fixture kickoff.
+ */
+export function deriveHorizonAvailabilityFactor(
+  el: any,
+  baseAvailFactor: number,
+  targetKickoffIso: string | null,
+  offset: number,
+  referenceIso?: string | null,
+): number {
+  if (offset <= 0) return clamp(baseAvailFactor, 0, 1);
+  if (baseAvailFactor >= 0.99) return 1.0;
+
+  const status = String(el?.status ?? 'a');
+  if (status === 'u') return 0; // Left club / loaned out / permanently unavailable
+
+  const news = String(el?.news ?? '').trim();
+  if (/unknown return date/i.test(news)) {
+    return offset <= 2 ? 0.05 : round2(clamp(0.05 + (offset - 2) * 0.12, 0.05, 0.45));
+  }
+
+  const dateMatch = news.match(/(expected back|suspended until)\s+(\d{1,2})\s+([A-Za-z]{3,9})/i);
+  if (dateMatch && targetKickoffIso) {
+    const targetMs = Date.parse(targetKickoffIso);
+    const anchorMs = referenceIso ? Date.parse(referenceIso) : targetMs;
+    if (Number.isFinite(targetMs) && Number.isFinite(anchorMs)) {
+      const returnMs = parseFplReturnDateMs(dateMatch[2], dateMatch[3], anchorMs);
+      if (returnMs !== null) {
+        const isSuspension = dateMatch[1].toLowerCase().startsWith('suspended');
+        if (isSuspension) {
+          return targetMs < returnMs - 12 * 3_600_000 ? 0 : 1.0;
+        }
+        if (targetMs < returnMs - 24 * 3_600_000) return 0.05;
+        if (targetMs < returnMs + 6 * 86_400_000) return 0.75;
+        return 0.95;
+      }
+    }
+  }
+
+  if (status === 's') {
+    if (/3\s*match|red card|violent/i.test(news)) {
+      return offset < 3 ? 0 : 1.0;
+    }
+    return offset === 1 ? 0.9 : 1.0;
+  }
+
+  return baseAvailFactor === 0
+    ? round2(Math.min(0.65, offset * 0.14))
+    : round2(Math.min(1.0, baseAvailFactor + offset * 0.18));
+}
+
+/**
+ * Exact official FPL selling-price formula (in £0.1m ticks):
+ * if current price <= purchase price, sell at current price;
+ * if current price > purchase price, keep half the rise floored to the nearest £0.1m.
+ */
+export function reconstructSellingPrice(nowPrice: number, purchasePrice: number): number {
+  const nowTenths = Math.round(nowPrice * 10);
+  const buyTenths = Math.round(purchasePrice * 10);
+  if (nowTenths <= buyTenths) return round1(nowTenths / 10);
+  const profitTenths = nowTenths - buyTenths;
+  return round1((buyTenths + Math.floor(profitTenths / 2)) / 10);
+}
+
+/**
+ * Derives remaining available chips for the current half-season (GW1-19 vs GW20-38).
+ */
+export function deriveAvailableChips(
+  chipsUsed: Array<{ name?: string; event?: number }>,
+  nextGW: number,
+): FplChipName[] {
+  const isSecondHalf = nextGW >= 20;
+  const usedInCurrentHalf = new Set(
+    chipsUsed
+      .filter((c) => {
+        const ev = Number(c?.event ?? 0);
+        if (!Number.isFinite(ev) || ev <= 0) return !isSecondHalf;
+        return isSecondHalf ? ev >= 20 : ev <= 19;
+      })
+      .map((c) => String(c?.name ?? '')),
+  );
+  const allChips: FplChipName[] = ['wildcard', 'freehit', 'bboost', 'tcaptain'];
+  return allChips.filter((c) => !usedInCurrentHalf.has(c));
+}
+
+function formatSetPieceRoles(el: any): { roles: string[]; primary: string | null } {
+  const roles: string[] = [];
+  if (el.penalties_order === 1) roles.push('Pens #1');
+  else if (el.penalties_order === 2) roles.push('Pens #2');
+  if (el.corners_and_indirect_freekicks_order === 1) roles.push('Corners #1');
+  if (el.direct_freekicks_order === 1) roles.push('DFK #1');
+  return { roles, primary: roles[0] ?? null };
+}
+
+export async function getDashboardPayload(
+  window: TimeWindow = 'recent_5',
+  retrain = false,
+): Promise<DashboardPayload> {
+  if (retrain) {
+    dashboardCache.clear();
+    jointDrawsCache.clear();
+    playerDetailCache.clear();
+  } else {
+    const cached = dashboardCache.get(window);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.payload;
+    }
+  }
+
+  const [bundle, archive] = await Promise.all([
+    getRawBundle(retrain),
+    getMultiSeasonPriors(false),
+  ]);
+  const { bootstrap, allMatches } = bundle;
+  const fixtureRecords = buildFixtureRecords(bundle.fixtures);
+  const teamsRaw: any[] = Array.isArray(bootstrap.teams) ? bootstrap.teams : [];
+  const elementsRaw: any[] = Array.isArray(bootstrap.elements) ? bootstrap.elements : [];
+
+  const teamShortById = new Map<number, string>();
+  const teamNameById = new Map<number, string>();
+  const priorSeasonTeamStrengthsByTeamId = new Map<number, TeamStrengths>();
+  const teamIds: number[] = [];
+  for (const t of teamsRaw) {
+    const id = Number(t.id);
+    const code = Number(t.code ?? 0);
+    teamIds.push(id);
+    teamShortById.set(id, String(t.short_name));
+    teamNameById.set(id, String(t.name));
+    if (code > 0 && archive.priorSeasonTeamStrengthsByCode?.has(code)) {
+      priorSeasonTeamStrengthsByTeamId.set(id, archive.priorSeasonTeamStrengthsByCode.get(code)!);
+    }
+  }
+
+  const playerNames = new Map<number, string>();
+  const multiSeasonPriorsByPlayerId = new Map<number, MultiSeasonPlayerPrior>();
+  const matchMethodByPlayerId = new Map<number, 'code' | 'name' | 'none'>();
+  let codeMatchedPlayers = 0;
+  let nameFallbackPlayers = 0;
+  let unmatchedPlayers = 0;
+  for (const el of elementsRaw) {
+    const id = Number(el.id);
+    const code = Number(el.code ?? 0);
+    playerNames.set(id, String(el.web_name));
+    const codeMatch = code > 0 ? archive.priorsByCode.get(code) : undefined;
+    if (codeMatch) {
+      multiSeasonPriorsByPlayerId.set(id, codeMatch);
+      matchMethodByPlayerId.set(id, 'code');
+      codeMatchedPlayers++;
+    } else {
+      const normFull = normalizePlayerName(`${el.first_name ?? ''} ${el.second_name ?? ''}`);
+      const nameMatch = archive.priorsByName.get(normFull);
+      if (nameMatch) {
+        multiSeasonPriorsByPlayerId.set(id, nameMatch);
+        matchMethodByPlayerId.set(id, 'name');
+        nameFallbackPlayers++;
+      } else {
+        matchMethodByPlayerId.set(id, 'none');
+        unmatchedPlayers++;
+      }
+    }
+  }
+
+  // Run honest leak-free walk-forward backtest on all completed GW data (v5 pure physics primary)
+  const evalLatestGW = bundle.isLiveGWInProgress ? bundle.completedGW : bundle.latestGW;
+  const wf = runWalkForwardBacktest({
+    allMatches,
+    fixtures: fixtureRecords,
+    playerNames,
+    teamIds,
+    latestGW: Math.max(4, evalLatestGW),
+    isLiveGWInProgress: bundle.isLiveGWInProgress,
+    window,
+    multiSeasonPriorsByPlayerId,
+    defConDispersions: archive.defConDispersions,
+    priorSeasonTeamStrengths: priorSeasonTeamStrengthsByTeamId,
+  });
+
+  // Compute current pre-nextGW team strengths with prior-season carryover & 50% xG/xGC blend (100% parity with walk-forward)
+  const liveStrengths = computeTeamStrengthsPreDeadline(
+    fixtureRecords,
+    bundle.nextGW,
+    teamIds,
+    wf.models.MID.decay,
+    priorSeasonTeamStrengthsByTeamId,
+    allMatches,
+    0.5,
+  );
+
+  // Build real Premier League team standings from actual finished fixtures + player xG/xGC totals
+  const teamXGMap = new Map<number, number>();
+  const teamXGCMap = new Map<number, number>();
+  for (const m of allMatches) {
+    teamXGMap.set(m.teamId, (teamXGMap.get(m.teamId) ?? 0) + m.xG);
+  }
+  // Use max player xGC per fixture per team to approximate team xGC accurately
+  const matchTeamXGC = new Map<string, number>();
+  for (const m of allMatches) {
+    const key = `${m.event}-${m.teamId}`;
+    const cur = matchTeamXGC.get(key) ?? 0;
+    if (m.xGC > cur) matchTeamXGC.set(key, m.xGC);
+  }
+  for (const [k, v] of matchTeamXGC.entries()) {
+    const tId = Number(k.split('-')[1]);
+    teamXGCMap.set(tId, (teamXGCMap.get(tId) ?? 0) + v);
+  }
+
+  const teamStatsMap = new Map<
+    number,
+    { p: number; w: number; d: number; l: number; gf: number; ga: number; cs: number; pts: number }
+  >();
+  for (const id of teamIds) {
+    teamStatsMap.set(id, { p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, cs: 0, pts: 0 });
+  }
+  for (const fx of fixtureRecords) {
+    if (!isFixtureComplete(fx) || fx.teamHScore === null || fx.teamAScore === null) continue;
+    const h = teamStatsMap.get(fx.teamH);
+    const a = teamStatsMap.get(fx.teamA);
+    if (!h || !a) continue;
+    h.p++;
+    a.p++;
+    h.gf += fx.teamHScore;
+    h.ga += fx.teamAScore;
+    a.gf += fx.teamAScore;
+    a.ga += fx.teamHScore;
+    if (fx.teamAScore === 0) h.cs++;
+    if (fx.teamHScore === 0) a.cs++;
+    if (fx.teamHScore > fx.teamAScore) {
+      h.w++;
+      h.pts += 3;
+      a.l++;
+    } else if (fx.teamHScore < fx.teamAScore) {
+      a.w++;
+      a.pts += 3;
+      h.l++;
+    } else {
+      h.d++;
+      a.d++;
+      h.pts += 1;
+      a.pts += 1;
+    }
+  }
+
+  const teams: TeamStanding[] = teamsRaw
+    .map((t) => {
+      const id = Number(t.id);
+      const st = teamStatsMap.get(id) ?? { p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, cs: 0, pts: 0 };
+      const str = liveStrengths.get(id) ?? {
+        attackHome: 1,
+        attackAway: 1,
+        defenceHome: 1,
+        defenceAway: 1,
+        leagueAvgGoals: 1.38,
+      };
+      const upcoming = getTeamUpcomingFixtures(fixtureRecords, id, bundle.nextGW, teamShortById, 5);
+      const restStats = computeTeamRestStats(
+        fixtureRecords,
+        id,
+        upcoming[0]?.kickoffTime ?? bundle.nextGWDeadline,
+        bundle.nextGW,
+      );
+
+      // Recent completed PL matches (including provisional full-time results during live GW)
+      const recentMatches: RecentMatchSummary[] = fixtureRecords
+        .filter((f) => isFixtureComplete(f) && (f.teamH === id || f.teamA === id) && f.kickoffTime)
+        .sort((a, b) => new Date(b.kickoffTime!).getTime() - new Date(a.kickoffTime!).getTime())
+        .slice(0, 4)
+        .map((f) => {
+          const isHome = f.teamH === id;
+          const oppId = isHome ? f.teamA : f.teamH;
+          const ownScore = isHome ? f.teamHScore ?? 0 : f.teamAScore ?? 0;
+          const oppScore = isHome ? f.teamAScore ?? 0 : f.teamHScore ?? 0;
+          const dateStr = new Date(f.kickoffTime!).toLocaleDateString('en-GB', {
+            day: 'numeric',
+            month: 'short',
+          });
+          return {
+            competition: 'PL',
+            opponentShort: teamShortById.get(oppId) ?? 'OPP',
+            isHome,
+            date: dateStr,
+            isCup: false,
+            result: `${ownScore}-${oppScore}`,
+          };
+        });
+
+      return {
+        id,
+        name: String(t.name),
+        shortName: String(t.short_name),
+        position: 0,
+        played: st.p,
+        wins: st.w,
+        draws: st.d,
+        losses: st.l,
+        gf: st.gf,
+        ga: st.ga,
+        cs: st.cs,
+        points: st.pts,
+        xG: round1(teamXGMap.get(id) ?? 0),
+        xGC: round1(teamXGCMap.get(id) ?? 0),
+        attackMult: round2((str.attackHome + str.attackAway) / 2),
+        defenceMult: round2(2 - (str.defenceHome + str.defenceAway) / 2), // >1 means stronger defense
+        teamFitnessScore: restStats.fitnessScore,
+        restDaysNext: restStats.restDays,
+        matchesLast7Days: restStats.matchesLast7Days,
+        matchesLast14Days: restStats.matchesLast14Days,
+        recentAllCompMatches: recentMatches,
+        nextFixtures: upcoming.slice(0, 3),
+      };
+    })
+    .sort((a, b) => b.points - a.points || b.gf - b.ga - (a.gf - a.ga) || b.gf - a.gf);
+
+  teams.forEach((t, idx) => {
+    t.position = idx + 1;
+  });
+
+  const teamFitnessById = new Map<number, number>(teams.map((t) => [t.id, t.teamFitnessScore]));
+
+  // Index player history for fast feature generation
+  const matchesByPlayer = new Map<number, HistoricalPlayerMatch[]>();
+  for (const m of allMatches) {
+    const arr = matchesByPlayer.get(m.playerId);
+    if (arr) arr.push(m);
+    else matchesByPlayer.set(m.playerId, [m]);
+  }
+
+  // Stage 1: Compute per-fixture inputs and simulate every nextGW fixture ONCE at match level (10,000 linked draws)
+  const nextGwFixtureRecords = fixtureRecords.filter(
+    (f) => f.event === bundle.nextGW && !isFixtureComplete(f),
+  );
+  const perPlayerUpcomingMap = new Map<number, UpcomingFixture[]>();
+  const perPlayerBaseFv = new Map<number, ReturnType<typeof extractPlayerFixtureFeatures>>();
+  const perPlayerAnalytical = new Map<number, {
+    nextGwXPts: number;
+    fiveGwXPts: number;
+    horizonGwXPts: number[];
+    breakdown: PlayerPrediction['breakdown'];
+    avail: { chance: number; factor: number };
+    setPieces: { roles: string[]; primary: string | null };
+    matchMethod: 'code' | 'name' | 'none';
+    msPrior: MultiSeasonPlayerPrior | null;
+    prior: HistoricalPlayerMatch[];
+  }>();
+  const simInputsByTeam = new Map<string, MatchSimPlayerInput[]>(); // key: `${fixtureId}:${teamId}`
+  const fixtureIdByMatchKey = new Map<string, number>();
+  for (const fx of nextGwFixtureRecords) {
+    fixtureIdByMatchKey.set(`${fx.event}-${fx.teamH}-${fx.teamA}`, fx.id);
+    simInputsByTeam.set(`${fx.id}:${fx.teamH}`, []);
+    simInputsByTeam.set(`${fx.id}:${fx.teamA}`, []);
+  }
+
+  const teamRestCache = new Map<string, ReturnType<typeof computeTeamRestStats>>();
+
+  interface PendingPlayerNext {
+    el: any;
+    id: number;
+    teamId: number;
+    position: ReturnType<typeof elementTypeToPosition>;
+    avail: { chance: number; factor: number };
+    setPieces: { roles: string[]; primary: string | null };
+    prior: HistoricalPlayerMatch[];
+    upcomingAll: UpcomingFixture[];
+    isBlankNext: boolean;
+    msPrior: MultiSeasonPlayerPrior | null;
+    matchMethod: 'code' | 'name' | 'none';
+    nextFxEntries: Array<{ fx: UpcomingFixture; fxId: number | undefined; fv: FeatureVector }>;
+    baseFv: FeatureVector;
+  }
+
+  // Pass A: Build raw feature vectors for every player's nextGW fixture(s) and group by (fixtureId, teamId)
+  const pendingPlayers: PendingPlayerNext[] = [];
+  const clubFxNormGroups = new Map<string, Array<{ position: ReturnType<typeof elementTypeToPosition>; fv: FeatureVector }>>();
+
+  for (const el of elementsRaw) {
+    const id = Number(el.id);
+    const teamId = Number(el.team);
+    const position = elementTypeToPosition(Number(el.element_type));
+    const avail = deriveAvailabilityFactor(el);
+    const setPieces = formatSetPieceRoles(el);
+    const prior = matchesByPlayer.get(id) ?? [];
+
+    const upcomingAll = getTeamUpcomingFixtures(fixtureRecords, teamId, bundle.nextGW, teamShortById, 10);
+    perPlayerUpcomingMap.set(id, upcomingAll);
+    const nextGwFixtures = upcomingAll.filter((f) => f.event === bundle.nextGW);
+    const isBlankNext = nextGwFixtures.length === 0;
+    const msPrior = multiSeasonPriorsByPlayerId.get(id) ?? null;
+    const matchMethod = matchMethodByPlayerId.get(id) ?? 'none';
+
+    const nextFxEntries: Array<{ fx: UpcomingFixture; fxId: number | undefined; fv: FeatureVector }> = [];
+    let baseFv: FeatureVector;
+
+    if (!isBlankNext) {
+      for (const fx of nextGwFixtures) {
+        const fv = extractPlayerFixtureFeatures({
+          playerId: id, teamId, position, opponentId: fx.opponentId, wasHome: fx.isHome,
+          cutoffEvent: bundle.nextGW, targetKickoffTime: fx.kickoffTime, priorMatches: prior,
+          teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: avail.factor,
+          multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
+          physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+        });
+        const homeId = fx.isHome ? teamId : fx.opponentId;
+        const awayId = fx.isHome ? fx.opponentId : teamId;
+        const fxId = fixtureIdByMatchKey.get(`${fx.event}-${homeId}-${awayId}`);
+        nextFxEntries.push({ fx, fxId, fv });
+
+        const hasRecentMinutes = prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
+        if (hasRecentMinutes) {
+          const normKey = `${fxId ?? `${fx.event}:${fx.opponentId}:${fx.isHome ? 1 : 0}`}:${teamId}`;
+          const grp = clubFxNormGroups.get(normKey);
+          if (grp) grp.push({ position, fv });
+          else clubFxNormGroups.set(normKey, [{ position, fv }]);
+        }
+      }
+      baseFv = nextFxEntries[0].fv;
+    } else {
+      const fallbackFixture = upcomingAll[0] ?? null;
+      baseFv = fallbackFixture
+        ? extractPlayerFixtureFeatures({
+            playerId: id, teamId, position, opponentId: fallbackFixture.opponentId, wasHome: fallbackFixture.isHome,
+            cutoffEvent: bundle.nextGW, targetKickoffTime: fallbackFixture.kickoffTime, priorMatches: prior,
+            teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: avail.factor,
+            multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
+            physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+          })
+        : extractPlayerFixtureFeatures({
+            playerId: id, teamId, position, opponentId: teamId, wasHome: true,
+            cutoffEvent: bundle.nextGW, targetKickoffTime: null, priorMatches: prior,
+            teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: 0,
+            multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
+            physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+          });
+    }
+
+    pendingPlayers.push({
+      el, id, teamId, position, avail, setPieces, prior, upcomingAll, isBlankNext, msPrior, matchMethod, nextFxEntries, baseFv,
+    });
+  }
+
+  // Pass B: Apply shared club-level pStart normalization per (fixture, club) — exact parity with walk-forward backtests
+  for (const clubEntries of clubFxNormGroups.values()) {
+    normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
+  }
+
+  // Pass C: Score normalized nextGW projections, populate 10k match-sim inputs, and project 6-GW horizon
+  const refIso = bundle.nextGWDeadline ?? new Date(bundle.fetchedAt).toISOString();
+  for (const item of pendingPlayers) {
+    const { el, id, teamId, position, avail, setPieces, prior, upcomingAll, isBlankNext, msPrior, matchMethod, nextFxEntries, baseFv } = item;
+    const model = wf.models[position];
+    perPlayerBaseFv.set(id, baseFv);
+
+    let nextGwXPts = 0;
+    const combinedBreakdown = {
+      appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0,
+    };
+
+    if (!isBlankNext) {
+      for (const { fxId, fv } of nextFxEntries) {
+        const pred = scoreFixturePrediction(model, fv);
+        nextGwXPts += pred.expectedPoints;
+        combinedBreakdown.appearance += pred.breakdown.appearance;
+        combinedBreakdown.xG += pred.breakdown.xG;
+        combinedBreakdown.xA += pred.breakdown.xA;
+        combinedBreakdown.xCS += pred.breakdown.xCS;
+        combinedBreakdown.defCon += pred.breakdown.defCon;
+        combinedBreakdown.bonusSaves += pred.breakdown.bonusSaves;
+        combinedBreakdown.cardsMomentum += pred.breakdown.cardsMomentum;
+
+        if (fxId !== undefined) {
+          simInputsByTeam.get(`${fxId}:${teamId}`)?.push({
+            playerId: id,
+            teamId,
+            position,
+            fv,
+            analyticalExpectedPoints: pred.expectedPoints,
+            penaltiesOrder: el.penalties_order ?? null,
+          });
+        }
+      }
+    }
+
+    let fiveGwXPts = 0;
+    const horizonGwXPts: number[] = [];
+    for (let offset = 0; offset < 6; offset++) {
+      const targetEvent = bundle.nextGW + offset;
+      const gFx = upcomingAll.filter((f) => f.event === targetEvent);
+      if (gFx.length === 0) {
+        horizonGwXPts.push(0);
+        continue;
+      }
+      // Offset 0 ALWAYS matches exact nextGwXPts (including 0 when ruled out / avail === 0)
+      if (offset === 0) {
+        horizonGwXPts.push(round2(nextGwXPts));
+        fiveGwXPts += nextGwXPts;
+        continue;
+      }
+      let weekPts = 0;
+      for (const fx of gFx) {
+        const futureAvail = deriveHorizonAvailabilityFactor(el, avail.factor, fx.kickoffTime, offset, refIso);
+        const fv = extractPlayerFixtureFeatures({
+          playerId: id, teamId, position, opponentId: fx.opponentId, wasHome: fx.isHome,
+          cutoffEvent: bundle.nextGW, targetKickoffTime: fx.kickoffTime, priorMatches: prior,
+          teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: futureAvail,
+          multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
+          physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+        });
+        weekPts += predictFromModel(model, fv).expectedPoints;
+      }
+      horizonGwXPts.push(round2(weekPts));
+      if (offset < 5) fiveGwXPts += weekPts;
+    }
+
+    perPlayerAnalytical.set(id, {
+      nextGwXPts: round2(nextGwXPts),
+      fiveGwXPts: round2(fiveGwXPts),
+      horizonGwXPts,
+      breakdown: combinedBreakdown,
+      avail,
+      setPieces,
+      matchMethod,
+      msPrior,
+      prior,
+    });
+  }
+
+  // Run one unified 10,000-draw simulation per nextGW fixture and store draws per player (supports DGWs draw-by-draw)
+  const playerDrawLists = new Map<number, PlayerDrawDistribution[]>();
+  for (const fx of nextGwFixtureRecords) {
+    const homePlayers = simInputsByTeam.get(`${fx.id}:${fx.teamH}`) ?? [];
+    const awayPlayers = simInputsByTeam.get(`${fx.id}:${fx.teamA}`) ?? [];
+    if (homePlayers.length === 0 && awayPlayers.length === 0) continue;
+    const { lambdaHome, lambdaAway } = computeFixtureGoalLambdas(
+      liveStrengths.get(fx.teamH),
+      liveStrengths.get(fx.teamA),
+    );
+
+    const simRes = simulateMatchFixture10k({
+      fixtureId: fx.id,
+      homeTeamId: fx.teamH,
+      awayTeamId: fx.teamA,
+      homePlayers,
+      awayPlayers,
+      lambdaHome,
+      lambdaAway,
+      dixonColesRho: wf.dixonColesRho,
+      draws: 10_000,
+      seed: 20261227 + fx.id * 97,
+    });
+
+    for (const [pid, dist] of simRes.players.entries()) {
+      const arr = playerDrawLists.get(pid);
+      if (arr) arr.push(dist);
+      else playerDrawLists.set(pid, [dist]);
+    }
+  }
+
+  // Assemble PlayerPrediction records combining analytical xPts with draw-by-draw match simulation quantiles/probs
+  const players: PlayerPrediction[] = elementsRaw.map((el) => {
+    const id = Number(el.id);
+    const teamId = Number(el.team);
+    const position = elementTypeToPosition(Number(el.element_type));
+    const price = round1(Number(el.now_cost ?? 40) / 10);
+    const upcomingAll = perPlayerUpcomingMap.get(id) ?? [];
+    const nextGwFixtures = upcomingAll.filter((f) => f.event === bundle.nextGW);
+    const isBlankNext = nextGwFixtures.length === 0;
+    const isDgwNext = nextGwFixtures.length >= 2;
+    const primaryFixture = nextGwFixtures[0] ?? upcomingAll[0] ?? null;
+
+    const ana = perPlayerAnalytical.get(id)!;
+    const baseFv = perPlayerBaseFv.get(id)!;
+    const { nextGwXPts, fiveGwXPts, breakdown: combinedBreakdown, avail, setPieces, matchMethod, msPrior } = ana;
+
+    const ptsPerMillion5GW = price > 0 ? round2(fiveGwXPts / price) : 0;
+    const rating10 = buildRating10(nextGwXPts, fiveGwXPts, position);
+
+    const simSummary = isBlankNext || baseFv.pPlay <= 0.001
+      ? { mean: 0, p10: 0, p90: 0, pBlank2OrLess: 1, pHaul10Plus: 0 }
+      : aggregatePlayerDraws(playerDrawLists.get(id) ?? []);
+
+    const simMeanXPts = simSummary.mean;
+    const intervalLow = simSummary.p10;
+    const intervalHigh = simSummary.p90;
+    const pBlank2OrLess = round2(simSummary.pBlank2OrLess);
+    const pHaul10Plus = round2(simSummary.pHaul10Plus);
+
+    const teamFit = teamFitnessById.get(teamId) ?? 82;
+    const oppShort = primaryFixture?.opponentShort ?? '—';
+    const oppVenue = primaryFixture ? (primaryFixture.isHome ? 'H' : 'A') : '';
+    const oppStrMult = primaryFixture
+      ? round2(
+          (liveStrengths.get(primaryFixture.opponentId)?.[
+            primaryFixture.isHome ? 'defenceAway' : 'defenceHome'
+          ] ?? 1),
+        )
+      : 1;
+
+    return {
+      id,
+      code: Number(el.code ?? 0),
+      webName: String(el.web_name),
+      fullName: `${el.first_name ?? ''} ${el.second_name ?? ''}`.trim() || String(el.web_name),
+      teamId,
+      teamName: teamNameById.get(teamId) ?? 'Unknown',
+      teamShort: teamShortById.get(teamId) ?? 'UNK',
+      position,
+      price,
+      ownershipPct: round1(Number(el.selected_by_percent ?? 0)),
+      status: String(el.status ?? 'a'),
+      chanceOfPlaying: avail.chance,
+      news: String(el.news ?? ''),
+      totalPoints: Number(el.total_points ?? 0),
+      form: round1(Number(el.form ?? 0)),
+      minutes: Number(el.minutes ?? 0),
+      starts: Number(el.starts ?? 0),
+      goalsScored: Number(el.goals_scored ?? 0),
+      assists: Number(el.assists ?? 0),
+      cleanSheets: Number(el.clean_sheets ?? 0),
+      goalsConceded: Number(el.goals_conceded ?? 0),
+      saves: Number(el.saves ?? 0),
+      yellowCards: Number(el.yellow_cards ?? 0),
+      redCards: Number(el.red_cards ?? 0),
+      bonus: Number(el.bonus ?? 0),
+      bps: Number(el.bps ?? 0),
+      defCon: Number(el.defensive_contribution ?? 0),
+      xGPer90: round2(baseFv.xGPer90),
+      xAPer90: round2(baseFv.xAPer90),
+      xGCPer90: round2(baseFv.xGCPer90),
+      defConPer90: round1(baseFv.defConPer90),
+      bpsPer90: round1(baseFv.bpsPer90),
+      expectedMinutes: baseFv.expectedMinutes,
+      pPlay: round2(baseFv.pPlay),
+      pStart: round2(baseFv.pStart),
+      p60Plus: round2(baseFv.p60Plus),
+      defConProb: round2(baseFv.defConProb),
+      cleanSheetProb: round2(baseFv.cleanSheetProb),
+      nextGwXPts,
+      fiveGwXPts,
+      horizonGwXPts: ana.horizonGwXPts,
+      ptsPerMillion5GW,
+      rating10,
+      simMeanXPts,
+      intervalLow,
+      intervalHigh,
+      pBlank2OrLess,
+      pHaul10Plus,
+      consistencyPct: baseFv.consistencyPct,
+      setPieceRoles: setPieces.roles,
+      teamFitnessScore: teamFit,
+      restDaysNext: baseFv.restDays,
+      opponentStrengthMult: oppStrMult,
+      nextOpponentLabel: isBlankNext ? 'Blank' : `${oppShort} (${oppVenue})${isDgwNext ? ' + DGW' : ''}`,
+      nextFixtures: upcomingAll.slice(0, 3),
+      isBlankNext,
+      isDgwNext,
+      breakdown: {
+        appearance: round2(combinedBreakdown.appearance),
+        xG: round2(combinedBreakdown.xG),
+        xA: round2(combinedBreakdown.xA),
+        xCS: round2(combinedBreakdown.xCS),
+        defCon: round2(combinedBreakdown.defCon),
+        bonusSaves: round2(combinedBreakdown.bonusSaves),
+        cardsMomentum: round2(combinedBreakdown.cardsMomentum),
+      },
+      hasMultiSeasonPrior: Boolean(msPrior),
+      matchMethod,
+      transfersInEvent: Number(el.transfers_in_event ?? 0),
+      transfersOutEvent: Number(el.transfers_out_event ?? 0),
+    };
+  });
+
+  players.sort((a, b) => b.nextGwXPts - a.nextGwXPts);
+
+  const mostTransferredIn = [...players]
+    .sort((a, b) => b.transfersInEvent - a.transfersInEvent)
+    .slice(0, 6);
+  const mostTransferredOut = [...players]
+    .sort((a, b) => b.transfersOutEvent - a.transfersOutEvent)
+    .slice(0, 6);
+
+  const lastSyncedAt = new Date(bundle.fetchedAt).toISOString();
+  const jointDrawsByPlayer = new Map<number, JointCaptainDrawSet>();
+  for (const [pid, dList] of playerDrawLists.entries()) {
+    if (dList.length > 0) jointDrawsByPlayer.set(pid, combinePlayerFixtureDraws(dList));
+  }
+  jointDrawsCache.set(window, jointDrawsByPlayer);
+
+  const payload: DashboardPayload = {
+    seasonLabel: FPL_2026_27_RULES.season,
+    scoringConfigVersion: FPL_2026_27_RULES.version,
+    currentCompletedGW: bundle.completedGW,
+    nextGW: bundle.nextGW,
+    nextGWDeadline: bundle.nextGWDeadline,
+    isLiveGWInProgress: bundle.isLiveGWInProgress,
+    liveGWNumber: bundle.liveGWNumber,
+    liveFixturesFinished: bundle.liveFixturesFinished,
+    liveFixturesInPlay: bundle.liveFixturesInPlay,
+    liveFixturesUpcoming: bundle.liveFixturesUpcoming,
+    liveFixturesTotal: bundle.liveFixturesTotal,
+    liveActivePlayers: bundle.liveActivePlayers,
+    postponedFixturesCount: bundle.postponedFixturesCount,
+    activeEventName: bundle.activeEventName,
+    lastSyncedAt,
+    window,
+    players,
+    teams,
+    mostTransferredIn,
+    mostTransferredOut,
+    model: {
+      ...wf.summary,
+      window,
+      auditRows: wf.auditRows,
+      positionFactors: wf.positionFactors,
+      positionCalibration: wf.positionCalibration,
+      calibrationBands: wf.calibrationBands,
+      componentAudit: wf.componentAudit,
+      historicalSources: archive.sources,
+      multiSeasonPriorPlayers: multiSeasonPriorsByPlayerId.size,
+      codeMatchedPlayers,
+      nameFallbackPlayers,
+      unmatchedPlayers,
+      multiSeasonRowsUsed: archive.totalRowsLoaded,
+      defConDispersions: archive.defConDispersions,
+      coverage: archive.coverage.map((c) => ({
+        season: c.season,
+        rows: c.rows,
+        players: c.players,
+        withCode: c.withCode,
+        withDefCon: c.withDefCon,
+        withXG: c.withXG,
+        defConMismatchFixed: c.defConMismatchFixed,
+      })),
+      auditNotes: [
+        'Primary production model: v5-physics-logistic-dc (opponent-adjusted iterative Poisson team ratings, 18-feature blank-GW-aware logistic minutes with club-level pStart normalization, full-season metric-specific EWMA with opponent-adjusted & spike-damped xG/xA, GKP penalty-save EV, and Dixon–Coles match simulation).',
+        'Discrete simulation [p10, p90] spans ~85–88% empirical coverage due to integer point mass; remaining MSE reflects variance not explained by this model.',
+        'Card penalty is strictly ≤0, GKP def-con is fixed at 0, and analytical (C, VC) pair EV ranks captains identically in live serving and backtests.',
+        archive.unmatchedWarning ?? '2025/26 defensive contributions rebuilt directly from raw CBIT (DEF) / CBIRT (MID/FWD) actions.',
+      ],
+    },
+  };
+
+  const dashTtl = bundle.isLiveGWInProgress ? DASH_LIVE_TTL_MS : DASH_TTL_MS;
+  dashboardCache.set(window, { payload, expiresAt: Date.now() + dashTtl });
+  return payload;
+}
+
+export async function getPlayerDetail(playerId: number): Promise<PlayerDetailData> {
+  const cached = playerDetailCache.get(playerId);
+  if (cached && Date.now() < cached.expiresAt) return cached.data;
+
+  const bundle = await getRawBundle(false);
+  const teamShortById = new Map<number, string>();
+  for (const t of bundle.bootstrap.teams ?? []) {
+    teamShortById.set(Number(t.id), String(t.short_name));
+  }
+
+  const raw = await fetchFplJson<any>(`/element-summary/${playerId}/`);
+  const history = (Array.isArray(raw.history) ? raw.history : []).map((h: any) => ({
+    round: Number(h.round),
+    opponentShort: teamShortById.get(Number(h.opponent_team)) ?? 'OPP',
+    wasHome: Boolean(h.was_home),
+    minutes: Number(h.minutes ?? 0),
+    totalPoints: Number(h.total_points ?? 0),
+    goalsScored: Number(h.goals_scored ?? 0),
+    assists: Number(h.assists ?? 0),
+    cleanSheets: Number(h.clean_sheets ?? 0),
+    goalsConceded: Number(h.goals_conceded ?? 0),
+    saves: Number(h.saves ?? 0),
+    yellowCards: Number(h.yellow_cards ?? 0),
+    redCards: Number(h.red_cards ?? 0),
+    bonus: Number(h.bonus ?? 0),
+    bps: Number(h.bps ?? 0),
+    defCon: Number(h.defensive_contribution ?? 0),
+    xG: round2(Number(h.expected_goals ?? 0)),
+    xA: round2(Number(h.expected_assists ?? 0)),
+    xGC: round2(Number(h.expected_goals_conceded ?? 0)),
+    kickoffTime: h.kickoff_time ?? null,
+  }));
+
+  const historyPast = (Array.isArray(raw.history_past) ? raw.history_past : []).map((hp: any) => ({
+    seasonName: String(hp.season_name),
+    minutes: Number(hp.minutes ?? 0),
+    totalPoints: Number(hp.total_points ?? 0),
+    goalsScored: Number(hp.goals_scored ?? 0),
+    assists: Number(hp.assists ?? 0),
+    cleanSheets: Number(hp.clean_sheets ?? 0),
+    xG: round2(Number(hp.expected_goals ?? 0)),
+    xA: round2(Number(hp.expected_assists ?? 0)),
+    endCost: round1(Number(hp.end_cost ?? 0) / 10),
+  }));
+
+  const fixtures = (Array.isArray(raw.fixtures) ? raw.fixtures : []).slice(0, 8).map((f: any) => {
+    const isHome = Boolean(f.is_home);
+    const oppId = isHome ? Number(f.team_a) : Number(f.team_h);
+    return {
+      event: f.event !== null && f.event !== undefined ? Number(f.event) : null,
+      opponentId: oppId,
+      opponentShort: teamShortById.get(oppId) ?? 'TBD',
+      isHome,
+      fdr: Number(f.difficulty ?? 3),
+      kickoffTime: f.kickoff_time ?? null,
+    };
+  });
+
+  const data: PlayerDetailData = { playerId, history, historyPast, fixtures };
+  playerDetailCache.set(playerId, { data, expiresAt: Date.now() + 180_000 });
+  return data;
+}
+
+export function extractEntryId(urlOrId: string): number | null {
+  const cleaned = String(urlOrId ?? '').trim();
+  if (/^\d+$/.test(cleaned)) {
+    const num = Number(cleaned);
+    return Number.isSafeInteger(num) && num > 0 ? num : null;
+  }
+  const match = cleaned.match(/entry\/(\d+)/i);
+  if (match) {
+    const num = Number(match[1]);
+    return Number.isSafeInteger(num) && num > 0 ? num : null;
+  }
+  return null;
+}
+
+export function resolveLatestPicksGW(
+  dash: { currentCompletedGW: number; isLiveGWInProgress: boolean },
+  entryCurrentEvent: unknown,
+): number {
+  const dashGW = dash.isLiveGWInProgress ? dash.currentCompletedGW + 1 : dash.currentCompletedGW;
+  const entryGW = Number(entryCurrentEvent ?? 0);
+  return Math.max(1, dashGW, Number.isFinite(entryGW) ? entryGW : 0);
+}
+
+export interface ReconciledPick {
+  element: number;
+  position: number;
+  isCaptain: boolean;
+  isViceCaptain: boolean;
+  multiplier: number;
+  sellingPrice: number;
+}
+
+export function reconcilePostPicksTransfers(params: {
+  picks: ReconciledPick[];
+  picksGW: number;
+  bank: number;
+  transfersRaw: any[];
+  playerById: Map<number, PlayerPrediction>;
+  sellingPrices: Map<number, number>;
+}): {
+  picks: ReconciledPick[];
+  bank: number;
+  appliedTransfersCount: number;
+} {
+  const { picksGW, transfersRaw, playerById, sellingPrices } = params;
+  const picks = params.picks.map((pk) => ({ ...pk }));
+  let bank = round1(params.bank);
+  let appliedTransfersCount = 0;
+
+  if (!Array.isArray(transfersRaw) || transfersRaw.length === 0) {
+    return { picks, bank, appliedTransfersCount };
+  }
+
+  const futureTransfers = transfersRaw
+    .filter((tr: any) => Number(tr?.event ?? 0) > picksGW)
+    .sort((a: any, b: any) => Date.parse(String(a?.time ?? '')) - Date.parse(String(b?.time ?? '')));
+
+  for (const tr of futureTransfers) {
+    const outId = Number(tr?.element_out);
+    const inId = Number(tr?.element_in);
+    if (!Number.isFinite(outId) || !Number.isFinite(inId) || outId === inId) continue;
+
+    const outIdx = picks.findIndex((pk) => pk.element === outId);
+    if (outIdx < 0) continue;
+    if (picks.some((pk) => pk.element === inId)) continue;
+
+    const inPlayer = playerById.get(inId);
+    if (!inPlayer) continue;
+    const outPlayer = playerById.get(outId);
+
+    const outCost =
+      Number(tr?.element_out_cost) > 0
+        ? round1(Number(tr.element_out_cost) / 10)
+        : (sellingPrices.get(outId) ?? outPlayer?.price ?? 0);
+    const inCost =
+      Number(tr?.element_in_cost) > 0 ? round1(Number(tr.element_in_cost) / 10) : inPlayer.price;
+
+    const nextSellingPrice = reconstructSellingPrice(inPlayer.price, inCost);
+    picks[outIdx] = {
+      ...picks[outIdx],
+      element: inId,
+      sellingPrice: nextSellingPrice,
+    };
+    sellingPrices.delete(outId);
+    sellingPrices.set(inId, nextSellingPrice);
+    bank = round1(Math.max(0, bank + outCost - inCost));
+    appliedTransfersCount++;
+  }
+
+  return { picks, bank, appliedTransfersCount };
+}
+
+export async function getManagerProfile(
+  urlOrId: string,
+  window: TimeWindow = 'recent_5',
+  forceRefresh = false,
+): Promise<ManagerProfileResponse> {
+  const entryId = extractEntryId(urlOrId);
+  if (!entryId) {
+    throw new Error('Please enter a valid numeric FPL Manager ID or entry URL.');
+  }
+
+  const dash = await getDashboardPayload(window, forceRefresh);
+  const entry = await fetchFplJson<any>(`/entry/${entryId}/`, true);
+  const targetPicksGW = resolveLatestPicksGW(dash, entry?.current_event);
+
+  let resolvedPicksGW = targetPicksGW;
+  const [picksRaw, historyRaw, transfersRaw] = await Promise.all([
+    fetchFplJson<any>(`/entry/${entryId}/event/${targetPicksGW}/picks/`, true).catch(() => {
+      resolvedPicksGW = Math.max(1, targetPicksGW - 1);
+      return fetchFplJson<any>(`/entry/${entryId}/event/${resolvedPicksGW}/picks/`, true);
+    }),
+    fetchFplJson<any>(`/entry/${entryId}/history/`, true),
+    fetchFplJson<any[]>(`/entry/${entryId}/transfers/`, true).catch(() => []),
+  ]);
+
+  const picksList: any[] = Array.isArray(picksRaw?.picks) ? picksRaw.picks : [];
+  const playerById = new Map<number, PlayerPrediction>(dash.players.map((p) => [p.id, p]));
+  const sellingPrices = new Map<number, number>();
+
+  const histCurrent: any[] = Array.isArray(historyRaw?.current) ? historyRaw.current : [];
+  const chipsUsed: any[] = Array.isArray(historyRaw?.chips) ? historyRaw.chips : [];
+  const latestWildcardEvent = chipsUsed
+    .filter((c: any) => c?.name === 'wildcard')
+    .reduce((maxEv: number, c: any) => Math.max(maxEv, Number(c?.event ?? 0)), 0);
+
+  // Reconstruct exact FPL selling prices from confirmed transfer history whenever public picks omit selling_price
+  const latestPurchaseTenths = new Map<number, number>();
+  const sortedTransfers = Array.isArray(transfersRaw)
+    ? [...transfersRaw].sort((a: any, b: any) => Date.parse(String(a?.time ?? '')) - Date.parse(String(b?.time ?? '')))
+    : [];
+  for (const tr of sortedTransfers) {
+    const trEv = Number(tr?.event ?? 0);
+    if (trEv < latestWildcardEvent) continue;
+    const inId = Number(tr?.element_in);
+    const inCost = Number(tr?.element_in_cost);
+    if (Number.isFinite(inId) && Number.isFinite(inCost) && inCost > 0) {
+      latestPurchaseTenths.set(inId, inCost);
+    }
+  }
+
+  const basePicks: ReconciledPick[] = [];
+  for (const pk of picksList) {
+    const id = Number(pk.element);
+    const p = playerById.get(id);
+    if (!p) continue;
+    let sellPrice = p.price;
+    if (pk.selling_price) {
+      sellPrice = round1(Number(pk.selling_price) / 10);
+    } else if (latestPurchaseTenths.has(p.id)) {
+      sellPrice = reconstructSellingPrice(p.price, latestPurchaseTenths.get(p.id)! / 10);
+    }
+    sellingPrices.set(p.id, sellPrice);
+    basePicks.push({
+      element: id,
+      position: Number(pk.position),
+      isCaptain: Boolean(pk.is_captain),
+      isViceCaptain: Boolean(pk.is_vice_captain),
+      multiplier: Number(pk.multiplier ?? 1),
+      sellingPrice: sellPrice,
+    });
+  }
+
+  const baseBank = round1(Number(picksRaw?.entry_history?.bank ?? entry.last_deadline_bank ?? 0) / 10);
+  const reconciled = reconcilePostPicksTransfers({
+    picks: basePicks,
+    picksGW: resolvedPicksGW,
+    bank: baseBank,
+    transfersRaw,
+    playerById,
+    sellingPrices,
+  });
+
+  const finalPicks = reconciled.picks;
+  const squadPlayers = finalPicks
+    .map((pk) => playerById.get(pk.element))
+    .filter((p): p is PlayerPrediction => Boolean(p));
+
+  const bank = reconciled.bank;
+  const teamValue = round1(Number(picksRaw?.entry_history?.value ?? entry.last_deadline_value ?? 1000) / 10);
+
+  // Estimate banked free transfers honestly from public history (capped at 5 per 2024+ FPL rules)
+  const resetEvents = new Set<number>(
+    chipsUsed
+      .filter((c: any) => c?.name === 'wildcard' || c?.name === 'freehit')
+      .map((c: any) => Number(c.event)),
+  );
+  let freeTransfers = 1;
+  for (const row of histCurrent) {
+    const ev = Number(row.event);
+    const used = Number(row.event_transfers ?? 0);
+    if (resetEvents.has(ev)) {
+      // Modern FPL preserves banked FTs across Wildcard/Free Hit
+      freeTransfers = clamp(freeTransfers, 1, FPL_2026_27_RULES.maxBankedFreeTransfers);
+    } else {
+      freeTransfers = clamp(freeTransfers - used + 1, 1, FPL_2026_27_RULES.maxBankedFreeTransfers);
+    }
+  }
+  if (reconciled.appliedTransfersCount > 0) {
+    freeTransfers = Math.max(0, freeTransfers - reconciled.appliedTransfersCount);
+  }
+
+  // Derive remaining unused chips for the manager in the current half-season (GW1-19 vs GW20-38)
+  const availableChips = deriveAvailableChips(chipsUsed, dash.nextGW);
+
+  const jointDraws = jointDrawsCache.get(window);
+  const recommendation = analyzeSquad({
+    squadPlayers,
+    allPlayers: dash.players,
+    bank,
+    freeTransfers,
+    sellingPrices,
+    availableChips,
+    horizonGWs: 6,
+    jointDraws,
+  });
+
+  const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35, jointDraws);
+
+  const classicLeagues = (Array.isArray(entry?.leagues?.classic) ? entry.leagues.classic : [])
+    .slice(0, 20)
+    .map((l: any) => ({
+      id: Number(l.id),
+      name: String(l.name),
+      rank: l.entry_rank !== null && l.entry_rank !== undefined ? Number(l.entry_rank) : null,
+      lastRank: l.entry_last_rank !== null && l.entry_last_rank !== undefined ? Number(l.entry_last_rank) : null,
+    }));
+
+  const pastSeasons = (Array.isArray(historyRaw?.past) ? historyRaw.past : [])
+    .slice()
+    .reverse()
+    .map((ps: any) => ({
+      seasonName: String(ps.season_name),
+      totalPoints: Number(ps.total_points ?? 0),
+      rank: Number(ps.rank ?? 0),
+    }));
+
+  const recentGWs = histCurrent
+    .slice(-6)
+    .map((cg: any) => ({
+      event: Number(cg.event),
+      points: Number(cg.points ?? 0),
+      totalPoints: Number(cg.total_points ?? 0),
+      overallRank: Number(cg.overall_rank ?? 0),
+      transfers: Number(cg.event_transfers ?? 0),
+      transfersCost: Number(cg.event_transfers_cost ?? 0),
+    }));
+
+  return {
+    entryId,
+    teamName: String(entry.name ?? 'FPL Squad'),
+    playerName: `${entry.player_first_name ?? ''} ${entry.player_last_name ?? ''}`.trim() || 'Manager',
+    overallPoints: Number(entry.summary_overall_points ?? 0),
+    overallRank: entry.summary_overall_rank !== null && entry.summary_overall_rank !== undefined ? Number(entry.summary_overall_rank) : null,
+    eventPoints: Number(picksRaw?.entry_history?.points ?? entry.summary_event_points ?? 0),
+    bank,
+    teamValue,
+    freeTransfers,
+    activeChip: picksRaw?.active_chip ?? null,
+    classicLeagues,
+    picksGW: resolvedPicksGW,
+    picks: finalPicks,
+    pastSeasons,
+    recentGWs,
+    recentTransfers: (Array.isArray(transfersRaw) ? transfersRaw : []).slice(0, 8).map((tr: any) => ({
+      event: Number(tr.event),
+      elementIn: Number(tr.element_in),
+      elementOut: Number(tr.element_out),
+      elementInCost: round1(Number(tr.element_in_cost ?? 0) / 10),
+      elementOutCost: round1(Number(tr.element_out_cost ?? 0) / 10),
+      time: String(tr.time ?? ''),
+    })),
+    syncedAt: new Date().toISOString(),
+    reconciledTransfersCount: reconciled.appliedTransfersCount,
+    recommendation,
+    captainsSquad,
+  };
+}
+
+export function diffSnapshotChanges(
+  snapshot: any,
+  liveBootstrap: any,
+  liveFixtures: any[],
+): SnapshotChangesResponse {
+  const checkedAt = new Date().toISOString();
+  if (!snapshot || !Array.isArray(snapshot.players)) {
+    return {
+      hasSnapshot: false,
+      snapshotTag: null,
+      snapshotCapturedAt: null,
+      targetGW: null,
+      totalChanges: 0,
+      fixtureChanges: 0,
+      statusChanges: 0,
+      chanceChanges: 0,
+      items: [],
+      checkedAt,
+    };
+  }
+
+  const targetGW = Number(snapshot.targetGW ?? 0);
+  const items: SnapshotChangeItem[] = [];
+  let fixtureChanges = 0;
+  let statusChanges = 0;
+  let chanceChanges = 0;
+
+  const teamShortById = new Map<number, string>();
+  for (const t of Array.isArray(liveBootstrap?.teams) ? liveBootstrap.teams : []) {
+    teamShortById.set(Number(t.id), String(t.short_name ?? t.name ?? `T${t.id}`));
+  }
+
+  // 1) Detect Blank/Double/Postponed fixture changes for targetGW per club
+  if (targetGW > 0 && Array.isArray(liveFixtures)) {
+    const liveCountByTeam = new Map<number, number>();
+    for (const fx of liveFixtures) {
+      if (Number(fx?.event) !== targetGW) continue;
+      const th = Number(fx.team_h);
+      const ta = Number(fx.team_a);
+      liveCountByTeam.set(th, (liveCountByTeam.get(th) ?? 0) + 1);
+      liveCountByTeam.set(ta, (liveCountByTeam.get(ta) ?? 0) + 1);
+    }
+
+    const snapTeamFixtureState = new Map<number, { short: string; count: number; label: string }>();
+    for (const sp of snapshot.players) {
+      const tid = Number(sp.teamId);
+      if (!Number.isFinite(tid) || snapTeamFixtureState.has(tid)) continue;
+      const snapCount = sp.isBlankNext ? 0 : sp.isDgwNext ? 2 : 1;
+      snapTeamFixtureState.set(tid, {
+        short: String(sp.teamShort ?? teamShortById.get(tid) ?? `T${tid}`),
+        count: snapCount,
+        label: String(sp.nextOpponentLabel ?? (snapCount === 0 ? 'Blank' : '1 fixture')),
+      });
+    }
+
+    for (const [tid, snapState] of snapTeamFixtureState.entries()) {
+      const liveCount = liveCountByTeam.get(tid) ?? 0;
+      if (liveCount !== snapState.count) {
+        fixtureChanges++;
+        const fmt = (c: number) => (c === 0 ? 'Blank (0)' : c === 1 ? 'Single (1)' : `Double (${c})`);
+        items.push({
+          category: 'fixture',
+          label: `${snapState.short} GW${targetGW} schedule`,
+          detail: liveCount === 0 ? 'Fixture postponed / blank' : liveCount >= 2 ? 'Double Gameweek added' : 'Fixture count updated',
+          before: fmt(snapState.count),
+          after: fmt(liveCount),
+          severity: 'high',
+        });
+      }
+    }
+  }
+
+  // 2) Detect player status & chance_of_playing_next_round changes
+  const liveById = new Map<number, any>();
+  for (const el of Array.isArray(liveBootstrap?.elements) ? liveBootstrap.elements : []) {
+    liveById.set(Number(el.id), el);
+  }
+
+  const statusLabel = (s: string) =>
+    s === 'a' ? 'Available' : s === 'd' ? 'Doubtful' : s === 'i' ? 'Injured' : s === 's' ? 'Suspended' : s === 'u' ? 'Unavailable' : s.toUpperCase();
+
+  for (const sp of snapshot.players) {
+    const id = Number(sp.id);
+    const live = liveById.get(id);
+    if (!live) continue;
+    const isRelevant =
+      Number(sp.expectedMinutes ?? 0) >= 15 ||
+      Number(sp.ownershipPct ?? 0) >= 1.5 ||
+      String(sp.status ?? 'a') !== 'a' ||
+      String(live.status ?? 'a') !== 'a';
+    if (!isRelevant) continue;
+
+    const snapStatus = String(sp.status ?? 'a');
+    const liveStatus = String(live.status ?? 'a');
+    const snapChance = Number(sp.chanceOfPlaying ?? 100);
+    const liveAvail = deriveAvailabilityFactor(live);
+    const liveChance = liveAvail.chance;
+    const name = `${sp.webName} (${sp.teamShort})`;
+
+    if (snapStatus !== liveStatus) {
+      statusChanges++;
+      items.push({
+        category: 'status',
+        label: name,
+        detail: String(live.news ?? '').trim() || `Status changed from ${statusLabel(snapStatus)} to ${statusLabel(liveStatus)}`,
+        before: `${statusLabel(snapStatus)} (${snapChance}%)`,
+        after: `${statusLabel(liveStatus)} (${liveChance}%)`,
+        severity: Number(sp.ownershipPct ?? 0) >= 5 || Number(sp.expectedMinutes ?? 0) >= 50 ? 'high' : 'medium',
+      });
+    } else if (Math.abs(liveChance - snapChance) >= 25) {
+      chanceChanges++;
+      items.push({
+        category: 'chance',
+        label: name,
+        detail: String(live.news ?? '').trim() || 'Chance of playing updated',
+        before: `${snapChance}%`,
+        after: `${liveChance}%`,
+        severity: Number(sp.ownershipPct ?? 0) >= 5 ? 'high' : 'medium',
+      });
+    }
+  }
+
+  items.sort((a, b) => {
+    const catRank = (c: SnapshotChangeItem['category']) => (c === 'fixture' ? 0 : c === 'status' ? 1 : 2);
+    const sevRank = (s: SnapshotChangeItem['severity']) => (s === 'high' ? 0 : 1);
+    return catRank(a.category) - catRank(b.category) || sevRank(a.severity) - sevRank(b.severity);
+  });
+
+  return {
+    hasSnapshot: true,
+    snapshotTag: typeof snapshot.tag === 'string' ? snapshot.tag : null,
+    snapshotCapturedAt: typeof snapshot.capturedAt === 'string' ? snapshot.capturedAt : null,
+    targetGW: targetGW > 0 ? targetGW : null,
+    totalChanges: fixtureChanges + statusChanges + chanceChanges,
+    fixtureChanges,
+    statusChanges,
+    chanceChanges,
+    items: items.slice(0, 60),
+    checkedAt,
+  };
+}
+
+export async function getSnapshotChanges(): Promise<SnapshotChangesResponse> {
+  const bundle = await getRawBundle(false);
+  const snapshotsDir = path.resolve(process.cwd(), 'snapshots');
+  const preferredPath = path.join(snapshotsDir, `gw${bundle.nextGW}-predictions-predeadline.json`);
+  let chosenPath: string | null = null;
+  if (fs.existsSync(preferredPath)) {
+    chosenPath = preferredPath;
+  } else if (fs.existsSync(snapshotsDir)) {
+    const files = fs
+      .readdirSync(snapshotsDir)
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+      .reverse();
+    if (files.length > 0) chosenPath = path.join(snapshotsDir, files[0]);
+  }
+  if (!chosenPath) {
+    return diffSnapshotChanges(null, bundle.bootstrap, bundle.fixtures);
+  }
+  try {
+    const snapshot = JSON.parse(fs.readFileSync(chosenPath, 'utf8'));
+    return diffSnapshotChanges(snapshot, bundle.bootstrap, bundle.fixtures);
+  } catch {
+    return diffSnapshotChanges(null, bundle.bootstrap, bundle.fixtures);
+  }
+}
+
+export async function analyzeCustomSquad(
+  playerIds: number[],
+  bank: number,
+  window: TimeWindow = 'recent_5',
+  options?: {
+    whatIfSchedule?: WhatIfScheduleMap;
+    manualOverrides?: Record<number, ManualPlayerOverride>;
+    freeTransfers?: number;
+    sellingPrices?: Record<number, number>;
+    availableChips?: FplChipName[];
+  },
+) {
+  const dash = await getDashboardPayload(window, false);
+  const whatIf = options?.whatIfSchedule ?? {};
+  const manualOv = options?.manualOverrides ?? {};
+  const hasWhatIf = Object.keys(whatIf).length > 0;
+  const hasOverrides = Object.keys(manualOv).length > 0;
+
+  // Strictly stateless in-memory clone: NEVER mutates dash.players, dashboardCache, or training data
+  const workingPlayers: PlayerPrediction[] =
+    hasWhatIf || hasOverrides
+      ? dash.players.map((p) => {
+          let clone: PlayerPrediction = {
+            ...p,
+            horizonGwXPts: p.horizonGwXPts ? [...p.horizonGwXPts] : [p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts],
+            breakdown: { ...p.breakdown },
+          };
+
+          const ov = manualOv[p.id];
+          if (ov && Number.isFinite(ov.pStart) && Number.isFinite(ov.expectedMinutes)) {
+            const pStart = clamp(Number(ov.pStart), 0, 1);
+            const expMins = clamp(Number(ov.expectedMinutes), 0, 90);
+            if (pStart <= 0.001 && expMins <= 0.5) {
+              clone.pPlay = 0;
+              clone.pStart = 0;
+              clone.p60Plus = 0;
+              clone.expectedMinutes = 0;
+              clone.nextGwXPts = 0;
+              clone.horizonGwXPts![0] = 0;
+            } else {
+              const scale = p.expectedMinutes > 2 ? clamp(expMins / p.expectedMinutes, 0, 2.5) : 1;
+              const adjNext = round2(clamp(p.nextGwXPts * scale, 0, 14.5));
+              clone.pStart = round2(pStart);
+              clone.pPlay = round2(clamp(Math.max(pStart, Math.min(0.98, pStart + 0.12)), 0, 0.99));
+              clone.expectedMinutes = round1(expMins);
+              clone.nextGwXPts = adjNext;
+              clone.horizonGwXPts![0] = adjNext;
+            }
+          }
+
+          if (hasWhatIf && clone.horizonGwXPts) {
+            const avgNonZero =
+              clone.horizonGwXPts.filter((v) => v > 0.1).reduce((s, v) => s + v, 0) /
+              Math.max(1, clone.horizonGwXPts.filter((v) => v > 0.1).length);
+            for (let offset = 0; offset < clone.horizonGwXPts.length; offset++) {
+              const gw = dash.nextGW + offset;
+              const mode = whatIf[`${p.teamId}:${gw}`];
+              if (mode === 'blank') {
+                clone.horizonGwXPts[offset] = 0;
+                if (offset === 0) {
+                  clone.isBlankNext = true;
+                  clone.isDgwNext = false;
+                }
+              } else if (mode === 'double') {
+                const base = clone.horizonGwXPts[offset] > 0.05 ? clone.horizonGwXPts[offset] : avgNonZero;
+                clone.horizonGwXPts[offset] = round2(base * 1.92);
+                if (offset === 0) {
+                  clone.isBlankNext = false;
+                  clone.isDgwNext = true;
+                }
+              }
+            }
+            clone.nextGwXPts = round2(clone.horizonGwXPts[0] ?? 0);
+            clone.fiveGwXPts = round2(clone.horizonGwXPts.slice(0, 5).reduce((s, v) => s + v, 0));
+          } else if (hasOverrides && clone.horizonGwXPts) {
+            clone.fiveGwXPts = round2(clone.horizonGwXPts.slice(0, 5).reduce((s, v) => s + v, 0));
+          }
+
+          return clone;
+        })
+      : dash.players;
+
+  const byId = new Map(workingPlayers.map((p) => [p.id, p]));
+  const uniqueIds = Array.from(new Set(playerIds.map(Number).filter((id) => Number.isFinite(id))));
+  const squadPlayers = uniqueIds.map((id) => byId.get(id)).filter((p): p is PlayerPrediction => Boolean(p));
+
+  if (squadPlayers.length < 11) {
+    throw new Error('At least 11 valid Premier League player IDs are required for squad optimization.');
+  }
+
+  const sellingPricesMap = new Map<number, number>();
+  if (options?.sellingPrices) {
+    for (const [k, v] of Object.entries(options.sellingPrices)) {
+      const id = Number(k);
+      const val = Number(v);
+      if (Number.isFinite(id) && Number.isFinite(val) && val > 0) sellingPricesMap.set(id, round1(val));
+    }
+  }
+
+  const recommendations = analyzeSquad({
+    squadPlayers,
+    allPlayers: workingPlayers,
+    bank: Math.max(0, Number.isFinite(bank) ? bank : 0),
+    freeTransfers: options?.freeTransfers !== undefined ? clamp(Math.round(options.freeTransfers), 0, 5) : 1,
+    sellingPrices: sellingPricesMap.size > 0 ? sellingPricesMap : undefined,
+    availableChips: options?.availableChips,
+    horizonGWs: 6,
+  });
+
+  const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35);
+
+  return {
+    recommendations,
+    captainsSquad,
+    isWhatIfScenario: hasWhatIf || hasOverrides,
+  };
+}
+
+export async function getLeagueStandings(leagueId: number): Promise<LeagueStandingsResponse> {
+  if (!Number.isSafeInteger(leagueId) || leagueId <= 0) {
+    throw new Error('Please provide a valid classic league ID.');
+  }
+  const raw = await fetchFplJson<any>(`/leagues-classic/${leagueId}/standings/`);
+  return {
+    leagueId: Number(raw?.league?.id ?? leagueId),
+    leagueName: String(raw?.league?.name ?? `League #${leagueId}`),
+    standings: (Array.isArray(raw?.standings?.results) ? raw.standings.results : [])
+      .slice(0, 25)
+      .map((r: any) => ({
+        entryId: Number(r.entry),
+        entryName: String(r.entry_name ?? ''),
+        playerName: String(r.player_name ?? ''),
+        rank: Number(r.rank ?? 0),
+        lastRank: Number(r.last_rank ?? r.rank ?? 0),
+        eventTotal: Number(r.event_total ?? 0),
+        total: Number(r.total ?? 0),
+      })),
+  };
+}
