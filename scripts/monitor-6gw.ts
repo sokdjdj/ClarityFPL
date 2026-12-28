@@ -172,7 +172,7 @@ async function main() {
   const matchXGIndex = buildTeamMatchXGIndex(data.fixtures, data.allMatches);
   for (let gw = startGW; gw <= endGW; gw++) {
     const gwFx = data.fixtures.filter((f) => f.event === gw);
-    const strengths = computeTeamStrengthsPreDeadline(data.fixtures, gw, data.teamIds, 0.92, undefined, matchXGIndex, 0.5);
+    const strengths = computeTeamStrengthsPreDeadline(data.fixtures, gw, data.teamIds, 0.92, undefined, matchXGIndex, 0.65);
     const active = Array.from(
       new Set(data.allMatches.filter((m) => m.event >= gw - 4 && m.event < gw && m.minutes > 0).map((m) => m.playerId)),
     );
@@ -200,6 +200,7 @@ async function main() {
           position: latest.position, weights: [], intercept: 0, lambda: 0, decay: 0.92,
           trainRows: 0, effectiveSampleSize: 0, mode: 'v5_physics',
           defConDispersion: archive.defConDispersions[latest.position],
+          goalConversion: wf.physicsScales.goalConversion[latest.position],
           assistConversion: wf.physicsScales.assistConversion[latest.position],
           bonusScale: wf.physicsScales.bonusScale[latest.position],
         };

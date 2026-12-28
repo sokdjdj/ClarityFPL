@@ -45,6 +45,9 @@ export interface HistoricalPlayerMatch {
   xG: number;
   xA: number;
   xGC: number;
+  ownGoals?: number;
+  penaltiesSaved?: number;
+  penaltiesMissed?: number;
   kickoffTime: string | null;
 }
 
@@ -94,6 +97,8 @@ export interface FeatureVector {
   defConExpected: number;
   defConProb: number;
   savesExpected: number;
+  savesOnlyExpected?: number;
+  gkpPenSaveEv?: number;
   rawBonusExpected: number;
   bonusExpected: number;
   bonusSavesExpected: number;
@@ -116,12 +121,15 @@ export interface FeatureVector {
   matchesLast14Days: number;
   hasMultiSeasonPrior: boolean;
   dcAlpha: number;
+  oppDcMult?: number;
+  goalMult?: number;
   assistMult: number;
   bonusMult: number;
   finishingMult?: number;
 }
 
 export interface PhysicsScales {
+  goalConversion: Record<Position, number>;
   assistConversion: Record<Position, number>;
   bonusScale: Record<Position, number>;
 }
@@ -136,6 +144,7 @@ export interface PositionRidgeModel {
   effectiveSampleSize: number;
   mode: 'v5_physics';
   defConDispersion: number;
+  goalConversion?: number;
   assistConversion: number;
   bonusScale: number;
 }
@@ -148,6 +157,7 @@ export const DEFAULT_DEFCON_DISPERSION: Record<Position, number> = {
 };
 
 export const UNIT_SCALES: PhysicsScales = {
+  goalConversion: { GKP: 1, DEF: 1, MID: 1, FWD: 1 },
   assistConversion: { GKP: 1, DEF: 1, MID: 1, FWD: 1 },
   bonusScale: { GKP: 1, DEF: 1, MID: 1, FWD: 1 },
 };
@@ -534,6 +544,16 @@ interface SimPlayerState {
   posOrd: number; // 0=GKP, 1=DEF, 2=MID, 3=FWD
 }
 
+/**
+ * Shared fixture-driven GKP saves/90 expectation used identically in analytical scoring
+ * and Monte Carlo simulation. Saves carry a strong positive intercept (~1.45 + 1.0 * lambda),
+ * and fixture lambda holds ~2x the predictive rank signal of noisy player savesPer90.
+ */
+export function computeExpectedGkpSaves90(savesPer90: number, expectedTeamGA: number): number {
+  const fixtureSaves = 1.45 + 1.0 * expectedTeamGA;
+  return clamp(fixtureSaves * 0.65 + savesPer90 * 0.35, 1.0, 5.4);
+}
+
 function prepareSimTeam(players: MatchSimPlayerInput[]): {
   all: SimPlayerState[];
   gkps: SimPlayerState[];
@@ -555,10 +575,10 @@ function prepareSimTeam(players: MatchSimPlayerInput[]): {
     const fv = inp.fv;
     const pos = inp.position;
     const posOrd = pos === 'GKP' ? 0 : pos === 'DEF' ? 1 : pos === 'MID' ? 2 : 3;
-    const condGoal90 = Math.max(0, fv.xGPer90 * fv.attackMatchupMult * (fv.finishingMult ?? 1));
+    const condGoal90 = Math.max(0, fv.xGPer90 * fv.attackMatchupMult * (fv.finishingMult ?? 1) * (fv.goalMult ?? 1));
     const condAssist90 = Math.max(0, fv.xAPer90 * fv.attackMatchupMult * fv.assistMult);
-    const condSaves90 = pos === 'GKP' ? clamp(fv.savesPer90 * 0.55 + fv.expectedTeamGA * 2.1 * 0.45, 1.0, 5.6) : 0;
-    const condDc90 = pos === 'GKP' ? 0 : Math.max(0, fv.defConPer90 * clamp(fv.oppAttackFactor, 0.82, 1.25));
+    const condSaves90 = pos === 'GKP' ? computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA) : 0;
+    const condDc90 = pos === 'GKP' ? 0 : Math.max(0, fv.defConPer90 * (fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25)));
 
     // Estimate expected event BPS per 90 so base open-play BPS doesn't double-count goals/assists/CS/saves/cards
     const pPlay = clamp(fv.pPlay, 0, 0.99);
@@ -1285,10 +1305,10 @@ export function simulateFixture10k(
 
   const p60 = clamp(fv.p60Plus, 0, fv.pPlay);
   const pCameo = Math.max(0, fv.pPlay - p60);
-  const condGoal90 = Math.max(0, fv.xGPer90 * fv.attackMatchupMult);
+  const condGoal90 = Math.max(0, fv.xGPer90 * fv.attackMatchupMult * (fv.finishingMult ?? 1) * (fv.goalMult ?? 1));
   const condAssist90 = Math.max(0, fv.xAPer90 * fv.attackMatchupMult * fv.assistMult);
-  const condSaves90 = clamp(fv.savesPer90 * 0.55 + fv.expectedTeamGA * 2.1 * 0.45, 1.0, 5.6);
-  const condDc90 = pos === 'GKP' ? 0 : Math.max(0, fv.defConPer90 * clamp(fv.oppAttackFactor, 0.82, 1.25));
+  const condSaves90 = computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA);
+  const condDc90 = pos === 'GKP' ? 0 : Math.max(0, fv.defConPer90 * (fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25)));
 
   const m60Frac = clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0);
   const mCameoFrac = 20 / 90;
@@ -1352,21 +1372,14 @@ export interface PrecomputedTeamMatchXG {
 }
 
 export function buildTeamMatchXGIndex(
-  fixtures: FixtureRecord[],
+  _fixtures: FixtureRecord[],
   allMatches: HistoricalPlayerMatch[],
 ): PrecomputedTeamMatchXG {
-  const fxCount = new Map<string, number>();
-  for (const f of fixtures) {
-    if (!f.event || !isFixtureComplete(f)) continue;
-    fxCount.set(`${f.event}:${f.teamH}`, (fxCount.get(`${f.event}:${f.teamH}`) ?? 0) + 1);
-    fxCount.set(`${f.event}:${f.teamA}`, (fxCount.get(`${f.event}:${f.teamA}`) ?? 0) + 1);
-  }
   const teamEventXG = new Map<string, number>();
   const teamEventXGC = new Map<string, number>();
   for (const m of allMatches) {
-    const k = `${m.event}:${m.teamId}`;
-    // Skip multi-fixture DGWs where per-event totals mix two opponents; fall back cleanly to fixture scores
-    if ((fxCount.get(k) ?? 1) > 1) continue;
+    // Fixture-specific key keeps Double Gameweek matches distinct instead of dropping DGW data
+    const k = `${m.event}:${m.teamId}:${m.opponentId}:${m.wasHome ? 1 : 0}`;
     teamEventXG.set(k, (teamEventXG.get(k) ?? 0) + m.xG);
     const curXGC = teamEventXGC.get(k) ?? 0;
     if (m.xGC > curXGC) teamEventXGC.set(k, m.xGC);
@@ -1381,7 +1394,7 @@ export function computeTeamStrengthsPreDeadline(
   decay = 0.92,
   priorSeasonStrengths?: Map<number, TeamStrengths>,
   allMatchesOrIndex?: HistoricalPlayerMatch[] | PrecomputedTeamMatchXG,
-  xgWeight = 0.5,
+  xgWeight = 0.65,
 ): Map<number, TeamStrengths> {
   const completed = fixtures.filter(
     (f) =>
@@ -1426,10 +1439,10 @@ export function computeTeamStrengthsPreDeadline(
     const w = Math.pow(decay, age);
     const gh = f.teamHScore ?? 0;
     const ga = f.teamAScore ?? 0;
-    const hXG = xgIndex?.teamEventXG.get(`${f.event}:${f.teamH}`);
-    const aXG = xgIndex?.teamEventXG.get(`${f.event}:${f.teamA}`);
-    const hXGC = xgIndex?.teamEventXGC.get(`${f.event}:${f.teamH}`);
-    const aXGC = xgIndex?.teamEventXGC.get(`${f.event}:${f.teamA}`);
+    const hXG = xgIndex?.teamEventXG.get(`${f.event}:${f.teamH}:${f.teamA}:1`);
+    const aXG = xgIndex?.teamEventXG.get(`${f.event}:${f.teamA}:${f.teamH}:0`);
+    const hXGC = xgIndex?.teamEventXGC.get(`${f.event}:${f.teamH}:${f.teamA}:1`);
+    const aXGC = xgIndex?.teamEventXGC.get(`${f.event}:${f.teamA}:${f.teamH}:0`);
 
     // Blend actual goals with strictly pre-deadline team xG/xGC to suppress single-match finishing noise
     const effHAtk = hXG !== undefined ? (1 - xgWeight) * gh + xgWeight * hXG : gh;
@@ -1463,7 +1476,7 @@ export function computeTeamStrengthsPreDeadline(
   const sDefA = muH / refDefA;
 
   const hasPriorMap = Boolean(priorSeasonStrengths && priorSeasonStrengths.size > 0);
-  const priorK = 4.5;
+  const priorK = 6.5;
   const pAtk = new Map<number, number>();
   const pDef = new Map<number, number>();
   const atk = new Map<number, number>();
@@ -1945,7 +1958,9 @@ export function extractPlayerFixtureFeatures(params: {
     ? fixtures.some((f) => f.event === cutoffEvent - 1 && (f.teamH === teamId || f.teamA === teamId) && isFixtureComplete(f))
     : true;
 
-  if (useLogisticMinutes && minutesModel && history.length > 0) {
+  const hasRecentMinutes = history.some((m) => m.event >= cutoffEvent - 4 && m.minutes > 0);
+
+  if (useLogisticMinutes && minutesModel && history.length > 0 && hasRecentMinutes) {
     const xLog = extractMinutesLogisticFeatures({
       historyDesc: history,
       cutoffEvent,
@@ -1959,6 +1974,22 @@ export function extractPlayerFixtureFeatures(params: {
     baseStart = predLog.pStart;
     base60 = predLog.p60Plus;
     basePlayed = predLog.pPlay;
+  } else if (cutoffEvent >= 3 && !hasRecentMinutes) {
+    // Prevent out-of-distribution logistic extrapolation on players with 0 mins in the last 4 GWs
+    // (especially backup GKPs, which otherwise inflate team GKP pStart sums > 1 and dilute starter sims).
+    if (position === 'GKP') {
+      baseStart = 0.012;
+      base60 = 0.011;
+      basePlayed = 0.014;
+    } else if (history.length > 0) {
+      baseStart = Math.min(baseStart, 0.035);
+      base60 = Math.min(base60, 0.025);
+      basePlayed = Math.min(basePlayed, 0.07);
+    } else {
+      baseStart = 0.02;
+      base60 = 0.015;
+      basePlayed = 0.04;
+    }
   }
 
   const avgMinsWhenPlaying = mWPlayed > 0 ? clamp(mWMins / mWPlayed, 12, 90) : 50;
@@ -1967,7 +1998,7 @@ export function extractPlayerFixtureFeatures(params: {
   const avail = liveAvailabilityFactor !== null ? clamp(liveAvailabilityFactor, 0, 1) : 1.0;
   const pPlay = avail === 0 ? 0 : clamp(basePlayed * (avail < 1 ? avail : 1), 0, 0.99);
   const pStart = avail === 0 ? 0 : clamp(Math.min(pPlay, baseStart * (avail < 1 ? avail : 1)), 0, 0.985);
-  const p60Plus = avail === 0 ? 0 : clamp(Math.min(pPlay, base60 * (avail < 1 ? avail : 1)), 0, position === 'GKP' ? 0.985 : 0.96);
+  const p60Plus = avail === 0 ? 0 : clamp(Math.min(pStart, base60 * (avail < 1 ? avail : 1)), 0, position === 'GKP' ? 0.985 : 0.96);
   const pCameo = Math.max(0, pPlay - p60Plus);
   const expectedMinutes = Number(
     (useLogisticMinutes
@@ -2012,7 +2043,8 @@ export function extractPlayerFixtureFeatures(params: {
     : multiSeasonPrior
       ? 5.2
       : 4.5;
-  const xGPer90 = (wXG + shrinkRate * pp.xG) / (wMinMassSlow + shrinkRate);
+  const shrinkXG = position === 'DEF' && !multiSeasonPrior ? 6.0 : shrinkRate;
+  const xGPer90 = (wXG + shrinkXG * pp.xG) / (wMinMassSlow + shrinkXG);
   const xAPer90 = (wXA + shrinkRate * pp.xA) / (wMinMassSlow + shrinkRate);
   const xGCPer90 = (wXGC + shrink90 * pp.xGC) / (wMinMassMed + shrink90);
   const defConPer90 = position === 'GKP' ? 0 : (wDefCon + shrink90 * pp.defCon) / (wMinMassMed + shrink90);
@@ -2051,7 +2083,8 @@ export function extractPlayerFixtureFeatures(params: {
   const minsFracWhenPlaying = pPlay > 0.01 ? clamp(expectedMinutes / (90 * pPlay), 0.13, 1.0) : avgMinsWhenPlaying / 90;
 
   const appExpected = pPlay * rules.appearanceUnder60 + p60Plus * (rules.appearance60Plus - rules.appearanceUnder60);
-  const xGExpected = xGPer90 * minsFrac * rules.goalPoints[position] * attackMatchupMult * finishingMult;
+  const goalMult = clamp(physicsScales.goalConversion?.[position] ?? 1.0, 0.72, 1.15);
+  const xGExpected = xGPer90 * minsFrac * rules.goalPoints[position] * attackMatchupMult * finishingMult * goalMult;
   const assistMult = clamp(physicsScales.assistConversion[position] ?? 1.0, 0.85, 2.2);
   const xAExpected = xAPer90 * minsFrac * rules.assistPoints * attackMatchupMult * assistMult;
 
@@ -2066,8 +2099,16 @@ export function extractPlayerFixtureFeatures(params: {
   const xCSExpected = cleanSheetProb * rules.cleanSheetPoints[position] + expectedGCPenalty;
 
   const dcThreshold = rules.defConThreshold[position];
-  const dcAlpha = defConDispersions[position] ?? DEFAULT_DEFCON_DISPERSION[position];
-  const oppDcMult = clamp(oppAttackFactor, 0.82, 1.25);
+  const baseDcAlpha = defConDispersions[position] ?? DEFAULT_DEFCON_DISPERSION[position];
+  // Pad within-player dispersion modestly for parameter uncertainty on defConPer90
+  const dcAlpha = baseDcAlpha + 0.025;
+  const leagueAvgGoals = teamStr.leagueAvgGoals || 1.38;
+  const venueDcMult = position === 'DEF' ? (wasHome ? 0.96 : 1.04) : (wasHome ? 0.975 : 1.025);
+  const oppDcMult = clamp(
+    venueDcMult * Math.pow(clamp(expectedTeamGA / leagueAvgGoals, 0.55, 1.85), 0.25),
+    0.84,
+    1.20,
+  );
   let defConProb = 0;
   if (position !== 'GKP') {
     const mu60 = defConPer90 * m60Frac * oppDcMult;
@@ -2076,22 +2117,41 @@ export function extractPlayerFixtureFeatures(params: {
   }
   const defConExpected = defConProb * rules.defConPoints;
 
-  const condSavesMean = clamp(savesPer90 * 0.55 + expectedTeamGA * 2.1 * 0.45, 1.0, 5.6);
-  const gkpPenSaveEv = position === 'GKP' ? p60Plus * 0.016 * rules.penaltySavePoints : 0;
-  const savesExpected =
+  const condSavesMean = computeExpectedGkpSaves90(savesPer90, expectedTeamGA);
+  // Multi-season empirical net GKP penalty-save minus own-goal EV is ~+0.055 pts per 60+ start
+  const gkpPenSaveEv = position === 'GKP' ? p60Plus * 0.011 * rules.penaltySavePoints : 0;
+  const savesOnlyExpected =
     position === 'GKP'
       ? p60Plus * poissonFloorDiv(condSavesMean * m60Frac, rules.savesPerPoint) +
-        pCameo * poissonFloorDiv(condSavesMean * mCameoFrac, rules.savesPerPoint) +
-        gkpPenSaveEv
+        pCameo * poissonFloorDiv(condSavesMean * mCameoFrac, rules.savesPerPoint)
       : 0;
+  const savesExpected = savesOnlyExpected + gkpPenSaveEv;
 
-  // Include both baseline open-play BPS and discrete scoring/CS match-upside so Jensen's inequality doesn't blow up bonusScale
-  const openPlayBonusBase = clamp(((bpsPer90 - (position === 'GKP' ? 12.0 : 12.5)) / 18.5) * minsFracWhenPlaying, 0, 1.15);
-  const scoringBonusUpside =
-    (xGExpected / Math.max(1, rules.goalPoints[position])) * (position === 'DEF' ? 0.55 : position === 'MID' ? 0.48 : 0.44) +
-    (xAExpected / Math.max(1, rules.assistPoints)) * 0.14 +
-    (position === 'GKP' || position === 'DEF' ? cleanSheetProb * 0.18 : 0);
-  const rawBonusExpected = clamp(pPlay * openPlayBonusBase * 0.65 + scoringBonusUpside, 0, pPlay * 1.45);
+  // Event-driven bonus model for GKP & DEF (almost all GKP/DEF bonus comes in CS matches, scaled by saves/BPS);
+  // keep open-play + scoring upside formula for MID/FWD.
+  let rawBonusExpected: number;
+  if (position === 'GKP') {
+    rawBonusExpected = clamp(
+      cleanSheetProb * (0.22 + 0.36 * Math.max(0, condSavesMean - 1.4)) + p60Plus * 0.025,
+      0,
+      pPlay * 1.45,
+    );
+  } else if (position === 'DEF') {
+    const bpsRel = clamp(1 + (bpsPer90 - 17.0) / 14.0, 0.55, 1.55);
+    const expDefGoals = xGExpected / Math.max(1, rules.goalPoints.DEF);
+    const expDefAssists = xAExpected / Math.max(1, rules.assistPoints);
+    rawBonusExpected = clamp(
+      cleanSheetProb * 0.48 * bpsRel + expDefGoals * 1.2 + expDefAssists * 0.65 + pPlay * minsFracWhenPlaying * 0.01,
+      0,
+      pPlay * 1.45,
+    );
+  } else {
+    const openPlayBonusBase = clamp(((bpsPer90 - 12.5) / 18.5) * minsFracWhenPlaying, 0, 1.15);
+    const scoringBonusUpside =
+      (xGExpected / Math.max(1, rules.goalPoints[position])) * (position === 'MID' ? 0.48 : 0.44) +
+      (xAExpected / Math.max(1, rules.assistPoints)) * 0.14;
+    rawBonusExpected = clamp(pPlay * openPlayBonusBase * 0.65 + scoringBonusUpside, 0, pPlay * 1.45);
+  }
   const bonusMult = clamp(physicsScales.bonusScale[position] ?? 1.0, 0.65, 2.35);
   const bonusExpected = rawBonusExpected * bonusMult;
   const bonusSavesExpected = bonusExpected + savesExpected;
@@ -2107,12 +2167,13 @@ export function extractPlayerFixtureFeatures(params: {
   return {
     position, pPlay, pStart, p60Plus, expectedMinutes, avgMinsWhenPlaying, avgMinsWhen60Plus,
     appExpected, xGExpected, xAExpected, xCSExpected, expectedGCPenalty,
-    defConExpected, defConProb, savesExpected, rawBonusExpected, bonusExpected, bonusSavesExpected,
+    defConExpected, defConProb, savesExpected, savesOnlyExpected, gkpPenSaveEv,
+    rawBonusExpected, bonusExpected, bonusSavesExpected,
     consistencyPct, cardsExpected, componentSum,
     xGPer90, xAPer90, xGCPer90, expectedTeamGA, cleanSheetProb, defConPer90, bpsPer90, savesPer90,
     yellowPer90, redPer90, oppAttackFactor, attackMatchupMult, restDays: teamRest.restDays,
     matchesLast14Days: teamRest.matchesLast14Days, hasMultiSeasonPrior: Boolean(multiSeasonPrior),
-    dcAlpha, assistMult, bonusMult, finishingMult,
+    dcAlpha, oppDcMult, goalMult, assistMult, bonusMult, finishingMult,
   };
 }
 
@@ -2139,13 +2200,12 @@ export function normalizeClubStartProbs(
 
     for (const { position, fv } of active) {
       const oldStart = Math.max(1e-4, fv.pStart);
-      const oldPlay = Math.max(1e-4, fv.pPlay);
       const newStart = clamp(fv.pStart * ratio, 0.005, position === 'GKP' ? 0.985 : 0.97);
       const scaleS = newStart / oldStart;
-      const new60 = clamp(fv.p60Plus * scaleS, 0, position === 'GKP' ? 0.985 : 0.96);
+      const new60 = clamp(Math.min(newStart, fv.p60Plus * scaleS), 0, position === 'GKP' ? 0.985 : 0.96);
       const pCameoOld = Math.max(0, fv.pPlay - fv.pStart);
       const newPlay = clamp(newStart + pCameoOld, newStart, 0.99);
-      const scalePlay = newPlay / oldPlay;
+      const newCameo = Math.max(0, newPlay - new60);
 
       fv.pStart = newStart;
       fv.p60Plus = new60;
@@ -2158,13 +2218,58 @@ export function normalizeClubStartProbs(
       fv.xGExpected *= minsRatio;
       fv.xAExpected *= minsRatio;
       fv.cleanSheetProb = computeCleanSheetProb({ p60Plus: new60, expectedTeamGA: fv.expectedTeamGA });
-      fv.expectedGCPenalty *= scalePlay;
+
+      const m60Frac = clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0);
+      const mCameoFrac = 20 / 90;
+      const minsFracWhenPlaying = newPlay > 0.01 ? clamp(newMins / (90 * newPlay), 0.13, 1.0) : fv.avgMinsWhenPlaying / 90;
+      const gcStep = rules.goalsConcededPerPenalty[position];
+      fv.expectedGCPenalty =
+        gcStep > 0
+          ? -(new60 * poissonFloorDiv(fv.expectedTeamGA * m60Frac, gcStep) + newCameo * poissonFloorDiv(fv.expectedTeamGA * mCameoFrac, gcStep))
+          : 0;
       fv.xCSExpected = fv.cleanSheetProb * rules.cleanSheetPoints[position] + fv.expectedGCPenalty;
-      fv.defConProb = clamp(fv.defConProb * scalePlay, 0, 1);
+      const oppDcMult = fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25);
+      fv.defConProb =
+        position !== 'GKP'
+          ? clamp(
+              new60 * negBinTailProb(fv.defConPer90 * m60Frac * oppDcMult, rules.defConThreshold[position], fv.dcAlpha) +
+                newCameo * negBinTailProb(fv.defConPer90 * mCameoFrac * oppDcMult, rules.defConThreshold[position], fv.dcAlpha),
+              0,
+              1,
+            )
+          : 0;
       fv.defConExpected = fv.defConProb * rules.defConPoints;
-      fv.savesExpected *= scalePlay;
-      fv.rawBonusExpected *= scalePlay;
-      fv.bonusExpected *= scalePlay;
+      const condSavesMean = computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA);
+      fv.gkpPenSaveEv = position === 'GKP' ? new60 * 0.011 * rules.penaltySavePoints : 0;
+      fv.savesOnlyExpected =
+        position === 'GKP'
+          ? new60 * poissonFloorDiv(condSavesMean * m60Frac, rules.savesPerPoint) +
+            newCameo * poissonFloorDiv(condSavesMean * mCameoFrac, rules.savesPerPoint)
+          : 0;
+      fv.savesExpected = fv.savesOnlyExpected + fv.gkpPenSaveEv;
+      if (position === 'GKP') {
+        fv.rawBonusExpected = clamp(
+          fv.cleanSheetProb * (0.22 + 0.36 * Math.max(0, condSavesMean - 1.4)) + new60 * 0.025,
+          0,
+          newPlay * 1.45,
+        );
+      } else if (position === 'DEF') {
+        const bpsRel = clamp(1 + (fv.bpsPer90 - 17.0) / 14.0, 0.55, 1.55);
+        const expDefGoals = fv.xGExpected / Math.max(1, rules.goalPoints.DEF);
+        const expDefAssists = fv.xAExpected / Math.max(1, rules.assistPoints);
+        fv.rawBonusExpected = clamp(
+          fv.cleanSheetProb * 0.48 * bpsRel + expDefGoals * 1.2 + expDefAssists * 0.65 + newPlay * minsFracWhenPlaying * 0.01,
+          0,
+          newPlay * 1.45,
+        );
+      } else {
+        const openPlayBonusBase = clamp(((fv.bpsPer90 - 12.5) / 18.5) * minsFracWhenPlaying, 0, 1.15);
+        const scoringBonusUpside =
+          (fv.xGExpected / Math.max(1, rules.goalPoints[position])) * (position === 'MID' ? 0.48 : 0.44) +
+          (fv.xAExpected / Math.max(1, rules.assistPoints)) * 0.14;
+        fv.rawBonusExpected = clamp(newPlay * openPlayBonusBase * 0.65 + scoringBonusUpside, 0, newPlay * 1.45);
+      }
+      fv.bonusExpected = fv.rawBonusExpected * fv.bonusMult;
       fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
       fv.cardsExpected *= minsRatio;
       fv.componentSum =
@@ -2303,7 +2408,19 @@ function bootstrapBiasCI(gwGroups: Array<{ errs: number[] }>, iterations = 400):
   return [round3(biases[Math.floor(biases.length * 0.025)] ?? 0), round3(biases[Math.floor(biases.length * 0.975)] ?? 0)];
 }
 
+export interface WalkForwardEvalRow {
+  event: number;
+  playerId: number;
+  position: Position;
+  pred: number;
+  baselineLast5: number;
+  y: number;
+  fv: FeatureVector;
+  match: HistoricalPlayerMatch;
+}
+
 export interface WalkForwardResult {
+  evalRows?: WalkForwardEvalRow[];
   models: Record<Position, PositionRidgeModel>;
   physicsScales: PhysicsScales;
   minutesModel: MinutesLogisticModel | null;
@@ -2353,21 +2470,30 @@ export function estimatePreDeadlineScales(
   priorRawBonusPredsByPos: Record<Position, { predSum: number; actSum: number }>,
 ): PhysicsScales {
   const positions: Position[] = ['GKP', 'DEF', 'MID', 'FWD'];
+  const goalConversion: Record<Position, number> = { GKP: 1, DEF: 1, MID: 1, FWD: 1 };
   const assistConversion: Record<Position, number> = { GKP: 1, DEF: 1, MID: 1, FWD: 1 };
   const bonusScale: Record<Position, number> = { GKP: 1, DEF: 1, MID: 1, FWD: 1 };
 
   for (const pos of positions) {
     const posRows = priorMatches.filter((m) => m.position === pos && m.minutes > 0);
+    if (pos !== 'GKP') {
+      const actG = posRows.reduce((s, m) => s + m.goalsScored, 0);
+      const xGS = posRows.reduce((s, m) => s + m.xG, 0);
+      // Bayesian shrinkage toward 1.0 with pseudo-count 25 xG (corrects structural DEF G/xG < 1)
+      goalConversion[pos] = round3(clamp((actG + 25) / (xGS + 25), 0.72, 1.15));
+    }
+
     const actA = posRows.reduce((s, m) => s + m.assists, 0);
     const xAS = posRows.reduce((s, m) => s + m.xA, 0);
     // Bayesian shrinkage toward 1.0 with pseudo-count 15 xA
     assistConversion[pos] = round3(clamp((actA + 15) / (xAS + 15), 0.85, 2.2));
 
     const bAcc = priorRawBonusPredsByPos[pos];
-    // Shrink bonus scale against ACTUAL model rawBonusExpected
-    bonusScale[pos] = round3(clamp((bAcc.actSum + 25) / (bAcc.predSum + 25), 0.65, 2.35));
+    // Shrink bonus scale against ACTUAL model rawBonusExpected (smaller pseudo-count for GKP sample size)
+    const bonusPrior = pos === 'GKP' ? 10 : 25;
+    bonusScale[pos] = round3(clamp((bAcc.actSum + bonusPrior) / (bAcc.predSum + bonusPrior), 0.65, 2.35));
   }
-  return { assistConversion, bonusScale };
+  return { goalConversion, assistConversion, bonusScale };
 }
 
 export function runWalkForwardBacktest(params: {
@@ -2381,12 +2507,15 @@ export function runWalkForwardBacktest(params: {
   multiSeasonPriorsByPlayerId?: Map<number, MultiSeasonPlayerPrior>;
   defConDispersions?: Record<Position, number>;
   priorSeasonTeamStrengths?: Map<number, TeamStrengths>;
+  /** Offline evaluation only: return every out-of-sample row (prediction, features, outcome). */
+  collectEvalRows?: boolean;
 }): WalkForwardResult {
   const {
     allMatches, fixtures, playerNames, teamIds, latestGW, isLiveGWInProgress, window,
     multiSeasonPriorsByPlayerId, defConDispersions = DEFAULT_DEFCON_DISPERSION,
-    priorSeasonTeamStrengths,
+    priorSeasonTeamStrengths, collectEvalRows = false,
   } = params;
+  const evalRowsOut: WalkForwardEvalRow[] = [];
   const cfg = windowConfig(window);
   const positions: Position[] = ['GKP', 'DEF', 'MID', 'FWD'];
   const rules = FPL_2026_27_RULES;
@@ -2412,7 +2541,7 @@ export function runWalkForwardBacktest(params: {
     if (cached) return cached;
     // Strictly pre-deadline: computeTeamStrengthsPreDeadline only queries events < gw
     const s = computeTeamStrengthsPreDeadline(
-      fixtures, gw, teamIds, cfg.fitDecay, priorSeasonTeamStrengths, matchXGIndex, 0.5,
+      fixtures, gw, teamIds, cfg.fitDecay, priorSeasonTeamStrengths, matchXGIndex, 0.65,
     );
     strengthsCacheV5.set(gw, s);
     return s;
@@ -2581,6 +2710,7 @@ export function runWalkForwardBacktest(params: {
         effectiveSampleSize: effectiveSampleSize(ws),
         mode: 'v5_physics',
         defConDispersion: defConDispersions[pos] ?? DEFAULT_DEFCON_DISPERSION[pos],
+        goalConversion: sc.goalConversion[pos],
         assistConversion: sc.assistConversion[pos],
         bonusScale: sc.bonusScale[pos],
       };
@@ -2609,6 +2739,7 @@ export function runWalkForwardBacktest(params: {
     'Clean Sheet': { pred: 0, act: 0 },
     'Goals Conceded': { pred: 0, act: 0 },
     'Saves (GKP)': { pred: 0, act: 0 },
+    'Pen/OG (Net)': { pred: 0, act: 0 },
     Bonus: { pred: 0, act: 0 },
     Cards: { pred: 0, act: 0 },
     'Def-Con': { pred: 0, act: 0 },
@@ -2636,6 +2767,9 @@ export function runWalkForwardBacktest(params: {
     for (const r of gwRows) {
       const p5Phys = predictFromModel(mV5[r.position], r.fv5).expectedPoints;
       const pBase = r.baselineLast5;
+      if (collectEvalRows) {
+        evalRowsOut.push({ event: r.event, playerId: r.playerId, position: r.position, pred: p5Phys, baselineLast5: pBase, y: r.y, fv: r.fv5, match: r.match });
+      }
 
       gPredV5.push(p5Phys);
       gAct.push(r.y);
@@ -2651,29 +2785,48 @@ export function runWalkForwardBacktest(params: {
       posStats[r.position].cardsSum += r.fv5.cardsExpected;
       posStats[r.position].gcSum += r.fv5.expectedGCPenalty;
       posStats[r.position].defConSum += r.fv5.defConExpected;
-      posStats[r.position].savesSum += r.fv5.savesExpected;
+      posStats[r.position].savesSum += r.fv5.savesOnlyExpected ?? r.fv5.savesExpected;
       posStats[r.position].bonusSum += r.fv5.bonusExpected;
 
       // Component calibration audit (production v5 vs actual)
       const gcStep = rules.goalsConcededPerPenalty[r.position];
+      const actApp = r.match.minutes >= 60 ? 2 : r.match.minutes > 0 ? 1 : 0;
+      const actGoals = r.match.goalsScored * rules.goalPoints[r.position];
+      const actAssists = r.match.assists * 3;
+      const actCS = r.match.minutes >= 60 && r.match.cleanSheets > 0 ? rules.cleanSheetPoints[r.position] : 0;
+      const actGC = gcStep > 0 ? -Math.floor(r.match.goalsConceded / gcStep) : 0;
+      const actSaves = r.position === 'GKP' ? Math.floor(r.match.saves / 3) : 0;
+      const actBonus = Math.min(3, Math.max(0, r.match.bonus));
+      const actCards = -r.match.yellowCards - 3 * r.match.redCards;
+      const actDefCon = r.match.defCon >= rules.defConThreshold[r.position] ? 2 : 0;
+      const hasExactPenOg =
+        r.match.penaltiesSaved !== undefined || r.match.ownGoals !== undefined || r.match.penaltiesMissed !== undefined;
+      const actPenOg = hasExactPenOg
+        ? (r.match.penaltiesSaved ?? 0) * rules.penaltySavePoints +
+          (r.match.ownGoals ?? 0) * rules.ownGoalPoints +
+          (r.match.penaltiesMissed ?? 0) * rules.penaltyMissPoints
+        : r.y - (actApp + actGoals + actAssists + actCS + actGC + actSaves + actBonus + actCards + actDefCon);
+
       compAcc.Appearance.pred += r.fv5.appExpected;
-      compAcc.Appearance.act += r.match.minutes >= 60 ? 2 : r.match.minutes > 0 ? 1 : 0;
+      compAcc.Appearance.act += actApp;
       compAcc.Goals.pred += r.fv5.xGExpected;
-      compAcc.Goals.act += r.match.goalsScored * rules.goalPoints[r.position];
+      compAcc.Goals.act += actGoals;
       compAcc.Assists.pred += r.fv5.xAExpected;
-      compAcc.Assists.act += r.match.assists * 3;
+      compAcc.Assists.act += actAssists;
       compAcc['Clean Sheet'].pred += r.fv5.cleanSheetProb * rules.cleanSheetPoints[r.position];
-      compAcc['Clean Sheet'].act += r.match.minutes >= 60 && r.match.cleanSheets > 0 ? rules.cleanSheetPoints[r.position] : 0;
+      compAcc['Clean Sheet'].act += actCS;
       compAcc['Goals Conceded'].pred += r.fv5.expectedGCPenalty;
-      compAcc['Goals Conceded'].act += gcStep > 0 ? -Math.floor(r.match.goalsConceded / gcStep) : 0;
-      compAcc['Saves (GKP)'].pred += r.fv5.savesExpected;
-      compAcc['Saves (GKP)'].act += r.position === 'GKP' ? Math.floor(r.match.saves / 3) : 0;
+      compAcc['Goals Conceded'].act += actGC;
+      compAcc['Saves (GKP)'].pred += r.fv5.savesOnlyExpected ?? r.fv5.savesExpected;
+      compAcc['Saves (GKP)'].act += actSaves;
+      compAcc['Pen/OG (Net)'].pred += r.fv5.gkpPenSaveEv ?? 0;
+      compAcc['Pen/OG (Net)'].act += actPenOg;
       compAcc.Bonus.pred += r.fv5.bonusExpected;
-      compAcc.Bonus.act += Math.min(3, Math.max(0, r.match.bonus));
+      compAcc.Bonus.act += actBonus;
       compAcc.Cards.pred += r.fv5.cardsExpected;
-      compAcc.Cards.act += -r.match.yellowCards - 3 * r.match.redCards;
+      compAcc.Cards.act += actCards;
       compAcc['Def-Con'].pred += r.fv5.defConExpected;
-      compAcc['Def-Con'].act += r.match.defCon >= rules.defConThreshold[r.position] ? 2 : 0;
+      compAcc['Def-Con'].act += actDefCon;
 
       // Brier scoring using unified shared helpers on v5 primary
       const actStart = r.match.starts > 0 ? 1 : 0;
@@ -2806,6 +2959,7 @@ export function runWalkForwardBacktest(params: {
     const meanSaves = n > 0 ? ps.savesSum / n : 0;
     const meanBonus = n > 0 ? ps.bonusSum / n : 0;
     const posCoefficients: Record<string, number> = {
+      'Goal xG→FPL Conv. (scale)': m.goalConversion ?? 1.0,
       'Assist xA→FPL Conv. (scale)': m.assistConversion,
       'Bonus Scale (pre-deadline)': m.bonusScale,
       'Bonus Avg (pts/GW)': round3(meanBonus),
@@ -2829,6 +2983,7 @@ export function runWalkForwardBacktest(params: {
   }
 
   return {
+    evalRows: collectEvalRows ? evalRowsOut : undefined,
     models: finalModels,
     physicsScales: finalScalesV5,
     minutesModel: finalMinutesModel,

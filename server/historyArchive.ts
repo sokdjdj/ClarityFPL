@@ -276,6 +276,17 @@ function buildEmptyBundle(reason: string): MultiSeasonArchiveBundle {
   };
 }
 
+export interface SeasonSourceText {
+  season: string;
+  seasonWeight: number;
+  gwText: string | null;
+  playersText: string | null;
+  fixturesText?: string | null;
+  teamsText?: string | null;
+  /** Build prior-season team strengths (keyed by persistent team code) from this season's fixtures. */
+  computeTeamStrengths?: boolean;
+}
+
 async function fetchAndParseArchives(): Promise<MultiSeasonArchiveBundle> {
   try {
     if (fs.existsSync(CACHE_FILE)) {
@@ -287,6 +298,39 @@ async function fetchAndParseArchives(): Promise<MultiSeasonArchiveBundle> {
     // Refetch on corrupt cache
   }
 
+  const inputs: SeasonSourceText[] = [];
+  for (let si = 0; si < SEASON_URLS.length; si++) {
+    const cfg = SEASON_URLS[si];
+    const isLatest = si === 0;
+    const [gwText, playersText, fixturesText, teamsText] = await Promise.all([
+      fetchTextSafe(cfg.gwUrl),
+      fetchTextSafe(cfg.playersUrl),
+      isLatest ? fetchTextSafe(cfg.fixturesUrl) : Promise.resolve(null),
+      isLatest ? fetchTextSafe(cfg.teamsUrl) : Promise.resolve(null),
+    ]);
+    inputs.push({ season: cfg.season, seasonWeight: cfg.seasonWeight, gwText, playersText, fixturesText, teamsText, computeTeamStrengths: isLatest });
+  }
+
+  const bundle = buildMultiSeasonBundleFromTexts(inputs, ['2026/27 (live official FPL API)']);
+  if (bundle.totalRowsLoaded > 0) {
+    try {
+      fs.mkdirSync(CACHE_DIR, { recursive: true });
+      fs.writeFileSync(CACHE_FILE, JSON.stringify(serializeBundle(bundle)), 'utf8');
+    } catch {
+      // Non-fatal
+    }
+  }
+  return bundle;
+}
+
+/**
+ * Pure (no I/O) multi-season prior builder. Used by live serving (fetched vaastav CSVs) and by the
+ * offline leak-free evaluation harness (local CSVs from seasons strictly before the evaluated season).
+ */
+export function buildMultiSeasonBundleFromTexts(
+  inputs: SeasonSourceText[],
+  baseSources: string[] = [],
+): MultiSeasonArchiveBundle {
   interface Agg {
     code: number | null;
     normName: string;
@@ -311,7 +355,7 @@ async function fetchAndParseArchives(): Promise<MultiSeasonArchiveBundle> {
 
   const aggByCode = new Map<number, Agg>();
   const aggByName = new Map<string, Agg>();
-  const sources: string[] = ['2026/27 (live official FPL API)'];
+  const sources: string[] = [...baseSources];
   const coverage: SeasonCoverageRow[] = [];
   let totalRowsLoaded = 0;
   let priorSeasonTeamStrengthsByCode = new Map<number, TeamStrengths>();
@@ -324,17 +368,14 @@ async function fetchAndParseArchives(): Promise<MultiSeasonArchiveBundle> {
   };
   const dcRows: Array<{ playerKey: string; position: Position; minutes: number; defCon: number; hasDefCon: boolean }> = [];
 
-  for (const cfg of SEASON_URLS) {
-    const [gwText, playersText, fixturesText, teamsText] = await Promise.all([
-      fetchTextSafe(cfg.gwUrl),
-      fetchTextSafe(cfg.playersUrl),
-      cfg.season === '2025/26' ? fetchTextSafe(cfg.fixturesUrl) : Promise.resolve(null),
-      cfg.season === '2025/26' ? fetchTextSafe(cfg.teamsUrl) : Promise.resolve(null),
-    ]);
+  for (const cfg of inputs) {
+    const { gwText, playersText } = cfg;
+    const fixturesText = cfg.fixturesText ?? null;
+    const teamsText = cfg.teamsText ?? null;
     if (!gwText) continue;
 
     // Build prior-season team strengths keyed by persistent FPL team code for early-season carryover
-    if (cfg.season === '2025/26' && fixturesText && teamsText) {
+    if (cfg.computeTeamStrengths && fixturesText && teamsText) {
       const tLines = teamsText.split(/\r?\n/);
       const th = parseCsvLine(tLines[0] ?? '').map((h) => h.trim());
       const iTId = th.indexOf('id');
@@ -677,13 +718,6 @@ async function fetchAndParseArchives(): Promise<MultiSeasonArchiveBundle> {
     coverage,
     priorSeasonTeamStrengthsByCode,
   };
-
-  try {
-    fs.mkdirSync(CACHE_DIR, { recursive: true });
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(serializeBundle(bundle)), 'utf8');
-  } catch {
-    // Non-fatal
-  }
   return bundle;
 }
 
@@ -859,6 +893,9 @@ export async function getSeason202526WalkForwardDataset(): Promise<SeasonWalkFor
       xG: Number(c[col('expected_goals')] ?? 0),
       xA: Number(c[col('expected_assists')] ?? 0),
       xGC: Number(c[col('expected_goals_conceded')] ?? 0),
+      ownGoals: og,
+      penaltiesSaved: penSaved,
+      penaltiesMissed: penMissed,
       kickoffTime: fx.kickoffTime,
     });
   }

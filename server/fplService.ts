@@ -186,6 +186,155 @@ export function deriveGameweekProgress(events: any[], fixtures: any[]): Gameweek
   };
 }
 
+/**
+ * Parses a live FPL `/event/{gw}/live/` element entry into per-fixture HistoricalPlayerMatch records.
+ * Uses exact per-fixture `explain[].stats` counts for Double Gameweeks (instead of blindly dividing
+ * GW totals by fixture count), allocates `starts` strictly to fixtures with minutes > 0, and splits
+ * non-explain continuous metrics (xG/xA/xGC/ICT) proportionally by minutes played.
+ */
+export function parseLiveElementFixtureMatches(
+  entry: any,
+  meta: { teamId: number; position: ReturnType<typeof elementTypeToPosition> },
+  gw: number,
+  fixtureById: Map<number, any>,
+): HistoricalPlayerMatch[] {
+  const playerId = Number(entry?.id);
+  const st = entry?.stats ?? {};
+  const explainArr: any[] = Array.isArray(entry?.explain) ? entry.explain : [];
+  if (explainArr.length === 0) return [];
+
+  const validExplain: Array<{ exp: any; fx: any }> = [];
+  for (const exp of explainArr) {
+    const fx = fixtureById.get(Number(exp?.fixture));
+    if (!fx) continue;
+    // Skip fixtures that have not started yet (check per-fixture minutes, not GW total, so live DGWs
+    // don't include an unstarted second fixture when Fixture 1 already finished with st.minutes > 0).
+    const expHasMins =
+      Array.isArray(exp?.stats) &&
+      exp.stats.some((s: any) => s?.identifier === 'minutes' && Number(s?.value ?? 0) > 0);
+    if (!fx.started && !fx.finished && !fx.finished_provisional && !expHasMins) continue;
+    validExplain.push({ exp, fx });
+  }
+  if (validExplain.length === 0) return [];
+
+  const out: HistoricalPlayerMatch[] = [];
+  if (validExplain.length === 1) {
+    const { fx } = validExplain[0];
+    const wasHome = Number(fx.team_h) === meta.teamId;
+    const opponentId = wasHome ? Number(fx.team_a) : Number(fx.team_h);
+    out.push({
+      playerId,
+      teamId: meta.teamId,
+      opponentId,
+      position: meta.position,
+      event: gw,
+      wasHome,
+      minutes: Number(st.minutes ?? 0),
+      starts: Number(st.starts ?? 0) > 0 ? 1 : 0,
+      totalPoints: Number(st.total_points ?? 0),
+      goalsScored: Number(st.goals_scored ?? 0),
+      assists: Number(st.assists ?? 0),
+      cleanSheets: Number(st.clean_sheets ?? 0) > 0 ? 1 : 0,
+      goalsConceded: Number(st.goals_conceded ?? 0),
+      saves: Number(st.saves ?? 0),
+      yellowCards: Number(st.yellow_cards ?? 0),
+      redCards: Number(st.red_cards ?? 0),
+      bonus: Number(st.bonus ?? 0),
+      bps: Number(st.bps ?? 0),
+      creativity: Number(st.creativity ?? 0),
+      threat: Number(st.threat ?? 0),
+      influence: Number(st.influence ?? 0),
+      defCon: Number(st.defensive_contribution ?? 0),
+      xG: Number(st.expected_goals ?? 0),
+      xA: Number(st.expected_assists ?? 0),
+      xGC: Number(st.expected_goals_conceded ?? 0),
+      ownGoals: Number(st.own_goals ?? 0),
+      penaltiesSaved: Number(st.penalties_saved ?? 0),
+      penaltiesMissed: Number(st.penalties_missed ?? 0),
+      kickoffTime: fx.kickoff_time ?? null,
+    });
+    return out;
+  }
+
+  // Multi-fixture DGW handling using exact per-fixture explain[].stats
+  const hasPerFxStats = validExplain.some((e) => Array.isArray(e.exp?.stats) && e.exp.stats.length > 0);
+  const parsedFx = validExplain.map(({ fx, exp }) => {
+    const statMap = new Map<string, { value: number; points: number }>();
+    let expPts = 0;
+    if (Array.isArray(exp?.stats)) {
+      for (const s of exp.stats) {
+        const id = String(s?.identifier ?? '');
+        const val = Number(s?.value ?? 0);
+        const pts = Number(s?.points ?? 0);
+        const prev = statMap.get(id);
+        statMap.set(id, prev ? { value: prev.value + val, points: prev.points + pts } : { value: val, points: pts });
+        expPts += pts;
+      }
+    }
+    const fxMinutes = hasPerFxStats
+      ? Math.round(statMap.get('minutes')?.value ?? 0)
+      : Math.round(Number(st.minutes ?? 0) / validExplain.length);
+    return { fx, statMap, expPts, fxMinutes };
+  });
+
+  const totalFxMins = parsedFx.reduce((s, p) => s + p.fxMinutes, 0);
+  const totalStarts = Math.max(0, Math.round(Number(st.starts ?? 0)));
+  const startsAlloc = new Array<number>(parsedFx.length).fill(0);
+  if (totalStarts >= parsedFx.length) {
+    for (let i = 0; i < parsedFx.length; i++) startsAlloc[i] = parsedFx[i].fxMinutes > 0 ? 1 : 0;
+  } else if (totalStarts > 0) {
+    const ranked = parsedFx
+      .map((p, i) => ({ i, mins: p.fxMinutes }))
+      .filter((x) => x.mins > 0)
+      .sort((a, b) => b.mins - a.mins);
+    for (let k = 0; k < Math.min(totalStarts, ranked.length); k++) startsAlloc[ranked[k].i] = 1;
+  }
+
+  for (let i = 0; i < parsedFx.length; i++) {
+    const { fx, statMap, expPts, fxMinutes } = parsedFx[i];
+    const wasHome = Number(fx.team_h) === meta.teamId;
+    const opponentId = wasHome ? Number(fx.team_a) : Number(fx.team_h);
+    const minShare = totalFxMins > 0 ? fxMinutes / totalFxMins : 1 / parsedFx.length;
+    const getStat = (key: string, fallbackGW: number) =>
+      hasPerFxStats ? (statMap.get(key)?.value ?? 0) : fallbackGW * minShare;
+
+    out.push({
+      playerId,
+      teamId: meta.teamId,
+      opponentId,
+      position: meta.position,
+      event: gw,
+      wasHome,
+      minutes: fxMinutes,
+      starts: startsAlloc[i],
+      totalPoints: hasPerFxStats ? expPts : Number(st.total_points ?? 0) * minShare,
+      goalsScored: getStat('goals_scored', Number(st.goals_scored ?? 0)),
+      assists: getStat('assists', Number(st.assists ?? 0)),
+      cleanSheets: hasPerFxStats
+        ? ((statMap.get('clean_sheets')?.value ?? 0) > 0 ? 1 : 0)
+        : (fxMinutes >= 60 && Number(st.clean_sheets ?? 0) > 0 ? 1 : 0),
+      goalsConceded: getStat('goals_conceded', Number(st.goals_conceded ?? 0)),
+      saves: getStat('saves', Number(st.saves ?? 0)),
+      yellowCards: getStat('yellow_cards', Number(st.yellow_cards ?? 0)),
+      redCards: getStat('red_cards', Number(st.red_cards ?? 0)),
+      bonus: getStat('bonus', Number(st.bonus ?? 0)),
+      bps: getStat('bps', Number(st.bps ?? 0)),
+      creativity: Number(st.creativity ?? 0) * minShare,
+      threat: Number(st.threat ?? 0) * minShare,
+      influence: Number(st.influence ?? 0) * minShare,
+      defCon: getStat('defensive_contribution', Number(st.defensive_contribution ?? 0)),
+      xG: Number(st.expected_goals ?? 0) * minShare,
+      xA: Number(st.expected_assists ?? 0) * minShare,
+      xGC: Number(st.expected_goals_conceded ?? 0) * minShare,
+      ownGoals: getStat('own_goals', Number(st.own_goals ?? 0)),
+      penaltiesSaved: getStat('penalties_saved', Number(st.penalties_saved ?? 0)),
+      penaltiesMissed: getStat('penalties_missed', Number(st.penalties_missed ?? 0)),
+      kickoffTime: fx.kickoff_time ?? null,
+    });
+  }
+  return out;
+}
+
 async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
   const activeRawTtl = rawBundleCache?.isLiveGWInProgress ? RAW_LIVE_TTL_MS : RAW_TTL_MS;
   if (!forceRefresh && rawBundleCache && Date.now() - rawBundleCache.fetchedAt < activeRawTtl) {
@@ -246,49 +395,8 @@ async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
       const playerId = Number(entry.id);
       const meta = elMeta.get(playerId);
       if (!meta) continue;
-      const st = entry.stats ?? {};
-      const explainArr: any[] = Array.isArray(entry.explain) ? entry.explain : [];
-
-      if (explainArr.length === 0) continue;
-      // Match first fixture in explain for team opponent/kickoff (handle DGWs per fixture below)
-      for (const exp of explainArr) {
-        const fx = fixtureById.get(Number(exp.fixture));
-        if (!fx) continue;
-        // Skip fixtures that have not started yet
-        if (!fx.started && !fx.finished && !fx.finished_provisional && Number(st.minutes ?? 0) === 0) continue;
-        const wasHome = Number(fx.team_h) === meta.teamId;
-        const opponentId = wasHome ? Number(fx.team_a) : Number(fx.team_h);
-        const scale = explainArr.length > 1 ? 1 / explainArr.length : 1;
-
-        allMatches.push({
-          playerId,
-          teamId: meta.teamId,
-          opponentId,
-          position: meta.position,
-          event: gw,
-          wasHome,
-          minutes: Math.round(Number(st.minutes ?? 0) * scale),
-          starts: Number(st.starts ?? 0) > 0 ? 1 : 0,
-          totalPoints: Number(st.total_points ?? 0) * scale,
-          goalsScored: Number(st.goals_scored ?? 0) * scale,
-          assists: Number(st.assists ?? 0) * scale,
-          cleanSheets: Number(st.clean_sheets ?? 0) > 0 ? 1 : 0,
-          goalsConceded: Number(st.goals_conceded ?? 0) * scale,
-          saves: Number(st.saves ?? 0) * scale,
-          yellowCards: Number(st.yellow_cards ?? 0) * scale,
-          redCards: Number(st.red_cards ?? 0) * scale,
-          bonus: Number(st.bonus ?? 0) * scale,
-          bps: Number(st.bps ?? 0) * scale,
-          creativity: Number(st.creativity ?? 0) * scale,
-          threat: Number(st.threat ?? 0) * scale,
-          influence: Number(st.influence ?? 0) * scale,
-          defCon: Number(st.defensive_contribution ?? 0) * scale,
-          xG: Number(st.expected_goals ?? 0) * scale,
-          xA: Number(st.expected_assists ?? 0) * scale,
-          xGC: Number(st.expected_goals_conceded ?? 0) * scale,
-          kickoffTime: fx.kickoff_time ?? null,
-        });
-      }
+      const parsed = parseLiveElementFixtureMatches(entry, meta, gw, fixtureById);
+      for (const m of parsed) allMatches.push(m);
     }
   }
 
@@ -604,7 +712,7 @@ export async function getDashboardPayload(
     priorSeasonTeamStrengths: priorSeasonTeamStrengthsByTeamId,
   });
 
-  // Compute current pre-nextGW team strengths with prior-season carryover & 50% xG/xGC blend (100% parity with walk-forward)
+  // Compute current pre-nextGW team strengths with prior-season carryover & 65% xG/xGC blend (100% parity with walk-forward)
   const liveStrengths = computeTeamStrengthsPreDeadline(
     fixtureRecords,
     bundle.nextGW,
@@ -612,7 +720,7 @@ export async function getDashboardPayload(
     wf.models.MID.decay,
     priorSeasonTeamStrengthsByTeamId,
     allMatches,
-    0.5,
+    0.65,
   );
 
   // Build real Premier League team standings from actual finished fixtures + player xG/xGC totals
@@ -621,10 +729,10 @@ export async function getDashboardPayload(
   for (const m of allMatches) {
     teamXGMap.set(m.teamId, (teamXGMap.get(m.teamId) ?? 0) + m.xG);
   }
-  // Use max player xGC per fixture per team to approximate team xGC accurately
+  // Use max player xGC per fixture per team (DGW-safe key) to approximate team xGC accurately
   const matchTeamXGC = new Map<string, number>();
   for (const m of allMatches) {
-    const key = `${m.event}-${m.teamId}`;
+    const key = `${m.event}-${m.teamId}-${m.opponentId}-${m.wasHome ? 1 : 0}`;
     const cur = matchTeamXGC.get(key) ?? 0;
     if (m.xGC > cur) matchTeamXGC.set(key, m.xGC);
   }
@@ -870,10 +978,50 @@ export async function getDashboardPayload(
     normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
   }
 
-  // Pass C: Score normalized nextGW projections, populate 10k match-sim inputs, and project 6-GW horizon
+  // Pass C: Score normalized nextGW projections, populate 10k match-sim inputs, and build normalized 6-GW horizon
   const refIso = bundle.nextGWDeadline ?? new Date(bundle.fetchedAt).toISOString();
+  const horizonFvByPlayer = new Map<number, Array<FeatureVector[]>>();
+  const horizonNormGroups = new Map<string, Array<{ position: ReturnType<typeof elementTypeToPosition>; fv: FeatureVector }>>();
+
+  // Pass C1: Extract horizon feature vectors for offsets 1..5 and group per (targetEvent, fixture, team) for pStart normalization
   for (const item of pendingPlayers) {
-    const { el, id, teamId, position, avail, setPieces, prior, upcomingAll, isBlankNext, msPrior, matchMethod, nextFxEntries, baseFv } = item;
+    const { el, id, teamId, position, avail, prior, upcomingAll, msPrior } = item;
+    const hasRecentMinutes = prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
+    const weeks: Array<FeatureVector[]> = [[]]; // index 0 reserved for nextGW
+    for (let offset = 1; offset < 6; offset++) {
+      const targetEvent = bundle.nextGW + offset;
+      const gFx = upcomingAll.filter((f) => f.event === targetEvent);
+      const weekFvs: FeatureVector[] = [];
+      for (const fx of gFx) {
+        const futureAvail = deriveHorizonAvailabilityFactor(el, avail.factor, fx.kickoffTime, offset, refIso);
+        const fv = extractPlayerFixtureFeatures({
+          playerId: id, teamId, position, opponentId: fx.opponentId, wasHome: fx.isHome,
+          cutoffEvent: bundle.nextGW, targetKickoffTime: fx.kickoffTime, priorMatches: prior,
+          teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: futureAvail,
+          multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
+          physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+        });
+        weekFvs.push(fv);
+        if (hasRecentMinutes) {
+          const normKey = `${targetEvent}:${fx.opponentId}:${fx.isHome ? 1 : 0}:${teamId}`;
+          const grp = horizonNormGroups.get(normKey);
+          if (grp) grp.push({ position, fv });
+          else horizonNormGroups.set(normKey, [{ position, fv }]);
+        }
+      }
+      weeks.push(weekFvs);
+    }
+    horizonFvByPlayer.set(id, weeks);
+  }
+
+  // Pass C2: Apply shared club-level pStart normalization identically to horizon weeks 1..5
+  for (const clubEntries of horizonNormGroups.values()) {
+    normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
+  }
+
+  // Pass C3: Score normalized nextGW and horizon weeks 1..5
+  for (const item of pendingPlayers) {
+    const { el, id, teamId, position, avail, setPieces, prior, isBlankNext, msPrior, matchMethod, nextFxEntries, baseFv } = item;
     const model = wf.models[position];
     perPlayerBaseFv.set(id, baseFv);
 
@@ -909,29 +1057,21 @@ export async function getDashboardPayload(
 
     let fiveGwXPts = 0;
     const horizonGwXPts: number[] = [];
+    const playerHorizonFvs = horizonFvByPlayer.get(id) ?? [];
     for (let offset = 0; offset < 6; offset++) {
-      const targetEvent = bundle.nextGW + offset;
-      const gFx = upcomingAll.filter((f) => f.event === targetEvent);
-      if (gFx.length === 0) {
-        horizonGwXPts.push(0);
-        continue;
-      }
-      // Offset 0 ALWAYS matches exact nextGwXPts (including 0 when ruled out / avail === 0)
+      // Offset 0 ALWAYS matches exact nextGwXPts (including 0 when ruled out / avail === 0 / blank)
       if (offset === 0) {
         horizonGwXPts.push(round2(nextGwXPts));
         fiveGwXPts += nextGwXPts;
         continue;
       }
+      const weekFvs = playerHorizonFvs[offset] ?? [];
+      if (weekFvs.length === 0) {
+        horizonGwXPts.push(0);
+        continue;
+      }
       let weekPts = 0;
-      for (const fx of gFx) {
-        const futureAvail = deriveHorizonAvailabilityFactor(el, avail.factor, fx.kickoffTime, offset, refIso);
-        const fv = extractPlayerFixtureFeatures({
-          playerId: id, teamId, position, opponentId: fx.opponentId, wasHome: fx.isHome,
-          cutoffEvent: bundle.nextGW, targetKickoffTime: fx.kickoffTime, priorMatches: prior,
-          teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: futureAvail,
-          multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
-          physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
-        });
+      for (const fv of weekFvs) {
         weekPts += predictFromModel(model, fv).expectedPoints;
       }
       horizonGwXPts.push(round2(weekPts));

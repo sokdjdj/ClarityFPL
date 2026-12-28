@@ -8,6 +8,7 @@ import {
   buildCaptainRecommendations,
   buildDixonColesCdf,
   computeCleanSheetProb,
+  computeExpectedGkpSaves90,
   computeHaul10Prob,
   computeTeamStrengthsPreDeadline,
   dixonColesTau,
@@ -38,6 +39,7 @@ import {
   deriveGameweekProgress,
   deriveHorizonAvailabilityFactor,
   diffSnapshotChanges,
+  parseLiveElementFixtureMatches,
   reconcilePostPicksTransfers,
   reconstructSellingPrice,
   resolveLatestPicksGW,
@@ -1480,7 +1482,7 @@ test('Verified model upgrades (v5.1): opponent-adjusted xG, spike damping, GKP p
   });
   assert.ok(fvSpike.xGPer90 < fvSteady.xGPer90, `Spiky 2.0/0.0 xGPer90 (${fvSpike.xGPer90}) must be damped below steady 1.0/1.0 (${fvSteady.xGPer90})`);
 
-  // 3. Analytical GKP penalty-save EV (+0.08 * p60Plus)
+  // 3. Analytical GKP penalty-save EV (net of GKP OG: +0.055 * p60Plus) & affine fixture-driven saves model
   const gkHist: HistoricalPlayerMatch[] = [1, 2, 3].map((ev) => ({
     ...sampleHistory[0], event: ev, playerId: 1, position: 'GKP', teamId: 1, opponentId: 1, saves: 3, defCon: 0,
   }));
@@ -1489,9 +1491,11 @@ test('Verified model upgrades (v5.1): opponent-adjusted xG, spike damping, GKP p
     targetKickoffTime: null, priorMatches: gkHist, teamStrengths: strengths, fixtures: [], window: 'recent_5',
   });
   const m60Frac = Math.min(1, Math.max(0.72, fvGkp.avgMinsWhen60Plus / 90));
-  const condSavesMean = Math.min(5.6, Math.max(1.0, fvGkp.savesPer90 * 0.55 + fvGkp.expectedTeamGA * 2.1 * 0.45));
+  const condSavesMean = computeExpectedGkpSaves90(fvGkp.savesPer90, fvGkp.expectedTeamGA);
   const savesOnly = fvGkp.p60Plus * poissonFloorDiv(condSavesMean * m60Frac, 3) + Math.max(0, fvGkp.pPlay - fvGkp.p60Plus) * poissonFloorDiv(condSavesMean * (20 / 90), 3);
-  assert.ok(Math.abs((fvGkp.savesExpected - savesOnly) - fvGkp.p60Plus * 0.08) < 1e-6, 'GKP savesExpected must include exact +0.08*p60Plus penalty-save EV');
+  assert.ok(Math.abs((fvGkp.savesOnlyExpected ?? 0) - savesOnly) < 1e-6, 'GKP savesOnlyExpected must match affine fixture-driven saves formula');
+  assert.ok(Math.abs((fvGkp.gkpPenSaveEv ?? 0) - fvGkp.p60Plus * 0.055) < 1e-6, 'GKP gkpPenSaveEv must match calibrated +0.055*p60Plus net EV');
+  assert.ok(Math.abs((fvGkp.savesExpected - savesOnly) - fvGkp.p60Plus * 0.055) < 1e-6, 'GKP savesExpected must equal savesOnly + calibrated pen-save EV');
 
   // 4. Club-level pStart normalization rescales bloated outfield sum toward 10 while keeping 0%-available players strictly 0
   const clubEntries: Array<{ position: 'GKP' | 'DEF' | 'MID' | 'FWD'; fv: ReturnType<typeof extractPlayerFixtureFeatures> }> = [];
@@ -1828,6 +1832,224 @@ test('Value & Strategy view and hovering LiveChangeAlertBanner are removed and S
   const fplSrc = fs.readFileSync('server/fplService.ts', 'utf8');
   assert.equal(fplSrc.includes('dashboardCache.clear()'), true, 'retrain must clear all cached windows');
   assert.equal(fplSrc.includes("cache: noStore ? 'no-store' : 'default'"), true, 'forceRefresh must bypass HTTP cache');
+});
+
+test('Step 1b: parseLiveElementFixtureMatches handles DGW 90+0 exactly without splitting into two 45-min starts', () => {
+  const fixtureById = new Map<number, any>([
+    [101, { id: 101, team_h: 1, team_a: 2, started: true, finished: true, kickoff_time: '2026-12-20T15:00:00Z' }],
+    [102, { id: 102, team_h: 3, team_a: 1, started: true, finished: true, kickoff_time: '2026-12-23T19:45:00Z' }],
+  ]);
+  const entry = {
+    id: 42,
+    stats: {
+      minutes: 90,
+      starts: 1,
+      total_points: 8,
+      goals_scored: 0,
+      assists: 0,
+      clean_sheets: 1,
+      goals_conceded: 0,
+      saves: 0,
+      yellow_cards: 0,
+      red_cards: 0,
+      bonus: 0,
+      bps: 28,
+      defensive_contribution: 11,
+      expected_goals: 0.12,
+      expected_assists: 0.08,
+      expected_goals_conceded: 0.75,
+      creativity: 10,
+      threat: 8,
+      influence: 22,
+      own_goals: 0,
+      penalties_saved: 0,
+      penalties_missed: 0,
+    },
+    explain: [
+      {
+        fixture: 101,
+        stats: [
+          { identifier: 'minutes', points: 2, value: 90 },
+          { identifier: 'clean_sheets', points: 4, value: 1 },
+          { identifier: 'defensive_contribution', points: 2, value: 11 },
+          { identifier: 'bps', points: 0, value: 28 },
+        ],
+      },
+      {
+        fixture: 102,
+        stats: [],
+      },
+    ],
+  };
+  const parsed = parseLiveElementFixtureMatches(entry, { teamId: 1, position: 'DEF' }, 17, fixtureById);
+  assert.equal(parsed.length, 2);
+  const fx1 = parsed.find((m) => m.opponentId === 2)!;
+  const fx2 = parsed.find((m) => m.opponentId === 3)!;
+  assert.equal(fx1.minutes, 90);
+  assert.equal(fx1.starts, 1);
+  assert.equal(fx1.cleanSheets, 1);
+  assert.equal(fx1.defCon, 11);
+  assert.equal(fx1.totalPoints, 8);
+  assert.ok(Math.abs(fx1.xGC - 0.75) < 1e-6);
+  assert.equal(fx2.minutes, 0);
+  assert.equal(fx2.starts, 0);
+  assert.equal(fx2.cleanSheets, 0);
+  assert.equal(fx2.defCon, 0);
+  assert.equal(fx2.totalPoints, 0);
+  assert.equal(fx2.xGC, 0);
+
+  // During a live DGW where Fixture 1 is finished (st.minutes = 90) and Fixture 2 hasn't kicked off yet,
+  // Fixture 2 MUST be skipped (not ingested as a fake 0-minute match).
+  const liveDgwFixtures = new Map<number, any>([
+    [101, { id: 101, team_h: 1, team_a: 2, started: true, finished: true, kickoff_time: '2026-12-20T15:00:00Z' }],
+    [102, { id: 102, team_h: 3, team_a: 1, started: false, finished: false, finished_provisional: false, kickoff_time: '2026-12-23T19:45:00Z' }],
+  ]);
+  const liveDgwParsed = parseLiveElementFixtureMatches(entry, { teamId: 1, position: 'DEF' }, 17, liveDgwFixtures);
+  assert.equal(liveDgwParsed.length, 1, 'Unstarted second DGW fixture must be skipped even when GW total minutes > 0');
+  assert.equal(liveDgwParsed[0].opponentId, 2);
+  assert.equal(liveDgwParsed[0].minutes, 90);
+});
+
+test('Step 1d: zero-recent-minutes backup GKP is capped at <=0.02 pStart and does not dilute starter simulation', () => {
+  const strengths = computeTeamStrengthsPreDeadline(sampleFixtures.slice(0, 2), 10, [1, 2]);
+  const logisticRows: Array<{ x: number[]; started: 0 | 1; played60: 0 | 1; played: 0 | 1; weight: number }> = [];
+  for (let i = 0; i < 180; i++) {
+    const isStarter = i % 2 === 0;
+    const hist: HistoricalPlayerMatch[] = [6, 7, 8, 9].map((ev) => ({
+      ...sampleHistory[0], event: ev, playerId: 500 + i, position: i % 6 === 0 ? 'GKP' : 'DEF',
+      minutes: isStarter ? 90 : 0, starts: isStarter ? 1 : 0,
+    }));
+    const x = extractMinutesLogisticFeatures({
+      historyDesc: [...hist].reverse(), cutoffEvent: 10, position: i % 6 === 0 ? 'GKP' : 'DEF',
+      wasHome: true, restDays: 7, multiSeasonPrior: null,
+    });
+    logisticRows.push({ x, started: isStarter ? 1 : 0, played60: isStarter ? 1 : 0, played: isStarter ? 1 : 0, weight: 1 });
+  }
+  const minModel = fitMinutesLogisticModel(logisticRows, 10);
+  assert.ok(minModel);
+
+  const starterHist: HistoricalPlayerMatch[] = [6, 7, 8, 9].map((ev) => ({
+    ...sampleHistory[0], event: ev, playerId: 1, position: 'GKP', minutes: 90, starts: 1, saves: 3, bps: 22, defCon: 0,
+  }));
+  const backupHist: HistoricalPlayerMatch[] = [1, 2].map((ev) => ({
+    ...sampleHistory[0], event: ev, playerId: 2, position: 'GKP', minutes: 0, starts: 0, saves: 0, bps: 0, defCon: 0,
+  }));
+
+  const fvStarter = extractPlayerFixtureFeatures({
+    playerId: 1, teamId: 1, position: 'GKP', opponentId: 2, wasHome: true, cutoffEvent: 10,
+    targetKickoffTime: null, priorMatches: starterHist, teamStrengths: strengths, fixtures: [],
+    window: 'season_ewma', minutesModel: minModel,
+  });
+  const fvBackup1 = extractPlayerFixtureFeatures({
+    playerId: 2, teamId: 1, position: 'GKP', opponentId: 2, wasHome: true, cutoffEvent: 10,
+    targetKickoffTime: null, priorMatches: backupHist, teamStrengths: strengths, fixtures: [],
+    window: 'season_ewma', minutesModel: minModel,
+  });
+  const fvBackup2 = extractPlayerFixtureFeatures({
+    playerId: 3, teamId: 1, position: 'GKP', opponentId: 2, wasHome: true, cutoffEvent: 10,
+    targetKickoffTime: null, priorMatches: [], teamStrengths: strengths, fixtures: [],
+    window: 'season_ewma', minutesModel: minModel,
+  });
+
+  assert.ok(fvBackup1.pStart <= 0.02, `Inactive backup GKP pStart must be <= 0.02, got ${fvBackup1.pStart}`);
+  assert.ok(fvBackup2.pStart <= 0.02, `Unplayed backup GKP pStart must be <= 0.02, got ${fvBackup2.pStart}`);
+  assert.ok(fvStarter.pStart + fvBackup1.pStart + fvBackup2.pStart <= 1.01, 'Team GKP pStart sum must not bloat past 1.0');
+
+  const sim = simulateMatchFixture10k({
+    fixtureId: 777, homeTeamId: 1, awayTeamId: 2,
+    homePlayers: [
+      { playerId: 1, teamId: 1, position: 'GKP', fv: fvStarter },
+      { playerId: 2, teamId: 1, position: 'GKP', fv: fvBackup1 },
+      { playerId: 3, teamId: 1, position: 'GKP', fv: fvBackup2 },
+    ],
+    awayPlayers: [],
+    lambdaHome: 1.4, lambdaAway: 1.1, draws: 2000, seed: 12345,
+  });
+  const starterDist = sim.players.get(1)!;
+  let startedCount = 0;
+  for (let d = 0; d < 2000; d++) if (starterDist.minsDraws[d] >= 60) startedCount++;
+  const empStartRate = startedCount / 2000;
+  assert.ok(empStartRate >= fvStarter.pStart - 0.05, `Starter GKP sim rate (${empStartRate.toFixed(3)}) must not be diluted below pStart (${fvStarter.pStart.toFixed(3)})`);
+});
+
+test('Step 4d & 4e: event-driven GKP/DEF bonus lifts with CS odds and saves, and venue-aware DEF Def-Con favors away vs strong attack', () => {
+  const strengths = new Map<number, TeamStrengths>([
+    [1, { attackHome: 1.0, attackAway: 1.0, defenceHome: 0.72, defenceAway: 0.72, leagueAvgGoals: 1.38, homeAdv: 1.06, awayAdv: 0.94 }],
+    [2, { attackHome: 1.35, attackAway: 1.35, defenceHome: 1.25, defenceAway: 1.25, leagueAvgGoals: 1.38, homeAdv: 1.06, awayAdv: 0.94 }],
+    [3, { attackHome: 0.75, attackAway: 0.75, defenceHome: 1.25, defenceAway: 1.25, leagueAvgGoals: 1.38, homeAdv: 1.06, awayAdv: 0.94 }],
+  ]);
+  const gkHist = [1, 2, 3, 4].map((ev) => ({
+    ...sampleHistory[0], event: ev, playerId: 1, position: 'GKP' as const, teamId: 1, opponentId: 3, saves: 3, bps: 20, defCon: 0,
+  }));
+  const gkHighCs = extractPlayerFixtureFeatures({
+    playerId: 1, teamId: 1, position: 'GKP', opponentId: 3, wasHome: true, cutoffEvent: 5,
+    targetKickoffTime: null, priorMatches: gkHist, teamStrengths: strengths, fixtures: [], window: 'season_ewma',
+  });
+  const gkLowCs = extractPlayerFixtureFeatures({
+    playerId: 1, teamId: 1, position: 'GKP', opponentId: 2, wasHome: false, cutoffEvent: 5,
+    targetKickoffTime: null, priorMatches: gkHist, teamStrengths: strengths, fixtures: [], window: 'season_ewma',
+  });
+  assert.ok(gkHighCs.rawBonusExpected > gkLowCs.rawBonusExpected, 'GKP event-driven bonus must rise with clean-sheet probability');
+
+  const defHist = [1, 2, 3, 4].map((ev) => ({
+    ...sampleHistory[0], event: ev, playerId: 5, position: 'DEF' as const, teamId: 1, opponentId: 3, defCon: 8, bps: 20,
+  }));
+  const defHomeWeak = extractPlayerFixtureFeatures({
+    playerId: 5, teamId: 1, position: 'DEF', opponentId: 3, wasHome: true, cutoffEvent: 5,
+    targetKickoffTime: null, priorMatches: defHist, teamStrengths: strengths, fixtures: [], window: 'season_ewma',
+  });
+  const defAwayStrong = extractPlayerFixtureFeatures({
+    playerId: 5, teamId: 1, position: 'DEF', opponentId: 2, wasHome: false, cutoffEvent: 5,
+    targetKickoffTime: null, priorMatches: defHist, teamStrengths: strengths, fixtures: [], window: 'season_ewma',
+  });
+  assert.ok(defAwayStrong.defConProb > defHomeWeak.defConProb, 'Away DEF vs strong attack must have higher Def-Con prob than home DEF vs weak attack');
+  assert.ok(defHomeWeak.rawBonusExpected > defAwayStrong.rawBonusExpected, 'DEF event-driven bonus must rise with clean-sheet probability');
+});
+
+test('Step 5a: beam search charges -4 hit when starting from 0 FTs and executing a GW1 transfer', () => {
+  const mk = (id: number, teamId: number, pos: 'GKP' | 'DEF' | 'MID' | 'FWD', price: number, xPts: number): PlayerPrediction => ({
+    id, code: id, webName: `P${id}`, fullName: `P${id}`, teamId, teamName: `T${teamId}`, teamShort: `T${teamId}`,
+    position: pos, price, ownershipPct: 10, status: 'a', chanceOfPlaying: 100, news: '', totalPoints: 40, form: 4,
+    minutes: 800, starts: 9, goalsScored: 1, assists: 1, cleanSheets: 2, goalsConceded: 8, saves: 0, yellowCards: 0, redCards: 0,
+    bonus: 1, bps: 140, defCon: 30, xGPer90: 0.15, xAPer90: 0.1, xGCPer90: 1.2, defConPer90: 5, bpsPer90: 18,
+    expectedMinutes: 85, pPlay: 0.95, pStart: 0.9, p60Plus: 0.88, defConProb: 0.2, cleanSheetProb: 0.3,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, xPts, xPts, xPts, xPts, xPts],
+    ptsPerMillion5GW: Number(((xPts * 5) / price).toFixed(2)), rating10: 7,
+    simMeanXPts: xPts, intervalLow: 1, intervalHigh: 8, pBlank2OrLess: 0.3, pHaul10Plus: 0.1, consistencyPct: 45,
+    setPieceRoles: [], teamFitnessScore: 84, restDaysNext: 7, opponentStrengthMult: 1, nextOpponentLabel: 'OPP (H)',
+    nextFixtures: [{ event: 18, opponentId: 99, opponentShort: 'OPP', isHome: true, fdr: 3, kickoffTime: null }],
+    isBlankNext: false, isDgwNext: false,
+    breakdown: { appearance: 1.9, xG: 0.8, xA: 0.4, xCS: 0.4, defCon: 0.3, bonusSaves: 0.3, cardsMomentum: 0 },
+    hasMultiSeasonPrior: true, matchMethod: 'code', transfersInEvent: 100, transfersOutEvent: 50,
+  });
+  const squad = [
+    mk(1, 1, 'GKP', 4.5, 3.0), mk(2, 2, 'GKP', 4.0, 2.0),
+    mk(3, 3, 'DEF', 5.0, 3.0), mk(4, 4, 'DEF', 5.0, 3.0), mk(5, 5, 'DEF', 4.5, 3.2), mk(6, 6, 'DEF', 4.5, 3.1), mk(7, 7, 'DEF', 4.0, 2.0),
+    mk(8, 8, 'MID', 8.0, 2.2), mk(9, 9, 'MID', 7.0, 2.2), mk(10, 10, 'MID', 6.5, 4.0), mk(11, 11, 'MID', 5.5, 3.8), mk(12, 12, 'MID', 5.0, 2.2),
+    mk(13, 13, 'FWD', 8.0, 4.5), mk(14, 14, 'FWD', 6.5, 3.6), mk(15, 15, 'FWD', 5.0, 2.0),
+  ];
+  const extras = [
+    mk(21, 16, 'MID', 7.5, 5.2),
+    mk(22, 17, 'MID', 7.0, 5.0),
+  ];
+  const solved = solveMultiGwTransferPlans({
+    squadPlayers: squad,
+    allPlayers: [...squad, ...extras],
+    bank: 0.5,
+    freeTransfers: 0,
+    horizonGWs: 6,
+  });
+  const firstGw = squad[0].nextFixtures[0].event;
+  for (const plan of solved.plans) {
+    const gw1Moves = plan.moves.filter((m) => m.gw === firstGw).length;
+    if (gw1Moves > 0) {
+      assert.ok(
+        plan.hitsTaken >= gw1Moves,
+        `Plan "${plan.label}" starting from 0 FTs with ${gw1Moves} GW${firstGw} move(s) must charge >= ${gw1Moves} hit(s), got ${plan.hitsTaken}`,
+      );
+      assert.equal(plan.hitCost, plan.hitsTaken * 4);
+    }
+  }
 });
 
 

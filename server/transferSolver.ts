@@ -123,9 +123,15 @@ export function scoreSquadForWeek(
     return bestScore + capBonus * capMult + bench.reduce((s, p) => s + val(p), 0);
   }
 
-  const missingOut = bestXI.filter((p) => p.position !== 'GKP').reduce((s, p) => s + (1 - p.pPlay), 0);
+  const effPlay = (p: PlayerPrediction) => {
+    if (weekIdx === 0) return p.pPlay;
+    if (val(p) <= 0.05) return 0;
+    // Only lift suppressed GW+1 pPlay (from temporary injury/suspension or BGW1) when player is projected to play in future weeks
+    return p.chanceOfPlaying < 100 || p.isBlankNext ? Math.max(p.pPlay, 0.85) : p.pPlay;
+  };
+  const missingOut = bestXI.filter((p) => p.position !== 'GKP').reduce((s, p) => s + (1 - effPlay(p)), 0);
   const autoSub =
-    (1 - (bestXI.find((p) => p.position === 'GKP')?.pPlay ?? 1)) * (benchGk[0] ? val(benchGk[0]) : 0) +
+    (1 - (bestXI.find((p) => p.position === 'GKP') ? effPlay(bestXI.find((p) => p.position === 'GKP')!) : 1)) * (benchGk[0] ? val(benchGk[0]) : 0) +
     Math.min(1, missingOut) * (benchOut[0] ? val(benchOut[0]) : 0) * 0.65;
 
   return bestScore + capBonus * capMult + autoSub;
@@ -692,11 +698,12 @@ export function solveMultiGwTransferPlans(params: {
         moves: [...st.moves],
       });
 
-      // Branch 2: Best 1-transfer moves at week t over full candidate pool
-      const top1Moves: Array<{ outP: PlayerPrediction; inP: PlayerPrediction; sellP: number; nextSq: PlayerPrediction[]; newBank: number; delta: number }> = [];
+      // Branch 2: Best 1-transfer moves at week t over full candidate pool (charging -4 hit when FTs === 0)
+      const top1Moves: Array<{ outP: PlayerPrediction; inP: PlayerPrediction; sellP: number; nextSq: PlayerPrediction[]; newBank: number; delta: number; moveHits: number }> = [];
       const curClubs = new Map<number, number>();
       for (const p of st.squad) curClubs.set(p.teamId, (curClubs.get(p.teamId) ?? 0) + 1);
       const curScoreSum = st.weekScores.slice(t).reduce((a, b) => a + b, 0);
+      const moveHits = st.fts > 0 ? 0 : 1;
 
       for (const outP of st.squad) {
         const sellP = getSellPrice(outP, st.ownedInit);
@@ -712,8 +719,9 @@ export function solveMultiGwTransferPlans(params: {
             remSum += scoreSquadForWeek(nextSq, w, H, null);
           }
           const gain = remSum - curScoreSum;
-          if (gain > 0.5) {
-            top1Moves.push({ outP, inP, sellP, nextSq, newBank, delta: gain });
+          const netDelta = gain - moveHits * rules.transferHitCost;
+          if (netDelta > 0.5) {
+            top1Moves.push({ outP, inP, sellP, nextSq, newBank, delta: netDelta, moveHits });
           }
         }
       }
@@ -730,8 +738,8 @@ export function solveMultiGwTransferPlans(params: {
           fts: Math.min(rules.maxBankedFreeTransfers, Math.max(0, st.fts - 1) + 1),
           weekScores: nextScores,
           moves: [...st.moves, formatMove(m.outP, m.inP, m.sellP, gwNum)],
-          hits: st.hits,
-          ftUsed: st.ftUsed + 1,
+          hits: st.hits + m.moveHits,
+          ftUsed: st.ftUsed + (m.moveHits === 0 ? 1 : 0),
         });
       }
     }
