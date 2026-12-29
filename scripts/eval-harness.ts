@@ -21,6 +21,7 @@ import {
   computeAnalyticPointDistribution,
   computeExpectedGkpSaves90,
   computeFixtureGoalLambdas,
+  computeTeammatesAheadPosMap,
   computeTeamStrengthsPreDeadline,
   DEFAULT_DEFCON_DISPERSION,
   estimateDixonColesRho,
@@ -28,6 +29,7 @@ import {
   extractMinutesLogisticFeatures,
   extractPlayerFixtureFeatures,
   fitMinutesLogisticModel,
+  horizonBucketOf,
   isFixtureOfficial,
   negBinTailProb,
   normalizeClubStartProbs,
@@ -369,7 +371,12 @@ function evaluateSeason(params: {
   const bonusAcc: Record<Position, { predSum: number; actSum: number }> = {
     GKP: { predSum: 0, actSum: 0 }, DEF: { predSum: 0, actSum: 0 }, MID: { predSum: 0, actSum: 0 }, FWD: { predSum: 0, actSum: 0 },
   };
-  const minLogRows: Array<{ gw: number; x: number[]; started: 0 | 1; played60: 0 | 1; played: 0 | 1 }> = [];
+  const minLogRowsByBucket: Record<number, Array<{ targetGw: number; x: number[]; started: 0 | 1; played60: 0 | 1; played: 0 | 1 }>> = {
+    1: [],
+    2: [],
+    3: [],
+    5: [],
+  };
   const ridgeTrainByH = new Map<number, Array<{ gw: number; x: number[]; y: number }>>();
   for (let h = 1; h <= 6; h++) ridgeTrainByH.set(h, []);
 
@@ -389,18 +396,31 @@ function evaluateSeason(params: {
     const priorAll = allMatches.filter((m) => m.event < k);
     const scales = estimatePreDeadlineScales(priorAll, bonusAcc);
     lastScales = scales;
-    const minutesModel =
-      k >= 4 && minLogRows.length >= 150
-        ? fitMinutesLogisticModel(
-            minLogRows.map((r) => ({
-              x: r.x, started: r.started, played60: r.played60, played: r.played,
-              weight: Math.pow(0.95, Math.max(0, k - 1 - r.gw)),
-            })),
-            14,
-          )
-        : null;
+    const fitBucket = (bucket: number): MinutesLogisticModel | null => {
+      const eligible = minLogRowsByBucket[bucket].filter((r) => r.targetGw < k);
+      if (eligible.length < 150) return null;
+      return fitMinutesLogisticModel(
+        eligible.map((r) => ({
+          x: r.x, started: r.started, played60: r.played60, played: r.played,
+          weight: Math.pow(0.95, Math.max(0, k - 1 - r.targetGw)),
+        })),
+        14,
+      );
+    };
+    const minutesModel = k >= 4 ? fitBucket(1) : null;
+    if (minutesModel) {
+      const m2 = fitBucket(2);
+      const m3 = fitBucket(3);
+      const m5 = fitBucket(5);
+      minutesModel.byHorizon = {
+        ...(m2 ? { 2: m2 } : {}),
+        ...(m3 ? { 3: m3 } : {}),
+        ...(m5 ? { 5: m5 } : {}),
+      };
+    }
     lastMinutesModel = minutesModel;
-    const strengths = computeTeamStrengthsPreDeadline(fixtures, k, teamIds, 0.95, priorStrengths, matchXGIndex, 0.65, true);
+    const teammatesAheadMap = computeTeammatesAheadPosMap(allMatches, k);
+    const strengths = computeTeamStrengthsPreDeadline(fixtures, k, teamIds, 0.95, priorStrengths, matchXGIndex, 0.65, true, true);
     lastStrengths = strengths;
 
     const models = {} as Record<Position, PositionRidgeModel>;
@@ -429,8 +449,8 @@ function evaluateSeason(params: {
       }
     }
 
-    // Always build h=1 rows to advance pre-deadline training state (minutesModel + bonusAcc + ridgeTrain)
-    const hMaxThisK = shouldEvalK ? Math.min(maxH, maxGW - k + 1) : 1;
+    // Always build h=1..6 training pairs for horizon minutes models (targetGW < future deadlines only)
+    const hMaxThisK = Math.min(maxH, maxGW - k + 1);
     const perPlayerCum = new Map<number, { isPlayable: boolean; pred: number; last5: number; ridge: number; actual: number; count: number }>();
 
     for (let h = 1; h <= hMaxThisK; h++) {
@@ -444,7 +464,7 @@ function evaluateSeason(params: {
         const prior = pHist.filter((x) => x.event < k);
         if (prior.length === 0) continue;
         const isPlayable = prior.some((x) => x.event >= k - 4 && x.minutes > 0);
-        // For training-only GWs (k < 4 or skipped in --fast), only process playable h=1
+        // For training-only GWs (k < 4 or skipped in --fast), only process playable rows
         if (!shouldEvalK && !isPlayable) continue;
 
         const fv = extractPlayerFixtureFeatures({
@@ -453,6 +473,7 @@ function evaluateSeason(params: {
           priorMatches: prior, teamStrengths: strengths, fixtures, window: windowArg,
           multiSeasonPrior: priorsById.get(m.playerId) ?? null,
           defConDispersions, physicsScales: scales, minutesModel, teamRestCache,
+          horizon: h, teammatesAheadPosMins: teammatesAheadMap.get(m.playerId) ?? 0,
         });
         const priorDesc = [...prior].sort((a, b) => b.event - a.event);
         const recent5 = priorDesc.slice(0, 5);
@@ -471,7 +492,7 @@ function evaluateSeason(params: {
         }
       }
 
-      for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules);
+      for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules, h);
 
       const wRidge = ridgeWByH.get(h) ?? [];
       for (const { sample, priorDesc } of built) {
@@ -497,17 +518,21 @@ function evaluateSeason(params: {
           ridgeTrainByH.get(h)!.push({ gw: targetGW, x: sample.ridgeX, y: sample.actual });
         }
 
-        // Advance h=1 training accumulators for GW k
-        if (h === 1 && sample.isPlayable) {
-          bonusAcc[sample.position].predSum += sample.fv.rawBonusExpected;
-          bonusAcc[sample.position].actSum += Math.min(3, Math.max(0, sample.match.bonus));
+        // Advance training accumulators (strictly tagged by targetGW so only targetGW < futureDeadline is visible)
+        if (sample.isPlayable) {
+          if (h === 1) {
+            bonusAcc[sample.position].predSum += sample.fv.rawBonusExpected;
+            bonusAcc[sample.position].actSum += Math.min(3, Math.max(0, sample.match.bonus));
+          }
           const teamPlayedPrev = prevGwCompleted.length > 0 ? teamsPlayedPrev.has(sample.match.teamId) : true;
           const xLog = extractMinutesLogisticFeatures({
             historyDesc: priorDesc, cutoffEvent: k, position: sample.position, wasHome: sample.match.wasHome,
-            restDays: sample.fv.restDays, multiSeasonPrior: priorsById.get(sample.playerId) ?? null, teamPlayedPrevGW: teamPlayedPrev,
+            restDays: sample.fv.restDays, multiSeasonPrior: priorsById.get(sample.playerId) ?? null,
+            teamPlayedPrevGW: teamPlayedPrev,
+            teammatesAheadPosMins: teammatesAheadMap.get(sample.playerId) ?? 0,
           });
-          minLogRows.push({
-            gw: k, x: xLog,
+          minLogRowsByBucket[horizonBucketOf(h)].push({
+            targetGw: targetGW, x: xLog,
             started: sample.match.starts > 0 ? 1 : 0,
             played60: sample.match.minutes >= 60 ? 1 : 0,
             played: sample.match.minutes > 0 ? 1 : 0,
@@ -551,6 +576,9 @@ function evaluateSeason(params: {
       bias: r3(mean(p) - mean(y)),
       slope: calSlope(p, y),
       spearman: spearmanCorrelation(p, y),
+      gwStats: Array.from(byGw.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([gw, g]) => ({ gw, n: g.sqM.length, sumSq: g.sqM.reduce((s, v) => s + v, 0) })),
     };
   };
 
@@ -576,6 +604,9 @@ function evaluateSeason(params: {
       ciVsRidge: pairedGwBootstrapRmseDiff(Array.from(cByGw.values()).map((g) => ({ sqErrA: g.sqM, sqErrB: g.sqR }))),
       bias: r3(mean(cSub.map((c) => c.pred)) - mean(cSub.map((c) => c.actual))),
       slope: calSlope(cSub.map((c) => c.pred), cSub.map((c) => c.actual)),
+      gwStats: Array.from(cByGw.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([gw, g]) => ({ gw, n: g.sqM.length, sumSq: g.sqM.reduce((s, v) => s + v, 0) })),
     };
   }
 

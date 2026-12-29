@@ -121,3 +121,21 @@ All Stage 1 hygiene/leakage/rules checks and Stage 2 locked multi-horizon benchm
   - `2025/26`: `h1` `2.6545 → 2.6544` (Bias `+0.015 → +0.010`, CRPS `1.2038 → 1.2036`), `cum1_5` `7.6403 → 7.6364` (Bias `+0.397 → +0.369`).
   - `2024/25`: `h1` `2.5279 → 2.5276` (Bias `+0.015 → +0.009`, CRPS `1.1064 → 1.1062`), `cum1_5` `7.1294 → 7.1244` (Bias `+0.337 → +0.307`).
 - **Stage 3 Gate Decision:** **PASS** — all physics invariants and MC parity targets verified with zero regressions; proceed to Stage 4 gated modeling experiments.
+
+
+---
+
+## Stage 4 — Better Model (Strict Dual-Season Keep-or-Delete Log)
+
+All experiments were evaluated one at a time on the locked Stage 2 multi-horizon harness with **paired GW-clustered 95% bootstrap CIs** across **both** `2025/26` and `2024/25` (baseline = Stage 3 `.cache/stage3-physics.json`).
+
+| Exp | Change | 2025/26 Key Result (95% CI) | 2024/25 Key Result (95% CI) | Decision |
+| :--- | :--- | :--- | :--- | :---: |
+| **4.1** | Per-horizon minutes logistic models (`h=1`, `h=2`, `h=3..4`, `h=5..6`) + `recentMinsAvg4` + `recentEarlySubRate` + `teammatesAheadPosMins` + evolved schedule `restDays` + attrition-preserving `h>=2` norm | `h1` **-0.0017** `[-0.0032, -0.0003]`, `h4` **-0.0222** `[-0.0297, -0.0148]`, `h6` **-0.0336** `[-0.0486, -0.0190]`, `cum1_5` **-0.0735** `[-0.1149, -0.0307]`, Bias `+0.369 → -0.004` | `h1` **-0.0012** `[-0.0022, -0.0002]`, `h4` **-0.0107** `[-0.0177, -0.0035]`, `h5` **-0.0133** `[-0.0200, -0.0065]`, `h6` **-0.0112** `[-0.0196, -0.0021]`, Bias `+0.307 → -0.036` | **KEEP** |
+| **4.2** | Shallow plain-TS Newton depth-2 GBDT 50/50 blend with logistic | `pStart` Brier `0.1469 → 0.1462`, `p60+` `0.1536 → 0.1525`, CRPS `1.2028 → 1.2014`, **but** `h1` RMSE `[-0.0026, +0.0004]` ns | `pStart` Brier `0.1485 → 0.1481`, `h1` RMSE `[-0.0017, +0.0011]` ns, `h3` `+0.0019` `[0.0000, +0.0037]` slight regress | **DISCARD** (deleted `server/gbdtMinutes.ts`) |
+| **4.3** | Soft team goal-share normalization toward `0.972 * lambdaTeam` | `h1` `+0.0001` `[-0.0004, +0.0006]` ns, `cum1_5` `0.0000` ns | `cum1_5` **`+0.0008`** `[+0.0003, +0.0012]` SIG REGRESS | **DISCARD** |
+| **4.4** | Heavily pooled club home/away attack & defence splits (`K_ha = 16` toward club overall) | `cum1_5` **-0.0052** `[-0.0081, -0.0020]` (`All` `[-0.0054, -0.0014]`), slope `1.026 → 1.021` | `cum1_5` **-0.0058** `[-0.0093, -0.0023]` (`All` `[-0.0066, -0.0016]`), slope `1.069 → 1.061` | **KEEP** |
+
+- **Live Parity Wiring:** Wired `byHorizon` minutes models, `computeTeammatesAheadPosMap`, `pooledHaSplit=true`, and optional `horizonPPlay?: number[]` (`src/types/fpl.ts`) into `runWalkForwardBacktest` and `server/fplService.ts`.
+- **Note on Exp 4.2 (GBDT):** Plain-TS depth-2 GBDT consistently shaved `0.0004–0.0011` off `pStart/p60+` Brier and `~0.001` off CRPS on both seasons, showing mild non-linear minutes signal, but failed the pre-registered RMSE CI gate and slightly worsened `h3` slope calibration. Deleted cleanly per discipline.
+- **Stage 4 Gate Decision:** **PASS** — Exp 4.1 + 4.4 kept, Exp 4.2 + 4.3 deleted cleanly; proceed to Stage 5 (`transferSolver.ts` exact cascades, chips, optimality gap check, and 2×2 headless replay).

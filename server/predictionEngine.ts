@@ -1520,6 +1520,7 @@ export function computeTeamStrengthsPreDeadline(
   allMatchesOrIndex?: HistoricalPlayerMatch[] | PrecomputedTeamMatchXG,
   xgWeight = 0.65,
   officialOnly = false,
+  pooledHaSplit = true,
 ): Map<number, TeamStrengths> {
   const useOfficial = officialOnly && fixtures.some((f) => isFixtureOfficial(f));
   const completed = fixtures.filter(
@@ -1662,6 +1663,35 @@ export function computeTeamStrengthsPreDeadline(
   }
 
   const result = new Map<number, TeamStrengths>();
+  if (pooledHaSplit) {
+    // Exp 4.4: Heavily pooled club-specific home/away splits shrunk toward club overall (K_ha = 16 matches)
+    const kHa = 16;
+    const hAtkNum = new Map<number, number>(), hAtkExp = new Map<number, number>();
+    const aAtkNum = new Map<number, number>(), aAtkExp = new Map<number, number>();
+    const hDefNum = new Map<number, number>(), hDefExp = new Map<number, number>();
+    const aDefNum = new Map<number, number>(), aDefExp = new Map<number, number>();
+    for (const m of obs) {
+      const aH = atk.get(m.h) ?? 1, aA = atk.get(m.a) ?? 1, dH = def.get(m.h) ?? 1, dA = def.get(m.a) ?? 1;
+      hAtkNum.set(m.h, (hAtkNum.get(m.h) ?? 0) + m.w * m.effHAtk * sAtkH);
+      hAtkExp.set(m.h, (hAtkExp.get(m.h) ?? 0) + m.w * muH * dA);
+      aAtkNum.set(m.a, (aAtkNum.get(m.a) ?? 0) + m.w * m.effAAtk * sAtkA);
+      aAtkExp.set(m.a, (aAtkExp.get(m.a) ?? 0) + m.w * muA * dH);
+      hDefNum.set(m.h, (hDefNum.get(m.h) ?? 0) + m.w * m.effHDef * sDefH);
+      hDefExp.set(m.h, (hDefExp.get(m.h) ?? 0) + m.w * muA * aA);
+      aDefNum.set(m.a, (aDefNum.get(m.a) ?? 0) + m.w * m.effADef * sDefA);
+      aDefExp.set(m.a, (aDefExp.get(m.a) ?? 0) + m.w * muH * aH);
+    }
+    for (const id of teamIds) {
+      const aVal = atk.get(id) ?? 1;
+      const dVal = def.get(id) ?? 1;
+      const ah = clamp(((hAtkNum.get(id) ?? 0) + kHa * muH * aVal) / Math.max(0.1, (hAtkExp.get(id) ?? 0) + kHa * muH), 0.55, 1.85);
+      const aa = clamp(((aAtkNum.get(id) ?? 0) + kHa * muA * aVal) / Math.max(0.1, (aAtkExp.get(id) ?? 0) + kHa * muA), 0.55, 1.85);
+      const dh = clamp(((hDefNum.get(id) ?? 0) + kHa * muA * dVal) / Math.max(0.1, (hDefExp.get(id) ?? 0) + kHa * muA), 0.55, 1.75);
+      const da = clamp(((aDefNum.get(id) ?? 0) + kHa * muH * dVal) / Math.max(0.1, (aDefExp.get(id) ?? 0) + kHa * muH), 0.55, 1.75);
+      result.set(id, { attackHome: ah, attackAway: aa, defenceHome: dh, defenceAway: da, leagueAvgGoals: muAvg, homeAdv, awayAdv });
+    }
+    return result;
+  }
   for (const id of teamIds) {
     const aVal = atk.get(id) ?? 1;
     const dVal = def.get(id) ?? 1;
@@ -1683,6 +1713,72 @@ export interface MinutesLogisticModel {
   p60Weights: number[];
   cameoWeights: number[];
   trainRows: number;
+  /** Optional horizon-specific logistic models (keys: 2 for h=2, 3 for h=3..4, 5 for h=5..6). */
+  byHorizon?: Partial<Record<number, MinutesLogisticModel>>;
+}
+
+export function horizonBucketOf(horizon: number): number {
+  if (horizon <= 1) return 1;
+  if (horizon === 2) return 2;
+  if (horizon <= 4) return 3;
+  return 5;
+}
+
+export function resolveHorizonMinutesModel(
+  model: MinutesLogisticModel | null | undefined,
+  horizon = 1,
+): MinutesLogisticModel | null {
+  if (!model) return null;
+  if (horizon <= 1 || !model.byHorizon) return model;
+  const bucket = horizonBucketOf(horizon);
+  if (bucket === 5) return model.byHorizon[5] ?? model.byHorizon[3] ?? model.byHorizon[2] ?? model;
+  if (bucket === 3) return model.byHorizon[3] ?? model.byHorizon[2] ?? model;
+  return model.byHorizon[2] ?? model;
+}
+
+/**
+ * Strictly pre-deadline club-position competition signal:
+ * returns normalized [0, 1] count of same-club, same-position teammates with strictly more
+ * minutes in [cutoffEvent - 4, cutoffEvent - 1].
+ */
+export function computeTeammatesAheadPosMap(
+  allMatches: HistoricalPlayerMatch[],
+  cutoffEvent: number,
+): Map<number, number> {
+  const recentMins = new Map<number, { teamId: number; position: Position; mins: number; lastEv: number }>();
+  const minEv = cutoffEvent - 4;
+  for (const m of allMatches) {
+    if (m.event >= cutoffEvent) continue;
+    let rec = recentMins.get(m.playerId);
+    if (!rec) {
+      rec = { teamId: m.teamId, position: m.position, mins: 0, lastEv: m.event };
+      recentMins.set(m.playerId, rec);
+    } else if (m.event >= rec.lastEv) {
+      rec.teamId = m.teamId;
+      rec.position = m.position;
+      rec.lastEv = m.event;
+    }
+    if (m.event >= minEv) rec.mins += m.minutes;
+  }
+  const byGroup = new Map<string, Array<{ pid: number; mins: number }>>();
+  for (const [pid, rec] of recentMins.entries()) {
+    const key = `${rec.teamId}:${rec.position}`;
+    const arr = byGroup.get(key);
+    if (arr) arr.push({ pid, mins: rec.mins });
+    else byGroup.set(key, [{ pid, mins: rec.mins }]);
+  }
+  const out = new Map<number, number>();
+  for (const arr of byGroup.values()) {
+    for (let i = 0; i < arr.length; i++) {
+      let ahead = 0;
+      const mi = arr[i].mins;
+      for (let j = 0; j < arr.length; j++) {
+        if (arr[j].mins > mi + 15) ahead++;
+      }
+      out.set(arr[i].pid, clamp(ahead / 4, 0, 1));
+    }
+  }
+  return out;
 }
 
 export interface V5FeatureOptions {
@@ -1767,10 +1863,10 @@ function fitWeightedLogisticIRLS(
 }
 
 /**
- * Builds 18-dimensional strictly pre-deadline feature vector for regularized logistic minutes modeling:
+ * Builds 21-dimensional strictly pre-deadline feature vector for regularized logistic minutes modeling:
  * [1, recentStart8, recentStart3, startedPrev, prevMinsFrac, recent60GivenStart, histStartRate,
  *  isShortRest, wasHome, isGKP, isDEF, isFWD, missedPrev, isGKP*startedPrev, isGKP*recentStart8,
- *  startStreak5, cameoPrev, recentPlay8]
+ *  startStreak5, cameoPrev, recentPlay8, recentMinsAvg4, recentEarlySubRate, teammatesAheadPosMins]
  */
 export function extractMinutesLogisticFeatures(params: {
   historyDesc: HistoricalPlayerMatch[];
@@ -1780,8 +1876,18 @@ export function extractMinutesLogisticFeatures(params: {
   restDays: number;
   multiSeasonPrior: MultiSeasonPlayerPrior | null;
   teamPlayedPrevGW?: boolean;
+  teammatesAheadPosMins?: number;
 }): number[] {
-  const { historyDesc, cutoffEvent, position, wasHome, restDays, multiSeasonPrior, teamPlayedPrevGW = true } = params;
+  const {
+    historyDesc,
+    cutoffEvent,
+    position,
+    wasHome,
+    restDays,
+    multiSeasonPrior,
+    teamPlayedPrevGW = true,
+    teammatesAheadPosMins = 0,
+  } = params;
   const minsWindow = historyDesc.slice(0, 8);
   let mWSum = 0, mWStarts = 0, mW60 = 0, mWPlay = 0;
   for (const m of minsWindow) {
@@ -1795,6 +1901,9 @@ export function extractMinutesLogisticFeatures(params: {
   const recentPlay8 = mWSum > 0 ? mWPlay / mWSum : 0.15;
   const last3 = historyDesc.slice(0, 3);
   const recentStart3 = last3.length > 0 ? last3.reduce((s, m) => s + (m.starts > 0 ? 1 : 0), 0) / last3.length : recentStart8;
+  const last4 = historyDesc.filter((m) => m.event >= cutoffEvent - 4);
+  const recentMinsAvg4 = last4.length > 0 ? clamp(last4.reduce((s, m) => s + m.minutes, 0) / (4 * 90), 0, 1) : 0;
+  const recentEarlySubRate = clamp((mWStarts - mW60) / (mWStarts + 1.5), 0, 0.7);
   // Exact immediately preceding GW check (or last played team match if the club had a blank GW)
   const prevMatch = teamPlayedPrevGW ? historyDesc.find((m) => m.event === cutoffEvent - 1) : historyDesc[0];
   const startedPrev = prevMatch && prevMatch.starts > 0 ? 1 : 0;
@@ -1837,6 +1946,9 @@ export function extractMinutesLogisticFeatures(params: {
     streak / 5,
     cameoPrev,
     recentPlay8,
+    recentMinsAvg4,
+    recentEarlySubRate,
+    clamp(teammatesAheadPosMins, 0, 1),
   ];
 }
 
@@ -1963,6 +2075,10 @@ export function extractPlayerFixtureFeatures(params: {
   minutesModel?: MinutesLogisticModel | null;
   v5Options?: V5FeatureOptions;
   teamRestCache?: Map<string, ReturnType<typeof computeTeamRestStats>>;
+  /** Horizon offset (1 = next GW, 2..6 = future GWs). Selects horizon-specific minutes model & schedule rest. */
+  horizon?: number;
+  /** Pre-deadline club-position competition signal [0..1] from computeTeammatesAheadPosMap. */
+  teammatesAheadPosMins?: number;
 }): FeatureVector {
   const {
     teamId,
@@ -1983,6 +2099,8 @@ export function extractPlayerFixtureFeatures(params: {
     minutesModel = null,
     v5Options,
     teamRestCache,
+    horizon = 1,
+    teammatesAheadPosMins = 0,
   } = params;
 
   const useTieredShrinkage = v5Options?.tieredShrinkage ?? true;
@@ -2051,10 +2169,11 @@ export function extractPlayerFixtureFeatures(params: {
     if (m.minutes >= 60) { m60Sum += m.minutes; m60Cnt++; }
   }
 
-  const restCacheKey = `${teamId}:${cutoffEvent}:${targetKickoffTime ?? ''}`;
+  const scheduleEvent = cutoffEvent + Math.max(0, horizon - 1);
+  const restCacheKey = `${teamId}:${scheduleEvent}:${targetKickoffTime ?? ''}`;
   let teamRest = teamRestCache?.get(restCacheKey);
   if (!teamRest) {
-    teamRest = computeTeamRestStats(fixtures, teamId, targetKickoffTime, cutoffEvent);
+    teamRest = computeTeamRestStats(fixtures, teamId, targetKickoffTime, scheduleEvent);
     teamRestCache?.set(restCacheKey, teamRest);
   }
 
@@ -2086,7 +2205,8 @@ export function extractPlayerFixtureFeatures(params: {
 
   const hasRecentMinutes = history.some((m) => m.event >= cutoffEvent - 4 && m.minutes > 0);
 
-  if (useLogisticMinutes && minutesModel && history.length > 0 && hasRecentMinutes) {
+  const activeMinutesModel = resolveHorizonMinutesModel(minutesModel, horizon);
+  if (useLogisticMinutes && activeMinutesModel && history.length > 0 && hasRecentMinutes) {
     const xLog = extractMinutesLogisticFeatures({
       historyDesc: history,
       cutoffEvent,
@@ -2095,8 +2215,9 @@ export function extractPlayerFixtureFeatures(params: {
       restDays: teamRest.restDays,
       multiSeasonPrior,
       teamPlayedPrevGW,
+      teammatesAheadPosMins,
     });
-    const predLog = predictMinutesLogistic(minutesModel, xLog, position);
+    const predLog = predictMinutesLogistic(activeMinutesModel, xLog, position);
     baseStart = predLog.pStart;
     base60 = predLog.p60Plus;
     basePlayed = predLog.pPlay;
@@ -2318,6 +2439,7 @@ export function extractPlayerFixtureFeatures(params: {
 export function normalizeClubStartProbs(
   entries: Array<{ position: Position; fv: FeatureVector }>,
   rules: SeasonScoringRules = FPL_2026_27_RULES,
+  horizon = 1,
 ): void {
   const outList = entries.filter((e) => e.position !== 'GKP');
   const gkpList = entries.filter((e) => e.position === 'GKP');
@@ -2326,8 +2448,10 @@ export function normalizeClubStartProbs(
     const active = list.filter((e) => e.fv.pStart > 1e-6 && e.fv.pPlay > 1e-6);
     const sumS = active.reduce((s, e) => s + e.fv.pStart, 0);
     if (sumS < target * 0.55 || active.length < target) return;
+    // At horizon >= 2, do NOT inflate sumS < target back toward 10/1 (that undoes multi-week attrition).
+    if (horizon >= 2 && sumS <= target) return;
     const rawRatio = target / sumS;
-    const ratio = clamp(1 + 0.55 * (rawRatio - 1), 0.82, 1.18);
+    const ratio = clamp(1 + 0.55 * (rawRatio - 1), 0.82, horizon >= 2 ? 1.0 : 1.18);
     if (Math.abs(ratio - 1) < 1e-4) return;
 
     for (const { position, fv } of active) {
@@ -2882,6 +3006,17 @@ export function runWalkForwardBacktest(params: {
     GKP: { predSum: 0, actSum: 0 }, DEF: { predSum: 0, actSum: 0 }, MID: { predSum: 0, actSum: 0 }, FWD: { predSum: 0, actSum: 0 },
   };
   const minLogRows: Array<{ gw: number; x: number[]; started: 0 | 1; played60: 0 | 1; played: 0 | 1 }> = [];
+  const minLogRowsByBucket: Record<number, Array<{ targetGw: number; x: number[]; started: 0 | 1; played60: 0 | 1; played: 0 | 1 }>> = {
+    2: [],
+    3: [],
+    5: [],
+  };
+  const byEventAll = new Map<number, HistoricalPlayerMatch[]>();
+  for (const m of allMatches) {
+    const arr = byEventAll.get(m.event);
+    if (arr) arr.push(m);
+    else byEventAll.set(m.event, [m]);
+  }
 
   const allRows: EvalRow[] = [];
   const scalesByGWV5 = new Map<number, PhysicsScales>();
@@ -2907,6 +3042,7 @@ export function runWalkForwardBacktest(params: {
         : null;
 
     const gwStrengths = getStrengthsV5(gw);
+    const teammatesAheadMap = computeTeammatesAheadPosMap(allMatches, gw);
     const gwMatches = allMatches.filter((m) => m.event === gw);
     const prevGwCompleted = (fixturesByEvent.get(gw - 1) ?? []).filter((f) => isFixtureComplete(f));
     const teamsPlayedPrevGW = new Set<number>();
@@ -2940,6 +3076,8 @@ export function runWalkForwardBacktest(params: {
         physicsScales: scalesV5,
         minutesModel: minutesModelGW,
         teamRestCache,
+        horizon: 1,
+        teammatesAheadPosMins: teammatesAheadMap.get(m.playerId) ?? 0,
       });
 
       const priorDesc = [...prior].sort((a, b) => b.event - a.event);
@@ -2966,6 +3104,7 @@ export function runWalkForwardBacktest(params: {
         restDays: fv5.restDays,
         multiSeasonPrior: msPrior,
         teamPlayedPrevGW,
+        teammatesAheadPosMins: teammatesAheadMap.get(m.playerId) ?? 0,
       });
       minLogRows.push({
         gw: m.event,
@@ -2974,6 +3113,23 @@ export function runWalkForwardBacktest(params: {
         played60: m.minutes >= 60 ? 1 : 0,
         played: m.minutes > 0 ? 1 : 0,
       });
+      // Populate multi-horizon minutes training buckets (h=2, h=3..4, h=5..6)
+      for (const h of [2, 3, 4, 5, 6]) {
+        const targetGw = m.event + h - 1;
+        if (targetGw > latestGW) continue;
+        const tMatches = byEventAll.get(targetGw);
+        if (!tMatches) continue;
+        const tm = tMatches.find((x) => x.playerId === m.playerId);
+        if (!tm) continue;
+        const bucket = horizonBucketOf(h);
+        minLogRowsByBucket[bucket]?.push({
+          targetGw,
+          x: xLog,
+          started: tm.starts > 0 ? 1 : 0,
+          played60: tm.minutes >= 60 ? 1 : 0,
+          played: tm.minutes > 0 ? 1 : 0,
+        });
+      }
     }
 
     // Club-level pStart normalization (damped toward 1 GKP + 10 outfield per fixture, identical to live serving)
@@ -3011,6 +3167,27 @@ export function runWalkForwardBacktest(params: {
           14,
         )
       : null;
+  if (finalMinutesModel) {
+    const fitH = (bucket: number) => {
+      const eligible = minLogRowsByBucket[bucket].filter((r) => r.targetGw <= latestGW);
+      if (eligible.length < 150) return null;
+      return fitMinutesLogisticModel(
+        eligible.map((r) => ({
+          x: r.x, started: r.started, played60: r.played60, played: r.played,
+          weight: Math.pow(cfg.fitDecay, Math.max(0, latestGW - r.targetGw)),
+        })),
+        14,
+      );
+    };
+    const m2 = fitH(2);
+    const m3 = fitH(3);
+    const m5 = fitH(5);
+    finalMinutesModel.byHorizon = {
+      ...(m2 ? { 2: m2 } : {}),
+      ...(m3 ? { 3: m3 } : {}),
+      ...(m5 ? { 5: m5 } : {}),
+    };
+  }
   const finalStrengthsV5 = getStrengthsV5(latestGW + 1);
   const dixonColesRho = estimateDixonColesRho(fixtures, latestGW + 1, finalStrengthsV5, hasOfficialFixtures);
 

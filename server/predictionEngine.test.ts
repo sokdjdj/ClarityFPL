@@ -1378,7 +1378,7 @@ test('Verified model upgrades: Sharp Minutes, Scale-Normalized xG/xGC Strengths 
     restDays: 7,
     multiSeasonPrior: null,
   });
-  assert.equal(xMissed.length, 18);
+  assert.equal(xMissed.length, 21);
   assert.equal(xMissed[3], 0); // startedPrev = 0 (did not play GW3)
   assert.equal(xMissed[4], 0); // prevMinsFrac = 0
   assert.equal(xMissed[12], 1); // missedPrev = 1

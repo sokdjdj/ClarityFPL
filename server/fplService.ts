@@ -24,6 +24,7 @@ import {
   combinePlayerFixtureDraws,
   computeFixtureGoalLambdas,
   computeTeamRestStats,
+  computeTeammatesAheadPosMap,
   computeTeamStrengthsPreDeadline,
   extractPlayerFixtureFeatures,
   isFixtureComplete,
@@ -906,6 +907,7 @@ export async function getDashboardPayload(
     nextGwXPts: number;
     fiveGwXPts: number;
     horizonGwXPts: number[];
+    horizonPPlay: number[];
     breakdown: PlayerPrediction['breakdown'];
     avail: { chance: number; factor: number };
     setPieces: { roles: string[]; primary: string | null };
@@ -922,6 +924,7 @@ export async function getDashboardPayload(
   }
 
   const teamRestCache = new Map<string, ReturnType<typeof computeTeamRestStats>>();
+  const teammatesAheadMap = computeTeammatesAheadPosMap(allMatches, bundle.nextGW);
 
   interface PendingPlayerNext {
     el: any;
@@ -969,6 +972,7 @@ export async function getDashboardPayload(
           teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: avail.factor,
           multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+          horizon: 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0,
         });
         const homeId = fx.isHome ? teamId : fx.opponentId;
         const awayId = fx.isHome ? fx.opponentId : teamId;
@@ -1035,6 +1039,7 @@ export async function getDashboardPayload(
           teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: futureAvail,
           multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
+          horizon: offset + 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0,
         });
         weekFvs.push(fv);
         if (hasRecentMinutes) {
@@ -1049,9 +1054,11 @@ export async function getDashboardPayload(
     horizonFvByPlayer.set(id, weeks);
   }
 
-  // Pass C2: Apply shared club-level pStart normalization identically to horizon weeks 1..5
-  for (const clubEntries of horizonNormGroups.values()) {
-    normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
+  // Pass C2: Apply shared club-level pStart normalization identically to horizon weeks 1..5 (attrition-preserving)
+  for (const [normKey, clubEntries] of horizonNormGroups.entries()) {
+    const targetEv = Number(normKey.split(':')[0]);
+    const h = Math.max(2, targetEv - bundle.nextGW + 1);
+    normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES, h);
   }
 
   // Pass C3: Score normalized nextGW and horizon weeks 1..5
@@ -1092,24 +1099,30 @@ export async function getDashboardPayload(
 
     let fiveGwXPts = 0;
     const horizonGwXPts: number[] = [];
+    const horizonPPlay: number[] = [];
     const playerHorizonFvs = horizonFvByPlayer.get(id) ?? [];
     for (let offset = 0; offset < 6; offset++) {
       // Offset 0 ALWAYS matches exact nextGwXPts (including 0 when ruled out / avail === 0 / blank)
       if (offset === 0) {
         horizonGwXPts.push(round2(nextGwXPts));
+        horizonPPlay.push(isBlankNext ? 0 : round2(baseFv.pPlay));
         fiveGwXPts += nextGwXPts;
         continue;
       }
       const weekFvs = playerHorizonFvs[offset] ?? [];
       if (weekFvs.length === 0) {
         horizonGwXPts.push(0);
+        horizonPPlay.push(0);
         continue;
       }
       let weekPts = 0;
+      let maxPlay = 0;
       for (const fv of weekFvs) {
         weekPts += predictFromModel(model, fv).expectedPoints;
+        if (fv.pPlay > maxPlay) maxPlay = fv.pPlay;
       }
       horizonGwXPts.push(round2(weekPts));
+      horizonPPlay.push(round2(maxPlay));
       if (offset < 5) fiveGwXPts += weekPts;
     }
 
@@ -1117,6 +1130,7 @@ export async function getDashboardPayload(
       nextGwXPts: round2(nextGwXPts),
       fiveGwXPts: round2(fiveGwXPts),
       horizonGwXPts,
+      horizonPPlay,
       breakdown: combinedBreakdown,
       avail,
       setPieces,
@@ -1239,6 +1253,7 @@ export async function getDashboardPayload(
       nextGwXPts,
       fiveGwXPts,
       horizonGwXPts: ana.horizonGwXPts,
+      horizonPPlay: ana.horizonPPlay,
       ptsPerMillion5GW,
       rating10,
       simMeanXPts,

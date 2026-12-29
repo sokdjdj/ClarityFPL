@@ -62,6 +62,8 @@ export interface PlayerPrediction {
   nextGwXPts: number;
   fiveGwXPts: number;
   horizonGwXPts?: number[];
+  /** Per-horizon play probabilities (aligned with horizonGwXPts, Stage 4/5). */
+  horizonPPlay?: number[];
   ptsPerMillion5GW: number;
   rating10: number;
   // Stage 6 Monte Carlo 10,000-draw outputs
