@@ -43,6 +43,7 @@ import {
 } from './utils/userOverrides';
 import {
   applyPendingTransfersToManager,
+  buildInstantPendingLineup,
   loadAllPendingTransfers,
   pruneSettledPendingTransfers,
   saveAllPendingTransfers,
@@ -288,9 +289,14 @@ export default function App() {
     return `${managerData.entryId}|${selectedTimeWindow}|${appliedPendingState.playerIds.join(',')}|${appliedPendingState.bank}|${appliedPendingState.freeTransfers}`;
   }, [managerData, appliedPendingState, selectedTimeWindow]);
 
-  // Re-run server squad optimizer whenever pending pre-deadline transfers change so BOTH Squad & AI Analyst stay synchronized
+  const appliedPendingRef = useRef(appliedPendingState);
+  appliedPendingRef.current = appliedPendingState;
+
+  // Re-run server squad optimizer strictly when pendingStateKey or window changes
+  // (using ref for appliedPendingState so background dashboard polls never cancel an in-flight request).
   useEffect(() => {
-    if (!pendingStateKey || !appliedPendingState) {
+    const snap = appliedPendingRef.current;
+    if (!pendingStateKey || !snap) {
       setPendingAnalysis(null);
       return;
     }
@@ -300,11 +306,11 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
       body: JSON.stringify({
-        playerIds: appliedPendingState.playerIds,
-        bank: appliedPendingState.bank,
+        playerIds: snap.playerIds,
+        bank: snap.bank,
         window: selectedTimeWindow,
-        freeTransfers: appliedPendingState.freeTransfers,
-        sellingPrices: appliedPendingState.sellingPrices,
+        freeTransfers: snap.freeTransfers,
+        sellingPrices: snap.sellingPrices,
       }),
     })
       .then((res) => (res.ok ? res.json() : null))
@@ -318,36 +324,45 @@ export default function App() {
         }
       })
       .catch(() => {
-        // non-fatal
+        // non-fatal; instant client-side lineup stays visible
       });
     return () => {
       cancelled = true;
     };
-  }, [pendingStateKey, appliedPendingState, selectedTimeWindow]);
+  }, [pendingStateKey, selectedTimeWindow]);
 
   const effectiveManagerData = useMemo<ManagerProfileResponse | null>(() => {
     if (!managerData || !effectiveData) return managerData;
-    const withPending =
-      appliedPendingState && appliedPendingState.appliedTransfers.length > 0
-        ? {
-            ...managerData,
-            picks: appliedPendingState.picks,
-            bank: appliedPendingState.bank,
-            freeTransfers: appliedPendingState.freeTransfers,
-            pendingTransfersSummary: appliedPendingState.summaryLabels,
-            recommendation:
-              pendingAnalysis && pendingAnalysis.key === pendingStateKey
-                ? pendingAnalysis.recommendation
-                : managerData.recommendation,
-            captainsSquad:
-              pendingAnalysis && pendingAnalysis.key === pendingStateKey
-                ? pendingAnalysis.captainsSquad
-                : managerData.captainsSquad,
-          }
-        : managerData;
+    const byId = new Map(effectiveData.players.map((p) => [p.id, p]));
+    let withPending = managerData;
+    if (appliedPendingState && appliedPendingState.appliedTransfers.length > 0) {
+      const hasServerMatch = pendingAnalysis && pendingAnalysis.key === pendingStateKey;
+      const pendingSquadPlayers = appliedPendingState.picks
+        .map((pk) => byId.get(pk.element))
+        .filter((p): p is PlayerPrediction => Boolean(p));
+      withPending = {
+        ...managerData,
+        picks: appliedPendingState.picks,
+        bank: appliedPendingState.bank,
+        freeTransfers: appliedPendingState.freeTransfers,
+        pendingTransfersSummary: appliedPendingState.summaryLabels,
+        recommendation: hasServerMatch
+          ? pendingAnalysis.recommendation
+          : buildInstantPendingLineup(
+              managerData.recommendation,
+              pendingSquadPlayers,
+              appliedPendingState.bank,
+              appliedPendingState.freeTransfers,
+            ),
+        captainsSquad: hasServerMatch
+          ? pendingAnalysis.captainsSquad
+          : pendingSquadPlayers.length > 0
+            ? recomputeAnalyticalCaptainsClient(pendingSquadPlayers, managerData.captainsSquad)
+            : managerData.captainsSquad,
+      };
+    }
 
     if (overrideCount === 0) return withPending;
-    const byId = new Map(effectiveData.players.map((p) => [p.id, p]));
     const squadPlayers = withPending.picks
       .map((pk) => byId.get(pk.element))
       .filter((p): p is PlayerPrediction => Boolean(p));

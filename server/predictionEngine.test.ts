@@ -65,6 +65,7 @@ import {
 import { applyManualOverridesToPlayers, recomputeAnalyticalCaptainsClient } from '../src/utils/userOverrides';
 import {
   applyPendingTransfersToManager,
+  buildInstantPendingLineup,
   pruneSettledPendingTransfers,
   validatePendingTransferCandidate,
 } from '../src/utils/pendingTransfers';
@@ -2375,6 +2376,45 @@ test('Finished-GW live cache: caches finalized GWs to memory & disk, skips provi
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('buildInstantPendingLineup immediately replaces sold player with incoming player in legal starting XI and captaincy', () => {
+  const mkP = (id: number, pos: 'GKP' | 'DEF' | 'MID' | 'FWD', xPts: number, price = 6.0) => ({
+    id, webName: `P${id}`, fullName: `Player ${id}`, teamId: (id % 15) + 1, teamName: `T${id}`, teamShort: `T${id}`,
+    position: pos, price, ownershipPct: 10, form: xPts, totalPoints: 40, pointsPerGame: xPts, minutesSeason: 900, startsSeason: 10,
+    status: 'a' as const, chanceOfPlaying: 100, news: '', xGPer90: 0.2, xAPer90: 0.1, xGCPer90: 1.0, defConPer90: 4, bpsPer90: 20,
+    expectedMinutes: 85, pPlay: 0.9, pStart: 0.85, p60Plus: 0.8, defConProb: 0.2, cleanSheetProb: 0.3,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, xPts, xPts, xPts, xPts],
+    ptsPerMillion5GW: xPts, rating10: 6, simMeanXPts: xPts, intervalLow: 1, intervalHigh: 9,
+    pBlank2OrLess: 0.35, pHaul10Plus: 0.15, consistencyPct: 60, setPieceRoles: [], teamFitnessScore: 100,
+    restDaysNext: 7, opponentStrengthMult: 1, nextOpponentLabel: 'OPP',
+    nextFixtures: [{ event: 18, opponentId: 99, opponentShort: 'OPP', isHome: true, fdr: 3, kickoffTime: null }],
+    isBlankNext: false, isDgwNext: false,
+    breakdown: { appearance: 2, xG: 1, xA: 1, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0 },
+    hasMultiSeasonPrior: true, matchMethod: 'code' as const, transfersInEvent: 0, transfersOutEvent: 0,
+  }) as unknown as PlayerPrediction;
+
+  const baseSquad = [
+    mkP(1, 'GKP', 4.0), mkP(2, 'GKP', 1.5),
+    mkP(3, 'DEF', 4.8), mkP(4, 'DEF', 4.6), mkP(5, 'DEF', 4.4), mkP(6, 'DEF', 3.0), mkP(7, 'DEF', 2.0),
+    mkP(8, 'MID', 5.2), mkP(9, 'MID', 5.0), mkP(10, 'MID', 4.9), mkP(11, 'MID', 3.5), mkP(12, 'MID', 2.0),
+    mkP(13, 'FWD', 6.0), mkP(14, 'FWD', 5.1), mkP(15, 'FWD', 2.0),
+  ];
+  const baseRec = analyzeSquad({ squadPlayers: baseSquad, allPlayers: baseSquad, bank: 1.0, freeTransfers: 1, horizonGWs: 5 });
+
+  // Transfer out P11 (MID 3.5) -> bring in P99 (MID 7.8)
+  const incomingStar = mkP(99, 'MID', 7.8, 7.0);
+  const newSquad = baseSquad.map((p) => (p.id === 11 ? incomingStar : p));
+  const instant = buildInstantPendingLineup(baseRec, newSquad, 0.0, 0);
+
+  assert.equal(instant.startingXI.length, 11);
+  assert.equal(instant.benchOrder.length, 4);
+  assert.equal(instant.startingXI.some((p) => p.id === 99), true, 'Incoming star must be in optimal starting XI immediately');
+  assert.equal(instant.startingXI.some((p) => p.id === 11), false, 'Sold player must be removed immediately');
+  assert.equal(instant.benchOrder.some((p) => p.id === 11), false, 'Sold player must not remain on bench');
+  assert.equal(instant.captainId, 99, 'Incoming highest-xPts player should immediately become captain');
+  assert.equal(instant.freeTransfers, 0);
+  assert.equal(instant.bank, 0);
 });
 
 

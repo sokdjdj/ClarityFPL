@@ -1,4 +1,4 @@
-import type { ManagerProfileResponse, PendingTransfer, PlayerPrediction } from '../types/fpl';
+import type { ManagerProfileResponse, PendingTransfer, PlayerPrediction, Position, SquadRecommendation } from '../types/fpl';
 
 const PENDING_TRANSFERS_KEY = 'pitchmetric_pending_transfers_v1';
 
@@ -190,5 +190,98 @@ export function applyPendingTransfersToManager(
     sellingPrices,
     appliedTransfers,
     summaryLabels,
+  };
+}
+
+const INSTANT_LEGAL_FORMATIONS: Array<{ def: number; mid: number; fwd: number }> = [
+  { def: 3, mid: 4, fwd: 3 },
+  { def: 3, mid: 5, fwd: 2 },
+  { def: 4, mid: 3, fwd: 3 },
+  { def: 4, mid: 4, fwd: 2 },
+  { def: 4, mid: 5, fwd: 1 },
+  { def: 5, mid: 2, fwd: 3 },
+  { def: 5, mid: 3, fwd: 2 },
+  { def: 5, mid: 4, fwd: 1 },
+];
+
+/**
+ * Pure instant client-side lineup recomputation for pending transfers so the Optimal Starting XI,
+ * bench order, formation, and (C, VC) update immediately while `/api/fpl/squad-analyze` refreshes
+ * full multi-GW transfer & chip plans in the background.
+ */
+export function buildInstantPendingLineup(
+  baseRec: SquadRecommendation,
+  squadPlayers: PlayerPrediction[],
+  bank: number,
+  freeTransfers: number,
+): SquadRecommendation {
+  if (squadPlayers.length < 11) return baseRec;
+  const byPos = (pos: Position) =>
+    squadPlayers.filter((p) => p.position === pos).sort((a, b) => b.nextGwXPts - a.nextGwXPts);
+  const gkps = byPos('GKP');
+  const defs = byPos('DEF');
+  const mids = byPos('MID');
+  const fwds = byPos('FWD');
+
+  let bestXI: PlayerPrediction[] = [];
+  let bestScore = -Infinity;
+  let bestFormation = baseRec.formation;
+  for (const f of INSTANT_LEGAL_FORMATIONS) {
+    if (gkps.length < 1 || defs.length < f.def || mids.length < f.mid || fwds.length < f.fwd) continue;
+    const xi = [...gkps.slice(0, 1), ...defs.slice(0, f.def), ...mids.slice(0, f.mid), ...fwds.slice(0, f.fwd)];
+    const sc = xi.reduce((s, p) => s + p.nextGwXPts, 0);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestXI = xi;
+      bestFormation = `${f.def}-${f.mid}-${f.fwd}`;
+    }
+  }
+  if (bestXI.length === 0) bestXI = [...squadPlayers].sort((a, b) => b.nextGwXPts - a.nextGwXPts).slice(0, 11);
+
+  const xiIds = new Set(bestXI.map((p) => p.id));
+  const benchRaw = squadPlayers.filter((p) => !xiIds.has(p.id));
+  const benchGk = benchRaw.filter((p) => p.position === 'GKP').sort((a, b) => b.nextGwXPts - a.nextGwXPts);
+  const benchOut = benchRaw.filter((p) => p.position !== 'GKP').sort((a, b) => b.nextGwXPts - a.nextGwXPts);
+  const benchOrder = [...benchGk.slice(0, 1), ...benchOut];
+
+  // Analytical (C, VC) pair selection matching server convention
+  const topCap = [...bestXI].sort((a, b) => b.nextGwXPts - a.nextGwXPts).slice(0, 6);
+  let captain = topCap[0];
+  let vice = topCap[1] ?? topCap[0];
+  let bestPair = -Infinity;
+  for (const c of topCap) {
+    const pZero = Math.max(0, Math.min(1, 1 - c.pPlay));
+    for (const v of topCap) {
+      if (v.id === c.id) continue;
+      const ev = c.nextGwXPts + pZero * v.nextGwXPts;
+      if (ev > bestPair) {
+        bestPair = ev;
+        captain = c;
+        vice = v;
+      }
+    }
+  }
+
+  const xiSum = bestXI.reduce((s, p) => s + p.nextGwXPts, 0);
+  const capBonus = captain?.nextGwXPts ?? 0;
+  const round2 = (v: number) => Math.round(v * 100) / 100;
+  const squadValue = round1(squadPlayers.reduce((s, p) => s + p.price, 0));
+  const flaggedPlayers = squadPlayers.filter(
+    (p) => p.status !== 'a' || p.chanceOfPlaying < 100 || (p.news && p.news.trim().length > 0),
+  );
+
+  return {
+    ...baseRec,
+    formation: bestFormation,
+    startingXI: bestXI,
+    benchOrder,
+    captainId: captain?.id ?? baseRec.captainId,
+    viceCaptainId: vice?.id ?? baseRec.viceCaptainId,
+    totalNextGwXPts: round2(xiSum + capBonus + baseRec.autoSubExpectedPts),
+    totalFiveGwXPts: round2(bestXI.reduce((s, p) => s + p.fiveGwXPts, 0) + (captain?.fiveGwXPts ?? 0)),
+    squadValue,
+    bank: round1(bank),
+    freeTransfers,
+    flaggedPlayers,
   };
 }

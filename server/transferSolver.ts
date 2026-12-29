@@ -97,12 +97,22 @@ export function computeChipOpportunityReserve(chip: FplChipName, targetGw: numbe
   return round2(peak * Math.pow(frac, 0.85));
 }
 
+// Module-level zero-allocation scratch buffers for computeExactAutoSubEV
+const _pDef = new Float64Array(6);
+const _pMid = new Float64Array(6);
+const _pFwd = new Float64Array(4);
+const _bPos = new Uint8Array(3);
+const _bPlay = new Float64Array(3);
+const _bCond = new Float64Array(3);
+const _maskProbs = new Float64Array(8);
+const _minPos: [number, number, number] = [3, 2, 1];
+
 /**
  * Exact bench-order auto-sub expectation cascade (replaces the flat 0.65 fudge).
  * - GKP: swaps strictly GKP-for-GKP when starting GKP does not play.
- * - Outfield: enumerates starting outfielders missing (0..3+ via Poisson-binomial DP over
- *   positional miss counts) and promotes bench slots B1 -> B2 -> B3 in exact FPL order,
- *   enforcing legal formation minimums (>=3 DEF, >=2 MID, >=1 FWD) and each bench player's pPlay.
+ * - Outfield: factors starting miss counts into 3 independent 1D positional Poisson-binomial
+ *   arrays (zero per-call heap allocations) and promotes bench slots B1 -> B2 -> B3 in exact FPL
+ *   order, enforcing legal formation minimums (>=3 DEF, >=2 MID, >=1 FWD) and each bench player's pPlay.
  */
 export function computeExactAutoSubEV(
   bestXI: PlayerPrediction[],
@@ -111,101 +121,121 @@ export function computeExactAutoSubEV(
   valFn: (p: PlayerPrediction) => number,
   playFn: (p: PlayerPrediction) => number,
 ): number {
-  const xiGk = bestXI.find((p) => p.position === 'GKP');
-  const gkSubEv = xiGk && benchGk[0] ? (1 - playFn(xiGk)) * valFn(benchGk[0]) : 0;
+  let xiGk: PlayerPrediction | undefined;
+  let cDefInit = 0, cMidInit = 0, cFwdInit = 0;
+  _pDef[0] = 1; _pDef[1] = 0; _pDef[2] = 0; _pDef[3] = 0; _pDef[4] = 0; _pDef[5] = 0;
+  _pMid[0] = 1; _pMid[1] = 0; _pMid[2] = 0; _pMid[3] = 0; _pMid[4] = 0; _pMid[5] = 0;
+  _pFwd[0] = 1; _pFwd[1] = 0; _pFwd[2] = 0; _pFwd[3] = 0;
 
-  const xiOut = bestXI.filter((p) => p.position !== 'GKP');
-  if (xiOut.length === 0 || benchOut.length === 0) return round2(gkSubEv);
-
-  // Exact conditional EV per bench slot j=0..2 via formation-legal Poisson-binomial marginal probability
-  const posIdx = (p: Position) => (p === 'DEF' ? 0 : p === 'MID' ? 1 : 2);
-  const minPos: [number, number, number] = [3, 2, 1];
-  const xiCounts: [number, number, number] = [0, 0, 0];
-  for (const p of xiOut) xiCounts[posIdx(p.position)]++;
-
-  // Build exact distribution over (dMiss, mMiss, fMiss) with dMiss in [0..5], mMiss in [0..5], fMiss in [0..3]
-  const sM = 6, sF = 4;
-  const maxStates = 6 * sM * sF;
-  let dist = new Float64Array(maxStates);
-  dist[0] = 1;
-  for (const p of xiOut) {
+  for (let i = 0; i < bestXI.length; i++) {
+    const p = bestXI[i];
+    const pos = p.position;
+    if (pos === 'GKP') {
+      if (!xiGk) xiGk = p;
+      continue;
+    }
     const q = Math.max(0, Math.min(1, 1 - playFn(p)));
-    if (q < 1e-6) continue;
-    const pi = posIdx(p.position);
-    const next = new Float64Array(maxStates);
-    for (let d = 0; d <= xiCounts[0]; d++) {
-      for (let m = 0; m <= xiCounts[1]; m++) {
-        for (let f = 0; f <= xiCounts[2]; f++) {
-          const pr = dist[d * sM * sF + m * sF + f];
-          if (pr <= 1e-12) continue;
-          next[d * sM * sF + m * sF + f] += pr * (1 - q);
-          const nd = d + (pi === 0 ? 1 : 0);
-          const nm = m + (pi === 1 ? 1 : 0);
-          const nf = f + (pi === 2 ? 1 : 0);
-          if (nd <= xiCounts[0] && nm <= xiCounts[1] && nf <= xiCounts[2]) {
-            next[nd * sM * sF + nm * sF + nf] += pr * q;
-          }
-        }
+    const keep = 1 - q;
+    if (pos === 'DEF') {
+      cDefInit++;
+      if (q >= 1e-6) {
+        for (let k = cDefInit; k >= 1; k--) _pDef[k] = _pDef[k] * keep + _pDef[k - 1] * q;
+        _pDef[0] *= keep;
+      }
+    } else if (pos === 'MID') {
+      cMidInit++;
+      if (q >= 1e-6) {
+        for (let k = cMidInit; k >= 1; k--) _pMid[k] = _pMid[k] * keep + _pMid[k - 1] * q;
+        _pMid[0] *= keep;
+      }
+    } else {
+      cFwdInit++;
+      if (q >= 1e-6) {
+        for (let k = cFwdInit; k >= 1; k--) _pFwd[k] = _pFwd[k] * keep + _pFwd[k - 1] * q;
+        _pFwd[0] *= keep;
       }
     }
-    dist = next;
   }
 
-  const bSlots = benchOut.slice(0, 3);
-  const bPlay = bSlots.map((p) => playFn(p));
-  const bVal = bSlots.map((p) => valFn(p));
+  const gkSubEv = xiGk && benchGk[0] ? (1 - playFn(xiGk)) * valFn(benchGk[0]) : 0;
+  const nB = Math.min(3, benchOut.length);
+  if (nB === 0 || cDefInit + cMidInit + cFwdInit === 0) return round2(gkSubEv);
+
+  let maxBenchVal = 0;
+  for (let j = 0; j < nB; j++) {
+    const bp = benchOut[j];
+    const bv = valFn(bp);
+    const bpPlay = playFn(bp);
+    _bPos[j] = bp.position === 'DEF' ? 0 : bp.position === 'MID' ? 1 : 2;
+    _bPlay[j] = bpPlay;
+    _bCond[j] = bpPlay > 0.01 ? bv / bpPlay : bv;
+    if (bv > maxBenchVal) maxBenchVal = bv;
+  }
+  if (maxBenchVal <= 1e-4) return round2(gkSubEv);
+
+  const masks = 1 << nB;
+  for (let mask = 1; mask < masks; mask++) {
+    let mp = 1;
+    for (let j = 0; j < nB; j++) mp *= (mask & (1 << j)) ? _bPlay[j] : 1 - _bPlay[j];
+    _maskProbs[mask] = mp;
+  }
 
   let outSubEv = 0;
-  // For each starting miss-count state, walk bench slots B1 -> B2 -> B3 across all 2^3 bench play masks
-  for (let d = 0; d <= xiCounts[0]; d++) {
-    for (let m = 0; m <= xiCounts[1]; m++) {
-      for (let f = 0; f <= xiCounts[2]; f++) {
-        const stProb = dist[d * sM * sF + m * sF + f];
-        if (stProb <= 1e-7) continue;
+  for (let d = 0; d <= cDefInit; d++) {
+    const pd = _pDef[d];
+    if (pd <= 1e-7) continue;
+    const baseD = cDefInit - d;
+    for (let m = 0; m <= cMidInit; m++) {
+      const pdm = pd * _pMid[m];
+      if (pdm <= 1e-7) continue;
+      const baseM = cMidInit - m;
+      for (let f = 0; f <= cFwdInit; f++) {
         const totalMiss = d + m + f;
         if (totalMiss === 0) continue;
+        const stProb = pdm * _pFwd[f];
+        if (stProb <= 1e-7) continue;
+        const baseF = cFwdInit - f;
 
-        const nB = bSlots.length;
-        const masks = 1 << nB;
         let stateEv = 0;
-        for (let mask = 0; mask < masks; mask++) {
-          let mProb = 1;
-          for (let j = 0; j < nB; j++) mProb *= (mask & (1 << j)) ? bPlay[j] : 1 - bPlay[j];
+        for (let mask = 1; mask < masks; mask++) {
+          const mProb = _maskProbs[mask];
           if (mProb <= 1e-9) continue;
 
-          let cD = xiCounts[0] - d;
-          let cM = xiCounts[1] - m;
-          let cF = xiCounts[2] - f;
+          let cD = baseD, cM = baseM, cF = baseF;
           let slotsLeft = totalMiss;
+          let usedMask = 0;
           let ev = 0;
 
-          // Exact FPL pass: first fill any position below its legal minimum in bench order,
-          // then fill remaining slots in bench order (using conditional EV = val/pPlay when active).
-          const used = [false, false, false];
+          // Pass 1: fill any position below legal minimum in bench order
           for (let j = 0; j < nB && slotsLeft > 0; j++) {
-            if (!(mask & (1 << j))) continue;
-            const bp = posIdx(bSlots[j].position);
+            const bit = 1 << j;
+            if (!(mask & bit)) continue;
+            const bp = _bPos[j];
             const curC = bp === 0 ? cD : bp === 1 ? cM : cF;
-            if (curC < minPos[bp]) {
-              used[j] = true;
+            if (curC < _minPos[bp]) {
+              usedMask |= bit;
               if (bp === 0) cD++; else if (bp === 1) cM++; else cF++;
               slotsLeft--;
-              ev += bPlay[j] > 0.01 ? bVal[j] / bPlay[j] : bVal[j];
+              ev += _bCond[j];
             }
           }
+          // Pass 2: fill remaining slots in bench order if remaining minimums stay feasible
           for (let j = 0; j < nB && slotsLeft > 0; j++) {
-            if (used[j] || !(mask & (1 << j))) continue;
-            const bp = posIdx(bSlots[j].position);
-            // Only legally promotable if remaining deficit across other positions can still be satisfied
+            const bit = 1 << j;
+            if ((usedMask & bit) || !(mask & bit)) continue;
+            const bp = _bPos[j];
+            const nD = cD + (bp === 0 ? 1 : 0);
+            const nM = cM + (bp === 1 ? 1 : 0);
+            const nF = cF + (bp === 2 ? 1 : 0);
             const remDeficit =
-              Math.max(0, minPos[0] - (cD + (bp === 0 ? 1 : 0))) +
-              Math.max(0, minPos[1] - (cM + (bp === 1 ? 1 : 0))) +
-              Math.max(0, minPos[2] - (cF + (bp === 2 ? 1 : 0)));
+              (nD < 3 ? 3 - nD : 0) +
+              (nM < 2 ? 2 - nM : 0) +
+              (nF < 1 ? 1 - nF : 0);
             if (remDeficit <= slotsLeft - 1) {
-              used[j] = true;
-              if (bp === 0) cD++; else if (bp === 1) cM++; else cF++;
+              usedMask |= bit;
+              cD = nD; cM = nM; cF = nF;
               slotsLeft--;
-              ev += bPlay[j] > 0.01 ? bVal[j] / bPlay[j] : bVal[j];
+              ev += _bCond[j];
             }
           }
           stateEv += mProb * ev;
@@ -233,41 +263,78 @@ export function scoreSquadForWeek(
   const rules = FPL_2026_27_RULES.squadLimits;
   const val = (p: PlayerPrediction) => getWeekXPts(p, weekIdx, horizonGWs);
   const playFn = (p: PlayerPrediction) => getWeekPPlay(p, weekIdx, horizonGWs);
-  const byPos = (pos: Position) => squadPlayers.filter((p) => p.position === pos).sort((a, b) => val(b) - val(a));
-  const gkps = byPos('GKP');
-  const defs = byPos('DEF');
-  const mids = byPos('MID');
-  const fwds = byPos('FWD');
 
-  let bestXI: PlayerPrediction[] = [];
+  const gkps: PlayerPrediction[] = [];
+  const defs: PlayerPrediction[] = [];
+  const mids: PlayerPrediction[] = [];
+  const fwds: PlayerPrediction[] = [];
+  for (let i = 0; i < squadPlayers.length; i++) {
+    const p = squadPlayers[i];
+    if (p.position === 'GKP') gkps.push(p);
+    else if (p.position === 'DEF') defs.push(p);
+    else if (p.position === 'MID') mids.push(p);
+    else fwds.push(p);
+  }
+  const byValDesc = (a: PlayerPrediction, b: PlayerPrediction) => val(b) - val(a);
+  gkps.sort(byValDesc);
+  defs.sort(byValDesc);
+  mids.sort(byValDesc);
+  fwds.sort(byValDesc);
+
+  let bestF: { def: number; mid: number; fwd: number } | null = null;
   let bestScore = -Infinity;
-  for (const f of rules.legalFormations) {
+  const g0Val = gkps.length > 0 ? val(gkps[0]) : 0;
+  for (let fi = 0; fi < rules.legalFormations.length; fi++) {
+    const f = rules.legalFormations[fi];
     if (gkps.length < 1 || defs.length < f.def || mids.length < f.mid || fwds.length < f.fwd) continue;
-    const xi = [...gkps.slice(0, 1), ...defs.slice(0, f.def), ...mids.slice(0, f.mid), ...fwds.slice(0, f.fwd)];
-    const sc = xi.reduce((s, p) => s + val(p), 0);
+    let sc = g0Val;
+    for (let i = 0; i < f.def; i++) sc += val(defs[i]);
+    for (let i = 0; i < f.mid; i++) sc += val(mids[i]);
+    for (let i = 0; i < f.fwd; i++) sc += val(fwds[i]);
     if (sc > bestScore) {
       bestScore = sc;
-      bestXI = xi;
+      bestF = f;
     }
   }
-  if (bestXI.length === 0) bestXI = [...squadPlayers].sort((a, b) => val(b) - val(a)).slice(0, 11);
 
-  const xiIds = new Set(bestXI.map((p) => p.id));
-  const bench = squadPlayers.filter((p) => !xiIds.has(p.id));
-  const benchGk = bench.filter((p) => p.position === 'GKP').sort((a, b) => val(b) - val(a));
-  const benchOut = bench.filter((p) => p.position !== 'GKP').sort((a, b) => val(b) - val(a));
+  let bestXI: PlayerPrediction[];
+  let benchGk: PlayerPrediction[];
+  let benchOut: PlayerPrediction[];
+  if (bestF) {
+    bestXI = [gkps[0]];
+    for (let i = 0; i < bestF.def; i++) bestXI.push(defs[i]);
+    for (let i = 0; i < bestF.mid; i++) bestXI.push(mids[i]);
+    for (let i = 0; i < bestF.fwd; i++) bestXI.push(fwds[i]);
+    benchGk = gkps.slice(1);
+    benchOut = [];
+    for (let i = bestF.def; i < defs.length; i++) benchOut.push(defs[i]);
+    for (let i = bestF.mid; i < mids.length; i++) benchOut.push(mids[i]);
+    for (let i = bestF.fwd; i < fwds.length; i++) benchOut.push(fwds[i]);
+    benchOut.sort(byValDesc);
+  } else {
+    const sorted = [...squadPlayers].sort(byValDesc);
+    bestXI = sorted.slice(0, 11);
+    benchGk = [];
+    benchOut = [];
+    for (let i = 11; i < sorted.length; i++) {
+      if (sorted[i].position === 'GKP') benchGk.push(sorted[i]);
+      else benchOut.push(sorted[i]);
+    }
+  }
 
   let capBonus = 0;
   if (bestXI.length > 0) {
-    const sortedCap = [...bestXI].sort((a, b) => val(b) - val(a));
+    const sortedCap = [...bestXI].sort(byValDesc);
     if (sortedCap.length >= 2) {
       let bestPair = -Infinity;
-      const topK = sortedCap.slice(0, Math.min(6, sortedCap.length));
-      for (const c of topK) {
+      const lim = Math.min(6, sortedCap.length);
+      for (let i = 0; i < lim; i++) {
+        const c = sortedCap[i];
+        const cVal = val(c);
         const pZero = Math.max(0, Math.min(1, 1 - playFn(c)));
-        for (const vc of topK) {
-          if (vc.id === c.id) continue;
-          const ev = val(c) + pZero * val(vc);
+        for (let j = 0; j < lim; j++) {
+          if (i === j) continue;
+          const ev = cVal + pZero * val(sortedCap[j]);
           if (ev > bestPair) bestPair = ev;
         }
       }
@@ -279,7 +346,10 @@ export function scoreSquadForWeek(
   const capMult = chip === 'tcaptain' ? 2 : 1; // +1x normal (2x total) or +2x Triple Captain (3x total)
 
   if (chip === 'bboost') {
-    return bestScore + capBonus * capMult + bench.reduce((s, p) => s + val(p), 0);
+    let benchSum = 0;
+    for (let i = 0; i < benchGk.length; i++) benchSum += val(benchGk[i]);
+    for (let i = 0; i < benchOut.length; i++) benchSum += val(benchOut[i]);
+    return bestScore + capBonus * capMult + benchSum;
   }
 
   const autoSub = computeExactAutoSubEV(bestXI, benchGk, benchOut, val, playFn);
@@ -611,34 +681,114 @@ export function solveMultiGwTransferPlans(params: {
   const clubCounts = new Map<number, number>();
   for (const p of squadPlayers) clubCounts.set(p.teamId, (clubCounts.get(p.teamId) ?? 0) + 1);
   const nextGwNumber = nextGwOverride ?? squadPlayers.find((p) => p.nextFixtures[0]?.event)?.nextFixtures[0]?.event ?? 1;
+  const maxPerClub = rules.squadLimits.maxPerClub;
+  const baseSquadLegal = validateSquadLegality(squadPlayers, bank).isLegal;
+
+  // Fast cache for remaining H-week player totals and sound captain-lift bounds
+  const remScoreCache = new Map<number, number>();
+  const weekXPtsCache = new Map<number, number[]>();
+  const getCachedWeekArr = (p: PlayerPrediction): number[] => {
+    let arr = weekXPtsCache.get(p.id);
+    if (!arr) {
+      arr = new Array<number>(H);
+      let s = 0;
+      for (let w = 0; w < H; w++) {
+        const vw = getWeekXPts(p, w, H);
+        arr[w] = vw;
+        s += vw;
+      }
+      weekXPtsCache.set(p.id, arr);
+      remScoreCache.set(p.id, s);
+    }
+    return arr;
+  };
+  const getCachedRemScore = (p: PlayerPrediction): number => {
+    const c = remScoreCache.get(p.id);
+    if (c !== undefined) return c;
+    getCachedWeekArr(p);
+    return remScoreCache.get(p.id) ?? 0;
+  };
+  const capLiftOf = (p: PlayerPrediction, baseCapByW: number[]): number => {
+    const arr = getCachedWeekArr(p);
+    let lift = 0;
+    for (let w = 0; w < H; w++) {
+      if (arr[w] > baseCapByW[w]) lift += arr[w] - baseCapByW[w];
+    }
+    return lift;
+  };
+  const dummyZero = {
+    ...squadPlayers[0],
+    id: -1,
+    teamId: -999,
+    nextGwXPts: 0,
+    fiveGwXPts: 0,
+    horizonGwXPts: new Array<number>(H).fill(0),
+    horizonPPlay: new Array<number>(H).fill(0),
+    pPlay: 0,
+    pStart: 0,
+    p60Plus: 0,
+  } as PlayerPrediction;
+  const scoreWithout = (excludedA: number, excludedB = -1): { totalScore: number; capByW: number[] } => {
+    const capByW = new Array<number>(H).fill(0);
+    const masked = new Array<PlayerPrediction>(squadPlayers.length);
+    for (let k = 0; k < squadPlayers.length; k++) {
+      const p = squadPlayers[k];
+      if (p.id === excludedA || p.id === excludedB) {
+        masked[k] = { ...dummyZero, position: p.position };
+      } else {
+        masked[k] = p;
+        const arr = getCachedWeekArr(p);
+        for (let w = 0; w < H; w++) {
+          if (arr[w] > capByW[w]) capByW[w] = arr[w];
+        }
+      }
+    }
+    let totalScore = 0;
+    for (let w = 0; w < H; w++) totalScore += scoreSquadForWeek(masked, w, H, null);
+    return { totalScore, capByW };
+  };
 
   const bestSingleByOut: Array<{ move: TransferMove; netGain: number; nextSquad: PlayerPrediction[]; remBank: number }> = [];
   const secondarySingleMoves: Array<{ move: TransferMove; netGain: number }> = [];
 
   for (const outP of squadPlayers) {
     const sellP = getSellPrice(outP, initialIds);
+    const maxAffordable = round1(sellP + bank);
     const perOutScored: Array<{ inP: PlayerPrediction; netGain: number; nextSquad: PlayerPrediction[]; remBank: number }> = [];
+    const base14 = scoreWithout(outP.id);
+    const rem14Gap = holdTotalScore - base14.totalScore;
+    const candList = paretoByPos.get(outP.position) ?? [];
 
-    for (const inP of paretoByPos.get(outP.position) ?? []) {
-      const remBank = round1(sellP + bank - inP.price);
-      if (remBank < 0) continue;
+    for (const inP of candList) {
+      if (inP.price > maxAffordable + 1e-4) continue;
       const curCnt = clubCounts.get(inP.teamId) ?? 0;
       const effCnt = inP.teamId === outP.teamId ? curCnt - 1 : curCnt;
-      if (effCnt >= rules.squadLimits.maxPerClub) continue;
+      if (effCnt >= maxPerClub) continue;
+      const remBank = round1(sellP + bank - inP.price);
+      if (remBank < 0) continue;
+
+      // Sound upper bound: skip candidates provably unable to beat 0.05 gain (or 3rd-best slot for this outP)
+      if (perOutScored.length >= 3) {
+        const thresh = perOutScored[2].netGain;
+        const upperGain = getCachedRemScore(inP) + capLiftOf(inP, base14.capByW) + 0.5 - rem14Gap;
+        if (upperGain <= thresh + 1e-4) continue;
+      }
 
       const candSquad = squadPlayers.map((p) => (p.id === outP.id ? inP : p));
-      if (!validateSquadLegality(candSquad, remBank).isLegal) continue;
+      if (!baseSquadLegal && !validateSquadLegality(candSquad, remBank).isLegal) continue;
 
       let candScore = 0;
       for (let w = 0; w < H; w++) candScore += scoreSquadForWeek(candSquad, w, H, null);
       const gain = candScore - holdTotalScore;
       if (gain > 0.05) {
         perOutScored.push({ inP, netGain: gain, nextSquad: candSquad, remBank });
+        if (perOutScored.length > 1) {
+          perOutScored.sort((a, b) => b.netGain - a.netGain || a.inP.price - b.inP.price);
+        }
       }
     }
 
     if (perOutScored.length > 0) {
-      perOutScored.sort((a, b) => b.netGain - a.netGain || a.inP.price - b.inP.price);
       const top = perOutScored[0];
       const mv = formatMove(outP, top.inP, sellP, nextGwNumber);
       // Store true Starting XI + Captain + Auto-Sub net gain (prevents bench-to-bench swaps outranking XI upgrades)
@@ -762,26 +912,55 @@ export function solveMultiGwTransferPlans(params: {
       const poolA = candByPos[outA.position];
       const poolB = candByPos[outB.position];
       if (poolA.length === 0 || poolB.length === 0) continue;
-      const maxSingleB = getRemainingPosScore(poolB[0], 0, H);
+
+      const base13 = scoreWithout(outA.id, outB.id);
+      const rem13Gap = holdTotalScore - base13.totalScore;
       const minPriceB = poolB.reduce((m, p) => Math.min(m, p.price), Infinity);
 
-      for (const inA of poolA) {
-        if (round1(pairBudget - inA.price - minPriceB) < 0) continue;
-        const scoreA = getRemainingPosScore(inA, 0, H);
-        // Sound upper bound covering up to +1x captaincy lift across weeks
-        const upperPairGain = 2 * (scoreA + maxSingleB) - pairHitCost;
-        if (bestPairPlan && upperPairGain <= bestPairPlan.net + 1e-4) break;
+      const liftB = new Array<number>(poolB.length);
+      const scoreBTotal = new Array<number>(poolB.length);
+      let maxBScore = -Infinity;
+      for (let bi = 0; bi < poolB.length; bi++) {
+        const pb = poolB[bi];
+        const sb = getCachedRemScore(pb);
+        const lb = capLiftOf(pb, base13.capByW);
+        liftB[bi] = lb;
+        const tot = sb + lb;
+        scoreBTotal[bi] = tot;
+        if (tot > maxBScore) maxBScore = tot;
+      }
 
-        for (const inB of poolB) {
+      for (let ai = 0; ai < poolA.length; ai++) {
+        const inA = poolA[ai];
+        if (round1(pairBudget - inA.price - minPriceB) < 0) continue;
+        const scoreATot = getCachedRemScore(inA) + capLiftOf(inA, base13.capByW);
+        // Sound branch-and-bound upper bound covering captain lift + slack (+1.0)
+        if (bestPairPlan && scoreATot + maxBScore + 1.0 - rem13Gap - pairHitCost <= bestPairPlan.net + 1e-4) {
+          continue;
+        }
+
+        const cA = (clubCounts.get(inA.teamId) ?? 0) - (outA.teamId === inA.teamId ? 1 : 0) - (outB.teamId === inA.teamId ? 1 : 0) + 1;
+        if (cA > maxPerClub) continue;
+
+        for (let bi = 0; bi < poolB.length; bi++) {
+          const inB = poolB[bi];
           if (inB.id === inA.id) continue;
           const remBank = round1(pairBudget - inA.price - inB.price);
           if (remBank < 0) continue;
-          const scoreB = getRemainingPosScore(inB, 0, H);
-          const upperExact = 2 * (scoreA + scoreB) - pairHitCost;
-          if (bestPairPlan && upperExact <= bestPairPlan.net + 1e-4) break;
+          if (bestPairPlan && scoreATot + scoreBTotal[bi] + 1.0 - rem13Gap - pairHitCost <= bestPairPlan.net + 1e-4) {
+            continue;
+          }
+          // Inline club-cap check before allocating nextSq
+          const cB =
+            (clubCounts.get(inB.teamId) ?? 0) -
+            (outA.teamId === inB.teamId ? 1 : 0) -
+            (outB.teamId === inB.teamId ? 1 : 0) +
+            (inA.teamId === inB.teamId ? 1 : 0) +
+            1;
+          if (cB > maxPerClub) continue;
 
           const nextSq = squadPlayers.map((p) => (p.id === outA.id ? inA : p.id === outB.id ? inB : p));
-          if (!validateSquadLegality(nextSq, remBank).isLegal) continue;
+          if (!baseSquadLegal && !validateSquadLegality(nextSq, remBank).isLegal) continue;
 
           let exactSqScore = 0;
           for (let w = 0; w < H; w++) exactSqScore += scoreSquadForWeek(nextSq, w, H, null);
@@ -845,7 +1024,13 @@ export function solveMultiGwTransferPlans(params: {
     },
   ];
 
-  // Expand 3-stage decision tree over GW+1..GW+3 within H-GW evaluation (keeps exact MIP beam across 5-6 GW horizon fast <15ms)
+  // Expand 3-stage decision tree over GW+1..GW+3 within H-GW evaluation (capped top 24/pos for fast heuristic beam)
+  const beamCandByPos: Record<Position, PlayerPrediction[]> = {
+    GKP: candByPos.GKP.slice(0, 12),
+    DEF: candByPos.DEF.slice(0, 24),
+    MID: candByPos.MID.slice(0, 24),
+    FWD: candByPos.FWD.slice(0, 20),
+  };
   let beam = branchHorizon;
   const stepHorizon = Math.min(3, H);
   for (let t = 0; t < stepHorizon; t++) {
@@ -860,7 +1045,7 @@ export function solveMultiGwTransferPlans(params: {
         moves: [...st.moves],
       });
 
-      // Branch 2: Best 1-transfer moves at week t over full candidate pool (charging -4 hit when FTs === 0)
+      // Branch 2: Best 1-transfer moves at week t over capped beam candidate pool (charging -4 hit when FTs === 0)
       const top1Moves: Array<{ outP: PlayerPrediction; inP: PlayerPrediction; sellP: number; nextSq: PlayerPrediction[]; newBank: number; delta: number; moveHits: number }> = [];
       const curClubs = new Map<number, number>();
       for (const p of st.squad) curClubs.set(p.teamId, (curClubs.get(p.teamId) ?? 0) + 1);
@@ -869,7 +1054,7 @@ export function solveMultiGwTransferPlans(params: {
 
       for (const outP of st.squad) {
         const sellP = getSellPrice(outP, st.ownedInit);
-        for (const inP of candByPos[outP.position]) {
+        for (const inP of beamCandByPos[outP.position]) {
           if (st.squad.some((q) => q.id === inP.id)) continue;
           const newBank = round1(st.bank + sellP - inP.price);
           if (newBank < 0) continue;

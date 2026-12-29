@@ -78,6 +78,7 @@ const RAW_TTL_MS = 120_000;
 const RAW_LIVE_TTL_MS = 25_000;
 const DASH_TTL_MS = 90_000;
 const DASH_LIVE_TTL_MS = 25_000;
+const DASH_STALE_MAX_MS = 10 * 60_000;
 
 let rawBundleCache: FplRawBundle | null = null;
 let inFlightRawBundle: Promise<FplRawBundle> | null = null;
@@ -2037,7 +2038,18 @@ export async function analyzeCustomSquad(
     availableChips?: FplChipName[];
   },
 ) {
-  const dash = await getDashboardPayload(window, false);
+  // Stale-while-revalidate: serve recently cached dashboard immediately (up to 10 min stale)
+  // so interactive pending transfers never block on a full live FPL refetch.
+  const cachedDash = dashboardCache.get(window);
+  let dash: DashboardPayload;
+  if (cachedDash && Date.now() < cachedDash.expiresAt + DASH_STALE_MAX_MS) {
+    dash = cachedDash.payload;
+    if (Date.now() >= cachedDash.expiresAt) {
+      getDashboardPayload(window, false).catch(() => {});
+    }
+  } else {
+    dash = await getDashboardPayload(window, false);
+  }
   const whatIf = options?.whatIfSchedule ?? {};
   const manualOv = options?.manualOverrides ?? {};
   const hasWhatIf = Object.keys(whatIf).length > 0;
