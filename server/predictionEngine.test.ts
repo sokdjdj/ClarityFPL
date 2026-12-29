@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   aggregatePlayerDraws,
   allocateFplBonusByBps,
@@ -42,6 +44,9 @@ import {
   deriveGameweekProgress,
   deriveHorizonAvailabilityFactor,
   diffSnapshotChanges,
+  deriveSeasonCacheKey,
+  fetchGwLiveCached,
+  isGwPermanentlyFinalized,
   parseLiveElementFixtureMatches,
   reconcilePostPicksTransfers,
   reconstructSellingPrice,
@@ -2301,6 +2306,75 @@ test('Stage 5: exact auto-sub cascade, decaying FT option value, decaying chip r
   const weakFit = mkP(100, 'MID', 0.95, 2.1, 100);
   const pruned = paretoPruneCandidates([doubtfulStar, weakFit], new Set(), 5, 0).get('MID')!;
   assert.ok(pruned.some((p) => p.id === 99), 'Dominance-safe pruning must NOT drop doubtful player who is non-dominated');
+});
+
+test('Finished-GW live cache: caches finalized GWs to memory & disk, skips provisional/live GWs, and refreshes latestGW on forceRefresh', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fpl-live-cache-'));
+  try {
+    const events = [
+      { id: 1, deadline_time: '2026-08-14T17:30:00Z', finished: true, data_checked: true },
+      { id: 2, deadline_time: '2026-08-21T17:30:00Z', finished: false, data_checked: false },
+      { id: 3, deadline_time: '2026-08-28T17:30:00Z', finished: true, data_checked: true },
+    ];
+    const fixtures = [
+      { id: 101, event: 1, finished: true, finished_provisional: true },
+      { id: 102, event: 2, finished: false, finished_provisional: true },
+      { id: 103, event: 3, finished: true, finished_provisional: true },
+    ];
+
+    const seasonKey = `${deriveSeasonCacheKey(events)}-test-${Date.now()}`;
+    assert.equal(deriveSeasonCacheKey(events), '2026-08');
+    assert.equal(isGwPermanentlyFinalized(1, events, fixtures), true);
+    assert.equal(isGwPermanentlyFinalized(2, events, fixtures), false);
+    assert.equal(isGwPermanentlyFinalized(3, events, fixtures), true);
+
+    let networkCalls = 0;
+    const mockFetcher = async (gw: number) => {
+      networkCalls++;
+      return { elements: [{ id: gw * 10, stats: { total_points: 5 } }] };
+    };
+
+    // Finalized GW1: first call fetches & writes disk, second hits memory, forceRefresh (not latestGW) still hits memory
+    const r1 = await fetchGwLiveCached({ gw: 1, seasonKey, isFinalized: true, forceRefresh: false, isLatestGw: false, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(r1.source, 'network');
+    assert.equal(networkCalls, 1);
+    assert.equal(fs.existsSync(path.join(tmpDir, `${seasonKey}-gw1.json`)), true);
+
+    const r2 = await fetchGwLiveCached({ gw: 1, seasonKey, isFinalized: true, forceRefresh: false, isLatestGw: false, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(r2.source, 'memory');
+    assert.equal(networkCalls, 1);
+
+    const r3 = await fetchGwLiveCached({ gw: 1, seasonKey, isFinalized: true, forceRefresh: true, isLatestGw: false, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(r3.source, 'memory');
+    assert.equal(networkCalls, 1);
+
+    // Simulate cold-start disk cache hit using a pre-seeded file with a fresh seasonKey
+    const diskKey = `${seasonKey}-disk`;
+    const seededPayload = { elements: [{ id: 999, stats: { total_points: 12 } }] };
+    fs.writeFileSync(path.join(tmpDir, `${diskKey}-gw1.json`), JSON.stringify(seededPayload), 'utf8');
+    const rDisk = await fetchGwLiveCached({ gw: 1, seasonKey: diskKey, isFinalized: true, forceRefresh: false, isLatestGw: false, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(rDisk.source, 'disk');
+    assert.deepEqual(rDisk.data, seededPayload);
+    assert.equal(networkCalls, 1);
+
+    // Provisional GW2: never cached to disk, always fetches
+    const rProv1 = await fetchGwLiveCached({ gw: 2, seasonKey, isFinalized: false, forceRefresh: false, isLatestGw: false, fetcher: mockFetcher, cacheDir: tmpDir });
+    const rProv2 = await fetchGwLiveCached({ gw: 2, seasonKey, isFinalized: false, forceRefresh: false, isLatestGw: false, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(rProv1.source, 'network');
+    assert.equal(rProv2.source, 'network');
+    assert.equal(networkCalls, 3);
+    assert.equal(fs.existsSync(path.join(tmpDir, `${seasonKey}-gw2.json`)), false);
+
+    // Finalized latestGW with forceRefresh: true MUST bypass cache and re-fetch
+    const rLatest1 = await fetchGwLiveCached({ gw: 3, seasonKey, isFinalized: true, forceRefresh: false, isLatestGw: true, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(rLatest1.source, 'network');
+    assert.equal(networkCalls, 4);
+    const rLatest2 = await fetchGwLiveCached({ gw: 3, seasonKey, isFinalized: true, forceRefresh: true, isLatestGw: true, fetcher: mockFetcher, cacheDir: tmpDir });
+    assert.equal(rLatest2.source, 'network');
+    assert.equal(networkCalls, 5);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 

@@ -80,9 +80,100 @@ const DASH_TTL_MS = 90_000;
 const DASH_LIVE_TTL_MS = 25_000;
 
 let rawBundleCache: FplRawBundle | null = null;
+let inFlightRawBundle: Promise<FplRawBundle> | null = null;
+const finalizedGwLiveCache = new Map<string, any>();
+const LIVE_GW_CACHE_DIR = path.resolve(process.cwd(), '.cache', 'live-gw');
+const LIVE_GW_FETCH_BATCH_SIZE = 5;
 const dashboardCache = new Map<TimeWindow, { payload: DashboardPayload; expiresAt: number }>();
 const jointDrawsCache = new Map<TimeWindow, Map<number, JointCaptainDrawSet>>();
 const playerDetailCache = new Map<number, { data: PlayerDetailData; expiresAt: number }>();
+
+/**
+ * Season-scoped key derived from GW1 deadline (YYYY-MM) so cached finalized gameweeks
+ * never collide across Premier League seasons.
+ */
+export function deriveSeasonCacheKey(events: any[]): string {
+  const ev1 = events.find((e) => Number(e?.id) === 1) ?? events[0];
+  const raw = typeof ev1?.deadline_time === 'string' ? ev1.deadline_time.slice(0, 7) : '';
+  const sanitized = raw.replace(/[^0-9a-zA-Z_-]/g, '');
+  return sanitized || 'season';
+}
+
+/**
+ * Returns true strictly when a gameweek is officially finalized post-Opta lockdown
+ * (`event.finished === true`, `data_checked !== false`, >=1 fixture, and every fixture `finished === true`).
+ * Never treats `finished_provisional` as permanently finalized.
+ */
+export function isGwPermanentlyFinalized(gw: number, events: any[], fixtures: any[]): boolean {
+  const ev = events.find((e) => Number(e?.id) === gw);
+  if (!ev || !Boolean(ev.finished)) return false;
+  if (ev.data_checked !== undefined && !Boolean(ev.data_checked)) return false;
+  const gwFixtures = fixtures.filter((f) => Number(f?.event) === gw);
+  if (gwFixtures.length === 0) return false;
+  return gwFixtures.every((f) => Boolean(f.finished));
+}
+
+/**
+ * Fetches `/event/{gw}/live/` using memory + disk caching for permanently finalized gameweeks.
+ * On explicit refresh (`forceRefresh = true`), `latestGW` always re-fetches to pick up any late Opta edits,
+ * while strictly finalized earlier GWs serve instantaneously from cache.
+ */
+export async function fetchGwLiveCached(params: {
+  gw: number;
+  seasonKey: string;
+  isFinalized: boolean;
+  forceRefresh: boolean;
+  isLatestGw: boolean;
+  fetcher?: (gw: number, noStore: boolean) => Promise<any>;
+  cacheDir?: string;
+}): Promise<{ gw: number; data: any; source: 'memory' | 'disk' | 'network' }> {
+  const {
+    gw,
+    seasonKey,
+    isFinalized,
+    forceRefresh,
+    isLatestGw,
+    fetcher,
+    cacheDir = LIVE_GW_CACHE_DIR,
+  } = params;
+
+  const cacheKey = `${seasonKey}-gw${gw}`;
+  const canUseCache = isFinalized && !(forceRefresh && isLatestGw);
+  const filePath = path.join(cacheDir, `${cacheKey}.json`);
+
+  if (canUseCache) {
+    const mem = finalizedGwLiveCache.get(cacheKey);
+    if (mem && Array.isArray(mem.elements)) {
+      return { gw, data: mem, source: 'memory' };
+    }
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && Array.isArray(parsed.elements)) {
+          finalizedGwLiveCache.set(cacheKey, parsed);
+          return { gw, data: parsed, source: 'disk' };
+        }
+      }
+    } catch {
+      // Ignore corrupt cache file and fall through to network fetch
+    }
+  }
+
+  const runFetch = fetcher ?? ((g: number, ns: boolean) => fetchFplJson<any>(`/event/${g}/live/`, ns));
+  const data = await runFetch(gw, forceRefresh);
+
+  if (isFinalized && data && Array.isArray(data.elements)) {
+    finalizedGwLiveCache.set(cacheKey, data);
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(data), 'utf8');
+    } catch {
+      // Non-fatal disk cache write failure
+    }
+  }
+
+  return { gw, data, source: 'network' };
+}
 
 async function fetchFplJson<T = any>(path: string, noStore = false): Promise<T> {
   const controller = new AbortController();
@@ -342,91 +433,154 @@ async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
   if (!forceRefresh && rawBundleCache && Date.now() - rawBundleCache.fetchedAt < activeRawTtl) {
     return rawBundleCache;
   }
-
-  const [bootstrap, fixtures] = await Promise.all([
-    fetchFplJson<any>('/bootstrap-static/', forceRefresh),
-    fetchFplJson<any[]>('/fixtures/', forceRefresh),
-  ]);
-
-  const events: any[] = Array.isArray(bootstrap.events) ? bootstrap.events : [];
-  const {
-    completedGW,
-    latestGW,
-    nextGW,
-    isLiveGWInProgress,
-    liveGWNumber,
-    liveFixturesFinished,
-    liveFixturesInPlay,
-    liveFixturesUpcoming,
-    liveFixturesTotal,
-    activeEventName,
-    nextGWDeadline,
-    postponedFixturesCount,
-  } = deriveGameweekProgress(events, fixtures);
-
-  // Map element metadata and fixture metadata
-  const elMeta = new Map<number, { teamId: number; position: ReturnType<typeof elementTypeToPosition> }>();
-  for (const el of bootstrap.elements ?? []) {
-    elMeta.set(Number(el.id), {
-      teamId: Number(el.team),
-      position: elementTypeToPosition(Number(el.element_type)),
-    });
+  if (!forceRefresh && inFlightRawBundle) {
+    return inFlightRawBundle;
   }
 
-  const fixtureById = new Map<number, any>();
-  for (const f of fixtures) {
-    fixtureById.set(Number(f.id), f);
+  const loadPromise = (async (): Promise<FplRawBundle> => {
+    const [bootstrap, fixtures] = await Promise.all([
+      fetchFplJson<any>('/bootstrap-static/', forceRefresh),
+      fetchFplJson<any[]>('/fixtures/', forceRefresh),
+    ]);
+
+    const events: any[] = Array.isArray(bootstrap.events) ? bootstrap.events : [];
+    const {
+      completedGW,
+      latestGW,
+      nextGW,
+      isLiveGWInProgress,
+      liveGWNumber,
+      liveFixturesFinished,
+      liveFixturesInPlay,
+      liveFixturesUpcoming,
+      liveFixturesTotal,
+      activeEventName,
+      nextGWDeadline,
+      postponedFixturesCount,
+    } = deriveGameweekProgress(events, fixtures);
+
+    // Map element metadata and fixture metadata
+    const elMeta = new Map<number, { teamId: number; position: ReturnType<typeof elementTypeToPosition> }>();
+    for (const el of bootstrap.elements ?? []) {
+      elMeta.set(Number(el.id), {
+        teamId: Number(el.team),
+        position: elementTypeToPosition(Number(el.element_type)),
+      });
+    }
+
+    const fixtureById = new Map<number, any>();
+    for (const f of fixtures) {
+      fixtureById.set(Number(f.id), f);
+    }
+
+    // Serve permanently finalized GWs from memory/disk cache; fetch uncached/active GWs in bounded batches of 5
+    const maxFetchGW = Math.max(1, latestGW);
+    const seasonKey = deriveSeasonCacheKey(events);
+    const gwResults: Array<{ gw: number; data: any }> = [];
+    const uncachedGws: Array<{ gw: number; isFinalized: boolean; isLatestGw: boolean }> = [];
+
+    for (let gw = 1; gw <= maxFetchGW; gw++) {
+      const isFinalized = isGwPermanentlyFinalized(gw, events, fixtures);
+      const isLatestGw = gw === maxFetchGW;
+      const canUseCache = isFinalized && !(forceRefresh && isLatestGw);
+      const cacheKey = `${seasonKey}-gw${gw}`;
+
+      if (canUseCache) {
+        const mem = finalizedGwLiveCache.get(cacheKey);
+        if (mem && Array.isArray(mem.elements)) {
+          gwResults.push({ gw, data: mem });
+          continue;
+        }
+        const diskPath = path.join(LIVE_GW_CACHE_DIR, `${cacheKey}.json`);
+        try {
+          if (fs.existsSync(diskPath)) {
+            const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8'));
+            if (parsed && Array.isArray(parsed.elements)) {
+              finalizedGwLiveCache.set(cacheKey, parsed);
+              gwResults.push({ gw, data: parsed });
+              continue;
+            }
+          }
+        } catch {
+          // Corrupt cache entry: re-fetch in batch below
+        }
+      }
+
+      uncachedGws.push({ gw, isFinalized, isLatestGw });
+    }
+
+    for (let i = 0; i < uncachedGws.length; i += LIVE_GW_FETCH_BATCH_SIZE) {
+      const batch = uncachedGws.slice(i, i + LIVE_GW_FETCH_BATCH_SIZE);
+      const settledBatch = await Promise.allSettled(
+        batch.map((item) =>
+          fetchGwLiveCached({
+            gw: item.gw,
+            seasonKey,
+            isFinalized: item.isFinalized,
+            forceRefresh,
+            isLatestGw: item.isLatestGw,
+          }),
+        ),
+      );
+      for (const settled of settledBatch) {
+        if (settled.status === 'fulfilled') {
+          gwResults.push({ gw: settled.value.gw, data: settled.value.data });
+        }
+      }
+    }
+
+    gwResults.sort((a, b) => a.gw - b.gw);
+
+    const allMatches: HistoricalPlayerMatch[] = [];
+    for (const { gw, data } of gwResults) {
+      const els: any[] = Array.isArray(data?.elements) ? data.elements : [];
+
+      for (const entry of els) {
+        const playerId = Number(entry.id);
+        const meta = elMeta.get(playerId);
+        if (!meta) continue;
+        const parsed = parseLiveElementFixtureMatches(entry, meta, gw, fixtureById);
+        for (const m of parsed) allMatches.push(m);
+      }
+    }
+
+    const liveActivePlayerIds = new Set<number>();
+    for (const m of allMatches) {
+      if (m.event === liveGWNumber && m.minutes > 0) liveActivePlayerIds.add(m.playerId);
+    }
+
+    rawBundleCache = {
+      fetchedAt: Date.now(),
+      bootstrap,
+      fixtures,
+      allMatches,
+      latestGW,
+      completedGW,
+      nextGW,
+      isLiveGWInProgress,
+      activeEventName,
+      nextGWDeadline,
+      liveGWNumber,
+      liveFixturesFinished,
+      liveFixturesInPlay,
+      liveFixturesUpcoming,
+      liveFixturesTotal,
+      liveActivePlayers: liveActivePlayerIds.size,
+      postponedFixturesCount,
+    };
+    return rawBundleCache;
+  })();
+
+  if (!forceRefresh) {
+    inFlightRawBundle = loadPromise;
   }
-
-  // Fetch per-GW live stats in parallel batches (only ~17 fast requests!)
-  const maxFetchGW = Math.max(1, latestGW);
-  const gwNumbers: number[] = [];
-  for (let gw = 1; gw <= maxFetchGW; gw++) gwNumbers.push(gw);
-
-  const gwResponses = await Promise.allSettled(
-    gwNumbers.map((gw) => fetchFplJson<any>(`/event/${gw}/live/`, forceRefresh).then((data) => ({ gw, data }))),
-  );
-
-  const allMatches: HistoricalPlayerMatch[] = [];
-  for (const settled of gwResponses) {
-    if (settled.status !== 'fulfilled') continue;
-    const { gw, data } = settled.value;
-    const els: any[] = Array.isArray(data?.elements) ? data.elements : [];
-
-    for (const entry of els) {
-      const playerId = Number(entry.id);
-      const meta = elMeta.get(playerId);
-      if (!meta) continue;
-      const parsed = parseLiveElementFixtureMatches(entry, meta, gw, fixtureById);
-      for (const m of parsed) allMatches.push(m);
+  try {
+    return await loadPromise;
+  } finally {
+    if (inFlightRawBundle === loadPromise) {
+      inFlightRawBundle = null;
     }
   }
-
-  const liveActivePlayerIds = new Set<number>();
-  for (const m of allMatches) {
-    if (m.event === liveGWNumber && m.minutes > 0) liveActivePlayerIds.add(m.playerId);
-  }
-
-  rawBundleCache = {
-    fetchedAt: Date.now(),
-    bootstrap,
-    fixtures,
-    allMatches,
-    latestGW,
-    completedGW,
-    nextGW,
-    isLiveGWInProgress,
-    activeEventName,
-    nextGWDeadline,
-    liveGWNumber,
-    liveFixturesFinished,
-    liveFixturesInPlay,
-    liveFixturesUpcoming,
-    liveFixturesTotal,
-    liveActivePlayers: liveActivePlayerIds.size,
-    postponedFixturesCount,
-  };
-  return rawBundleCache;
 }
 
 function buildFixtureRecords(rawFixtures: any[]): FixtureRecord[] {
