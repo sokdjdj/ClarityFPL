@@ -2176,6 +2176,75 @@ test('Stage 2: computeAnalyticPointDistribution produces valid normalized PMF, c
   assert.ok(dist.crps(Math.round(dist.mean)) < dist.crps(18));
 });
 
+test('Stage 3: CPS lineup sampling preserves exact marginal pStart, analytic otherEv is non-positive, finishingMult avoids goalMult double-counting, and 14.5 cap is lifted', () => {
+  const strengths = computeTeamStrengthsPreDeadline(sampleFixtures.slice(0, 2), 6, [1, 2]);
+  const fvLowConv = extractPlayerFixtureFeatures({
+    playerId: 10, teamId: 1, position: 'FWD', opponentId: 2, wasHome: true, cutoffEvent: 6,
+    targetKickoffTime: '2026-09-10T15:00:00Z',
+    priorMatches: sampleHistory.map((m) => ({ ...m, position: 'FWD', goalsScored: 1, xG: 1.0 })),
+    teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'season_ewma',
+    physicsScales: {
+      goalConversion: { GKP: 1, DEF: 1, MID: 1, FWD: 0.88 },
+      assistConversion: { GKP: 1, DEF: 1, MID: 1, FWD: 1 },
+      bonusScale: { GKP: 1, DEF: 1, MID: 1, FWD: 1 },
+    },
+  });
+  const fvUnitConv = extractPlayerFixtureFeatures({
+    playerId: 10, teamId: 1, position: 'FWD', opponentId: 2, wasHome: true, cutoffEvent: 6,
+    targetKickoffTime: '2026-09-10T15:00:00Z',
+    priorMatches: sampleHistory.map((m) => ({ ...m, position: 'FWD', goalsScored: 1, xG: 1.0 })),
+    teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'season_ewma',
+  });
+  // With goalMult=0.88 and actual goals == xG, relative finishingMult must be > unit case (no double penalty)
+  assert.ok((fvLowConv.finishingMult ?? 1) > (fvUnitConv.finishingMult ?? 1));
+  assert.ok((fvUnitConv.otherEv ?? 0) < 0, 'otherEv (OG + pen-miss) must be strictly negative for active players');
+
+  // 14.5 cap is lifted so high-xPts projections up to 25.0 are preserved without clipping
+  const eliteFv = { ...fvUnitConv, componentSum: 17.8 };
+  const dummyModel = {
+    position: 'FWD' as const, weights: [], intercept: 0, lambda: 0, decay: 0.92,
+    trainRows: 200, effectiveSampleSize: 180, mode: 'v5_physics' as const,
+    defConDispersion: 0.14, assistConversion: 1, bonusScale: 1,
+  };
+  assert.equal(predictFromModel(dummyModel, eliteFv).expectedPoints, 17.8);
+
+  // CPS lineup sampling: build a 14-man team with heterogeneous pStart (including a 0.35 doubtful FWD)
+  const makePlayer = (id: number, pos: 'GKP' | 'DEF' | 'MID' | 'FWD', pStart: number) => ({
+    playerId: id,
+    teamId: 1,
+    position: pos,
+    fv: {
+      ...fvUnitConv,
+      position: pos,
+      pPlay: Math.min(0.99, pStart + 0.08),
+      pStart,
+      p60Plus: pStart * 0.9,
+      expectedMinutes: pStart * 82,
+      avgMinsWhen60Plus: 86,
+      xGPer90: pos === 'FWD' ? 0.45 : pos === 'MID' ? 0.18 : 0.05,
+      xAPer90: pos === 'MID' ? 0.16 : 0.07,
+    },
+  });
+  const home = [
+    makePlayer(1, 'GKP', 0.95),
+    makePlayer(2, 'DEF', 0.92), makePlayer(3, 'DEF', 0.90), makePlayer(4, 'DEF', 0.88), makePlayer(5, 'DEF', 0.82), makePlayer(6, 'DEF', 0.35),
+    makePlayer(7, 'MID', 0.90), makePlayer(8, 'MID', 0.85), makePlayer(9, 'MID', 0.80), makePlayer(10, 'MID', 0.65), makePlayer(11, 'MID', 0.40),
+    makePlayer(12, 'FWD', 0.35), makePlayer(13, 'FWD', 0.30),
+  ];
+  const away = home.map((p) => ({ ...p, playerId: p.playerId + 100, teamId: 2 }));
+  const sim = simulateMatchFixture10k({
+    fixtureId: 999, homeTeamId: 1, awayTeamId: 2,
+    homePlayers: home, awayPlayers: away,
+    lambdaHome: 1.5, lambdaAway: 1.2, draws: 5000, seed: 42,
+  });
+  // Doubtful FWD (pStart=0.35) must NOT be forced to >0.55 starts by positional minimums
+  const fwdSim = sim.players.get(12)!;
+  let fwd60 = 0;
+  for (let d = 0; d < fwdSim.minsDraws.length; d++) if (fwdSim.minsDraws[d] >= 46) fwd60++;
+  const empStart = fwd60 / fwdSim.minsDraws.length;
+  assert.ok(Math.abs(empStart - 0.35) < 0.04, `Expected doubtful FWD start rate ~0.35, got ${empStart.toFixed(3)}`);
+});
+
 
 
 

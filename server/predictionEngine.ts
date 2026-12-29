@@ -114,6 +114,7 @@ export interface FeatureVector {
   bonusSavesExpected: number;
   consistencyPct: number;
   cardsExpected: number; // strictly <= 0
+  otherEv?: number; // strictly <= 0 (analytic own-goal + penalty-miss tail EV)
   componentSum: number;
   xGPer90: number;
   xAPer90: number;
@@ -566,6 +567,123 @@ export function computeExpectedGkpSaves90(savesPer90: number, expectedTeamGA: nu
   return clamp(fixtureSaves * 0.65 + savesPer90 * 0.35, 1.0, 5.4);
 }
 
+interface CpsLineupPlan {
+  k: number;
+  m: number;
+  weights: Float64Array;
+  suffixDp: Float64Array; // flattened (m + 1) x (k + 1)
+  sumPosStart: [number, number, number, number];
+}
+
+/**
+ * Exact Conditional Poisson Sampling (CPS) planner for outfield starters.
+ * Solves positive weights w_i so exact inclusion probabilities under fixed-size K=10 sampling
+ * match target pStart_i (padding virtual slots whenever sum(pStart) < 10).
+ */
+function buildCpsLineupPlan(outfield: SimPlayerState[], kTarget = 10): CpsLineupPlan {
+  const outN = outfield.length;
+  const sumPosStart: [number, number, number, number] = [0, 0, 0, 0];
+  let sumReal = 0;
+  for (let i = 0; i < outN; i++) {
+    const ps = clamp(outfield[i].input.fv.pStart, 0.002, 0.985);
+    sumReal += ps;
+    sumPosStart[outfield[i].posOrd] += ps;
+  }
+
+  let vCount = 0;
+  const targets: number[] = [];
+  if (sumReal < kTarget - 0.005) {
+    for (let i = 0; i < outN; i++) targets.push(clamp(outfield[i].input.fv.pStart, 0.002, 0.985));
+    vCount = Math.max(1, Math.ceil(kTarget - sumReal));
+    const vP = clamp((kTarget - sumReal) / vCount, 0.002, 0.985);
+    for (let v = 0; v < vCount; v++) targets.push(vP);
+  } else {
+    const scale = kTarget / Math.max(1e-6, sumReal);
+    for (let i = 0; i < outN; i++) {
+      targets.push(clamp(outfield[i].input.fv.pStart * scale, 0.002, 0.99));
+    }
+    // Re-normalize any clamped entries so sum(targets) == kTarget
+    for (let pass = 0; pass < 4; pass++) {
+      const s = targets.reduce((acc, v) => acc + v, 0);
+      if (Math.abs(s - kTarget) < 1e-4) break;
+      const adj = kTarget / s;
+      for (let i = 0; i < targets.length; i++) targets[i] = clamp(targets[i] * adj, 0.002, 0.992);
+    }
+  }
+
+  const m = targets.length;
+  const k = Math.min(kTarget, m);
+  const w = new Float64Array(m);
+  for (let i = 0; i < m; i++) {
+    const t = clamp(targets[i], 0.002, 0.992);
+    w[i] = t / (1 - t);
+  }
+
+  const stride = k + 1;
+  const pref = new Float64Array((m + 1) * stride);
+  const suff = new Float64Array((m + 1) * stride);
+
+  const fillDps = () => {
+    // Scale w so mean(w) == 1 (prevents float64 overflow/underflow in elementary symmetric polynomials)
+    let wMean = 0;
+    for (let i = 0; i < m; i++) wMean += w[i];
+    wMean = Math.max(1e-12, wMean / Math.max(1, m));
+    for (let i = 0; i < m; i++) w[i] /= wMean;
+
+    pref.fill(0);
+    suff.fill(0);
+    pref[0] = 1;
+    for (let i = 0; i < m; i++) {
+      const wi = w[i];
+      const base = i * stride;
+      const next = (i + 1) * stride;
+      pref[next] = 1;
+      const lim = Math.min(i + 1, k);
+      for (let c = 1; c <= lim; c++) {
+        pref[next + c] = pref[base + c] + wi * pref[base + c - 1];
+      }
+    }
+    suff[m * stride] = 1;
+    for (let i = m - 1; i >= 0; i--) {
+      const wi = w[i];
+      const cur = i * stride;
+      const nxt = (i + 1) * stride;
+      suff[cur] = 1;
+      const lim = Math.min(m - i, k);
+      for (let c = 1; c <= lim; c++) {
+        suff[cur + c] = suff[nxt + c] + wi * suff[nxt + c - 1];
+      }
+    }
+  };
+
+  if (k > 0 && k < m) {
+    for (let iter = 0; iter < 14; iter++) {
+      fillDps();
+      const totalEk = suff[k];
+      if (totalEk <= 1e-300) break;
+      let maxErr = 0;
+      for (let i = 0; i < m; i++) {
+        let eMinus = 0;
+        const pOff = i * stride;
+        const sOff = (i + 1) * stride;
+        for (let a = 0; a < k; a++) {
+          eMinus += pref[pOff + a] * suff[sOff + (k - 1 - a)];
+        }
+        const pi = (w[i] * eMinus) / totalEk;
+        const ti = targets[i];
+        maxErr = Math.max(maxErr, Math.abs(pi - ti));
+        if (pi > 1e-9) {
+          w[i] *= Math.pow(ti / pi, 0.85);
+        }
+      }
+      if (maxErr < 5e-4) break;
+    }
+  }
+  fillDps();
+
+  return { k, m, weights: w, suffixDp: suff, sumPosStart };
+}
+
 function prepareSimTeam(players: MatchSimPlayerInput[], rules: SeasonScoringRules = FPL_2026_27_RULES): {
   all: SimPlayerState[];
   gkps: SimPlayerState[];
@@ -574,6 +692,7 @@ function prepareSimTeam(players: MatchSimPlayerInput[], rules: SeasonScoringRule
   totalAssist90: number;
   totalGoal90: number;
   penTakerOrder: SimPlayerState[];
+  cpsPlan: CpsLineupPlan;
 } {
   const all: SimPlayerState[] = [];
   const gkps: SimPlayerState[] = [];
@@ -611,7 +730,8 @@ function prepareSimTeam(players: MatchSimPlayerInput[], rules: SeasonScoringRule
       fv.redPer90 * bw.redCard;
     const baseOpenPlayBps90 = clamp(fv.bpsPer90 - expectedEventBps90, 1.0, 22);
     const pEarlySub = pStart > 0.02 ? clamp((pStart - p60) / pStart, 0.01, 0.42) : 0.15;
-    const pFull90 = clamp((fv.avgMinsWhen60Plus - 74) / 16, 0.28, 0.86);
+    // Calibrated so E[mins | started & 60+] = 74.5 + 15.5 * pFull90 === fv.avgMinsWhen60Plus
+    const pFull90 = clamp((fv.avgMinsWhen60Plus - 74.5) / 15.5, 0.05, 0.98);
     const startClamped = clamp(pStart, 0.002, 0.97);
     const startWeight = startClamped / (1 - startClamped);
     const pCameoCond = pPlay > pStart ? clamp((pPlay - pStart) / Math.max(0.05, 1 - pStart), 0, 0.85) : 0;
@@ -619,8 +739,9 @@ function prepareSimTeam(players: MatchSimPlayerInput[], rules: SeasonScoringRule
     if (pos !== 'GKP' && pPlay > 0.001) {
       sumOutStart += pStart;
     }
-    totalGoal90 += pPlay * condGoal90;
-    totalAssist90 += pPlay * condAssist90;
+    const minsFracExp = clamp(fv.expectedMinutes / 90, 0, 1);
+    totalGoal90 += minsFracExp * condGoal90;
+    totalAssist90 += minsFracExp * condAssist90;
 
     const st: SimPlayerState = {
       idx: i,
@@ -644,13 +765,14 @@ function prepareSimTeam(players: MatchSimPlayerInput[], rules: SeasonScoringRule
   }
 
   const virtualStarterCount = Math.max(0, Math.round(10 - sumOutStart));
+  const cpsPlan = buildCpsLineupPlan(outfield, 10);
   const penTakerOrder = [...outfield].sort((a, b) => {
     const pa = a.input.penaltiesOrder === 1 ? 1 : a.input.penaltiesOrder === 2 ? 0.5 : 0;
     const pb = b.input.penaltiesOrder === 1 ? 1 : b.input.penaltiesOrder === 2 ? 0.5 : 0;
     return pb - pa || b.condGoal90 - a.condGoal90;
   });
 
-  return { all, gkps, outfield, virtualStarterCount, totalAssist90, totalGoal90, penTakerOrder };
+  return { all, gkps, outfield, virtualStarterCount, totalAssist90, totalGoal90, penTakerOrder, cpsPlan };
 }
 
 /**
@@ -734,10 +856,10 @@ export function simulateMatchFixture10k(params: {
   const scratch = [makeScratch(homePlayers.length), makeScratch(awayPlayers.length)];
   const goalMinutes = [new Int16Array(16), new Int16Array(16)];
 
-  // Pre-compute assist ratio per non-OG goal per team so E[assists] aligns with team sum(pPlay * condAssist90)
+  // Pre-compute assist ratio per non-OG goal per team so E[sim assists] matches team sum(E[analytic assists])
   const pAssistTeam = [
-    clamp(homePool.totalAssist90 / Math.max(0.25, lambdas[0] * 0.972), 0.72, 0.95),
-    clamp(awayPool.totalAssist90 / Math.max(0.25, lambdas[1] * 0.972), 0.72, 0.95),
+    clamp(homePool.totalAssist90 / Math.max(0.25, lambdas[0] * 0.972), 0.35, 0.95),
+    clamp(awayPool.totalAssist90 / Math.max(0.25, lambdas[1] * 0.972), 0.35, 0.95),
   ];
 
   const maxTeamLen = Math.max(homePlayers.length, awayPlayers.length);
@@ -809,56 +931,44 @@ export function simulateMatchFixture10k(params: {
       }
     }
 
-    // 2) Outfield: Efraimidis-Spirakis sampling via -ln(u)/w ascending (zero allocations)
+    // 2) Outfield: exact Conditional Poisson Sampling (O(M) linear scan, exact marginal pStart)
     const outList = pool.outfield;
     const outN = outList.length;
     if (outN === 0) return;
 
-    let totalItems = 0;
-    for (let i = 0; i < outN; i++) {
-      rankBuf[totalItems] = i;
-      keyBuf[totalItems] = -Math.log(Math.max(1e-7, rand())) / Math.max(0.005, outList[i].startWeight);
-      totalItems++;
-    }
-    for (let v = 0; v < pool.virtualStarterCount; v++) {
-      rankBuf[totalItems] = -1;
-      keyBuf[totalItems] = -Math.log(Math.max(1e-7, rand())) / 1.85;
-      totalItems++;
-    }
-
-    // Fast insertion sort on ~15-25 items (ascending key = highest priority first)
-    for (let i = 1; i < totalItems; i++) {
-      const k = keyBuf[i];
-      const r = rankBuf[i];
-      let j = i - 1;
-      while (j >= 0 && keyBuf[j] > k) {
-        keyBuf[j + 1] = keyBuf[j];
-        rankBuf[j + 1] = rankBuf[j];
-        j--;
-      }
-      keyBuf[j + 1] = k;
-      rankBuf[j + 1] = r;
-    }
-
+    const plan = pool.cpsPlan;
+    const stride = plan.k + 1;
+    let rem = plan.k;
     let starterCnt = 0;
     let benchCnt = 0;
     let cDef = 0, cMid = 0, cFwd = 0;
-    const maxRealStarters = outN < 10 ? outN : 10;
-    for (let i = 0; i < totalItems; i++) {
-      const outIdx = rankBuf[i];
-      if (outIdx < 0) continue;
-      if (i < 10 && starterCnt < maxRealStarters) {
-        starterBuf[starterCnt++] = outIdx;
-        const po = outList[outIdx].posOrd;
-        if (po === 1) cDef++;
-        else if (po === 2) cMid++;
-        else if (po === 3) cFwd++;
-      } else {
-        benchBuf[benchCnt++] = outIdx;
+    for (let i = 0; i < plan.m; i++) {
+      let picked = false;
+      if (rem > 0) {
+        if (plan.m - i <= rem) {
+          picked = true;
+        } else {
+          const denom = plan.suffixDp[i * stride + rem];
+          const num = plan.weights[i] * plan.suffixDp[(i + 1) * stride + (rem - 1)];
+          if (denom > 1e-300 && rand() < num / denom) picked = true;
+        }
+      }
+      if (picked) {
+        rem--;
+        if (i < outN) {
+          starterBuf[starterCnt++] = i;
+          const po = outList[i].posOrd;
+          if (po === 1) cDef++;
+          else if (po === 2) cMid++;
+          else if (po === 3) cFwd++;
+        }
+      } else if (i < outN) {
+        benchBuf[benchCnt++] = i;
       }
     }
 
-    // Enforce legal outfield positional minimums (3 DEF, 2 MID, 1 FWD) if pool allows
+    // Enforce legal outfield positional minimums (3 DEF, 2 MID, 1 FWD) ONLY when club's positional
+    // pStart sum supports the requirement (prevents forcing a single doubtful FWD to ~95% starts).
     const ensureMinPos = (reqPos: number, reqCnt: number, getCur: () => number, adj: (p: number, d: number) => void) => {
       while (getCur() < reqCnt) {
         let bSlot = -1;
@@ -887,9 +997,9 @@ export function simulateMatchFixture10k(params: {
       else if (p === 2) cMid += d;
       else if (p === 3) cFwd += d;
     };
-    if (cDef < 3) ensureMinPos(1, 3, () => cDef, adjCounts);
-    if (cMid < 2) ensureMinPos(2, 2, () => cMid, adjCounts);
-    if (cFwd < 1) ensureMinPos(3, 1, () => cFwd, adjCounts);
+    if (cDef < 3 && plan.sumPosStart[1] >= 3.15) ensureMinPos(1, 3, () => cDef, adjCounts);
+    if (cMid < 2 && plan.sumPosStart[2] >= 2.15) ensureMinPos(2, 2, () => cMid, adjCounts);
+    if (cFwd < 1 && plan.sumPosStart[3] >= 1.15) ensureMinPos(3, 1, () => cFwd, adjCounts);
 
     let earlyCnt = 0;
     let lateCnt = 0;
@@ -909,7 +1019,7 @@ export function simulateMatchFixture10k(params: {
         sc.actEnd[i] = 90;
         sc.mins[i] = 90;
       } else {
-        const m = 62 + Math.floor(rand() * 27);
+        const m = 61 + Math.floor(rand() * 28);
         sc.subOut[i] = m;
         sc.actEnd[i] = m;
         sc.mins[i] = m;
@@ -1166,7 +1276,7 @@ export function simulateMatchFixture10k(params: {
         // Official FPL BPS calculation sourced from centralized scoringConfig.ts rules
         const bw = rules.bpsWeights;
         const goalBps = bw.goal[st.input.position];
-        const openBpsSd = st.posOrd === 0 ? 3.0 : st.posOrd === 1 ? 3.4 : st.posOrd === 2 ? 3.9 : 4.1;
+        const openBpsSd = st.posOrd === 0 ? 4.5 : st.posOrd === 1 ? 6.2 : st.posOrd === 2 ? 6.8 : 6.5;
         const openBps = Math.round(st.baseOpenPlayBps90 * frac + sampleStandardNormal(rand) * openBpsSd * Math.sqrt(frac));
         const evBps =
           (m >= 60 ? bw.play60Plus : bw.playUnder60) +
@@ -2069,7 +2179,9 @@ export function extractPlayerFixtureFeatures(params: {
   const yellowPer90 = Math.max(0, (wYellow + 6.5 * pp.yellow) / (wMinMassSlow + 6.5));
   const redPer90 = Math.max(0, (wRed + 18.0 * pp.red) / (wMinMassSlow + 18.0));
 
-  // Heavily shrunk finishing skill multiplier (pseudo-count = 45 xG, bounded [0.92, 1.08])
+  // Heavily shrunk finishing skill multiplier relative to positional goal conversion
+  // (pseudo-count = 45 xG, bounded [0.92, 1.08]; avoids double-counting league goalMult).
+  const goalMult = clamp(physicsScales.goalConversion?.[position] ?? 1.0, 0.72, 1.15);
   let finishingMult = 1.0;
   if (useFinishingSkill && position !== 'GKP') {
     let totGoals = multiSeasonPrior?.goals ?? multiSeasonPrior?.xG ?? 0;
@@ -2080,7 +2192,7 @@ export function extractPlayerFixtureFeatures(params: {
         totXG += m.xG;
       }
     }
-    finishingMult = round3(clamp((totGoals + 45) / (totXG + 45), 0.92, 1.08));
+    finishingMult = round3(clamp((totGoals + 45) / (totXG * goalMult + 45), 0.92, 1.08));
   }
 
   const teamStr = teamStrengths.get(teamId) ?? { attackHome: 1, attackAway: 1, defenceHome: 1, defenceAway: 1, leagueAvgGoals: 1.38 };
@@ -2099,7 +2211,6 @@ export function extractPlayerFixtureFeatures(params: {
   const minsFracWhenPlaying = pPlay > 0.01 ? clamp(expectedMinutes / (90 * pPlay), 0.13, 1.0) : avgMinsWhenPlaying / 90;
 
   const appExpected = pPlay * rules.appearanceUnder60 + p60Plus * (rules.appearance60Plus - rules.appearanceUnder60);
-  const goalMult = clamp(physicsScales.goalConversion?.[position] ?? 1.0, 0.72, 1.15);
   const xGExpected = xGPer90 * minsFrac * rules.goalPoints[position] * attackMatchupMult * finishingMult * goalMult;
   const assistMult = clamp(physicsScales.assistConversion[position] ?? 1.0, 0.85, 2.2);
   const xAExpected = xAPer90 * minsFrac * rules.assistPoints * attackMatchupMult * assistMult;
@@ -2173,19 +2284,24 @@ export function extractPlayerFixtureFeatures(params: {
   const bonusSavesExpected = bonusExpected + savesExpected;
 
   const cardsExpected = -Math.abs(minsFrac * (yellowPer90 * Math.abs(rules.yellowCardPoints) + redPer90 * Math.abs(rules.redCardPoints)));
+  // Analytic own-goal + non-scored penalty-miss tail EV (strictly <= 0, matching match simulator rates)
+  const ogWeight = position === 'DEF' ? 4.0 : position === 'GKP' ? 1.5 : position === 'MID' ? 1.5 : 0.3;
+  const ogEv = minsFrac * 0.028 * expectedTeamGA * (ogWeight / 25.5) * rules.ownGoalPoints;
+  const penMissEv = position === 'GKP' ? 0 : minsFrac * 0.022 * clamp(xGPer90 / 1.35, 0, 0.38) * rules.penaltyMissPoints;
+  const otherEv = -Math.abs(ogEv + penMissEv);
 
   const playedAll = history.filter((m) => m.minutes > 0);
   const consistencyPct = playedAll.length > 0 ? Math.round((playedAll.filter((m) => m.totalPoints >= 4).length / playedAll.length) * 100) : 28;
 
   const componentSum =
-    appExpected + xGExpected + xAExpected + xCSExpected + defConExpected + savesExpected + bonusExpected + cardsExpected;
+    appExpected + xGExpected + xAExpected + xCSExpected + defConExpected + savesExpected + bonusExpected + cardsExpected + otherEv;
 
   return {
     position, pPlay, pStart, p60Plus, expectedMinutes, avgMinsWhenPlaying, avgMinsWhen60Plus,
     appExpected, xGExpected, xAExpected, xCSExpected, expectedGCPenalty,
     defConExpected, defConProb, savesExpected, savesOnlyExpected, gkpPenSaveEv,
     rawBonusExpected, bonusExpected, bonusSavesExpected,
-    consistencyPct, cardsExpected, componentSum,
+    consistencyPct, cardsExpected, otherEv, componentSum,
     xGPer90, xAPer90, xGCPer90, expectedTeamGA, cleanSheetProb, defConPer90, bpsPer90, savesPer90,
     yellowPer90, redPer90, oppAttackFactor, attackMatchupMult, restDays: teamRest.restDays,
     matchesLast14Days: teamRest.matchesLast14Days, hasMultiSeasonPrior: Boolean(multiSeasonPrior),
@@ -2288,8 +2404,9 @@ export function normalizeClubStartProbs(
       fv.bonusExpected = fv.rawBonusExpected * fv.bonusMult;
       fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
       fv.cardsExpected *= minsRatio;
+      if (fv.otherEv !== undefined) fv.otherEv *= minsRatio;
       fv.componentSum =
-        fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected + fv.defConExpected + fv.savesExpected + fv.bonusExpected + fv.cardsExpected;
+        fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected + fv.defConExpected + fv.savesExpected + fv.bonusExpected + fv.cardsExpected + (fv.otherEv ?? 0);
     }
   };
 
@@ -2312,7 +2429,7 @@ export function predictFromModel(model: PositionRidgeModel, fv: FeatureVector): 
   }
 
   return {
-    expectedPoints: Number(clamp(fv.componentSum, 0, 14.5).toFixed(2)),
+    expectedPoints: Number(clamp(fv.componentSum, 0, 25.0).toFixed(2)),
     breakdown: {
       appearance: round2(fv.appExpected),
       xG: round2(fv.xGExpected),
@@ -2320,7 +2437,7 @@ export function predictFromModel(model: PositionRidgeModel, fv: FeatureVector): 
       xCS: round2(fv.xCSExpected),
       defCon: round2(model.position === 'GKP' ? 0 : fv.defConExpected),
       bonusSaves: round2(fv.bonusSavesExpected),
-      cardsMomentum: round2(fv.cardsExpected),
+      cardsMomentum: round2(fv.cardsExpected + (fv.otherEv ?? 0)),
     },
   };
 }
@@ -2445,11 +2562,18 @@ export function computeAnalyticPointDistribution(
       if (pDc > 1e-5) d = convolve(d, [[0, 1 - pDc], [rules.defConPoints, pDc]]);
     }
 
-    // Yellow & red cards
+    // Yellow & red cards + analytic own-goal / penalty-miss tail
     const pY = clamp(fv.yellowPer90 * frac, 0, 0.9);
     const pR = clamp(fv.redPer90 * frac, 0, 0.2);
     if (pY > 1e-5) d = convolve(d, [[0, 1 - pY], [rules.yellowCardPoints, pY]]);
     if (pR > 1e-5) d = convolve(d, [[0, 1 - pR], [rules.redCardPoints, pR]]);
+    const ogWeight = pos === 'DEF' ? 4.0 : pos === 'GKP' ? 1.5 : pos === 'MID' ? 1.5 : 0.3;
+    const pOg = clamp(0.028 * fv.expectedTeamGA * (ogWeight / 25.5) * frac, 0, 0.1);
+    if (pOg > 1e-5) d = convolve(d, [[0, 1 - pOg], [rules.ownGoalPoints, pOg]]);
+    if (pos !== 'GKP') {
+      const pPm = clamp(0.022 * clamp(fv.xGPer90 / 1.35, 0, 0.38) * frac, 0, 0.08);
+      if (pPm > 1e-5) d = convolve(d, [[0, 1 - pPm], [rules.penaltyMissPoints, pPm]]);
+    }
 
     // Bonus (0..3 discrete distribution matching expected bonus in this scenario)
     const expB = clamp(pPlay > 0.01 ? (fv.bonusExpected / pPlay) * (is60 ? 1.05 : 0.2) : 0, 0, 2.4);
@@ -3015,7 +3139,7 @@ export function runWalkForwardBacktest(params: {
       compAcc['Goals Conceded'].act += actGC;
       compAcc['Saves (GKP)'].pred += r.fv5.savesOnlyExpected ?? r.fv5.savesExpected;
       compAcc['Saves (GKP)'].act += actSaves;
-      compAcc['Pen/OG (Net)'].pred += r.fv5.gkpPenSaveEv ?? 0;
+      compAcc['Pen/OG (Net)'].pred += (r.fv5.gkpPenSaveEv ?? 0) + (r.fv5.otherEv ?? 0);
       compAcc['Pen/OG (Net)'].act += actPenOg;
       compAcc.Bonus.pred += r.fv5.bonusExpected;
       compAcc.Bonus.act += actBonus;

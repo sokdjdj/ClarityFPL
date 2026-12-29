@@ -324,7 +324,12 @@ function oracleMinutesPred(fv: FeatureVector, actualMins: number): number {
   }
   const bonus = Math.min(1.45, Math.max(0, rawBonus)) * fv.bonusMult;
   const cards = -Math.abs(frac * (fv.yellowPer90 * 1 + fv.redPer90 * 3));
-  return Math.max(0, app + xG + xA + xCS + defCon + saves + bonus + cards);
+  const ogW = pos === 'DEF' ? 4.0 : pos === 'GKP' ? 1.5 : pos === 'MID' ? 1.5 : 0.3;
+  const otherEv = -Math.abs(
+    frac * 0.028 * fv.expectedTeamGA * (ogW / 25.5) * rules.ownGoalPoints +
+    (pos === 'GKP' ? 0 : frac * 0.022 * Math.min(0.38, Math.max(0, fv.xGPer90 / 1.35)) * rules.penaltyMissPoints),
+  );
+  return Math.max(0, app + xG + xA + xCS + defCon + saves + bonus + cards + otherEv);
 }
 
 function evaluateSeason(params: {

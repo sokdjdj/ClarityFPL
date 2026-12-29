@@ -89,3 +89,35 @@ Both seasons run leak-free (`2025/26` with `2023/24 + 2024/25` priors; `2024/25`
 All Stage 1 hygiene/leakage/rules checks and Stage 2 locked multi-horizon benchmarks pass cleanly. Key findings driving Part 2:
 1. Outfield MC parity drift (`+0.21` to `+0.54`) must be resolved in Stage 3.
 2. Strong `h = 2..6` positive bias (`+0.06 → +0.15`) and slope decay (`1.03 → 0.70`) + large `0.28–0.35` Oracle-Minutes gap make **per-horizon minutes modeling (`h = 1..6`)** the #1 priority for Stage 4.
+
+
+---
+
+## Stage 3 — Objective Spec, Exact Physics & MC Parity (PASS)
+
+### Changes Implemented
+1. **1-Page Objective & Physics Spec:** Created `docs/OBJECTIVE_SPEC.md` defining player RMSE/calibration/Brier/`h=1` CRPS & coverage targets, exact 2026/27 scoring invariants, and exact Stage 5 decision EV formulas.
+2. **Exact Conditional Poisson Sampling (CPS) Outfield Lineup Engine (`server/predictionEngine.ts`):**
+   - Replaced Efraimidis–Spirakis (`pStart/(1-pStart)`) with `buildCpsLineupPlan` solving exact inclusion-probability weights via 14 iterations of elementary symmetric polynomial prefix/suffix DP (`O(M)` linear-scan sampling per draw).
+   - Guarded positional minimums (`ensureMinPos(3,2,1)`) by club positional `pStart` sums (`>= req + 0.15`) so doubtful FWDs are never artificially forced into ~95% starts.
+   - Calibrated `pFull90 = clamp((avgMinsWhen60Plus - 74.5) / 15.5, 0.05, 0.98)` and fixed `pAssistTeam` to use `expectedMinutes / 90` (lower bound `0.35`), plus realistic open-play BPS dispersion (`4.5 / 6.2 / 6.8 / 6.5`).
+3. **Complete Analytic Event Accounting & Double-Count Fix (`server/predictionEngine.ts`):**
+   - Added analytic own-goal + penalty-miss tail EV (`otherEv <= 0`) to `FeatureVector`, `extractPlayerFixtureFeatures`, `normalizeClubStartProbs`, `predictFromModel`, `computeAnalyticPointDistribution`, `compAcc['Pen/OG (Net)']`, and Stage 2 Oracle-Minutes.
+   - Fixed `finishingMult × goalConversion` double-counting (`(totGoals + 45) / (totXG * goalMult + 45)`).
+   - Raised `predictFromModel` upper cap from `14.5` to `25.0`.
+
+### Stage 3 Verification & Parity Results (`.cache/stage3-physics.json`)
+- **Tests & Lint:** `53/53` unit tests pass, `tsc --noEmit` exits `0`.
+- **50-Fixture Analytic vs. 10k MC Parity (`2025/26`, likely starters):**
+
+| Position | n | Stage 2 Diff (Sim − Ana) | Stage 3 Ana | Stage 3 Sim | Stage 3 Diff |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| GKP | 98 | `-0.008` | `3.126` | `3.116` | **`-0.010`** |
+| DEF | 377 | `+0.304` | `3.018` | `3.020` | **`+0.002`** |
+| MID | 361 | `+0.208` | `3.207` | `3.126` | **`-0.082`** |
+| FWD | 76 | `+0.543` | `3.457` | `3.323` | **`-0.134`** |
+
+- **Locked Harness Check (`Playable` population):**
+  - `2025/26`: `h1` `2.6545 → 2.6544` (Bias `+0.015 → +0.010`, CRPS `1.2038 → 1.2036`), `cum1_5` `7.6403 → 7.6364` (Bias `+0.397 → +0.369`).
+  - `2024/25`: `h1` `2.5279 → 2.5276` (Bias `+0.015 → +0.009`, CRPS `1.1064 → 1.1062`), `cum1_5` `7.1294 → 7.1244` (Bias `+0.337 → +0.307`).
+- **Stage 3 Gate Decision:** **PASS** — all physics invariants and MC parity targets verified with zero regressions; proceed to Stage 4 gated modeling experiments.
