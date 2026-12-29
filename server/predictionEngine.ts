@@ -2325,6 +2325,185 @@ export function predictFromModel(model: PositionRidgeModel, fv: FeatureVector): 
   };
 }
 
+export interface AnalyticPointDistribution {
+  minPt: number;
+  pmf: Float64Array;
+  mean: number;
+  p10: number;
+  p90: number;
+  crps: (actual: number) => number;
+}
+
+/**
+ * Fast h=1 analytic scenario-mixture discrete point distribution over [-4..28] pts.
+ * Mixes 0-min, cameo (<60'), and 60+' minute scenarios with exact discrete Poisson/Bernoulli
+ * convolutions (preserving CS/GC/bonus correlation on the 60+ scenario).
+ */
+export function computeAnalyticPointDistribution(
+  fv: FeatureVector,
+  rules: SeasonScoringRules = FPL_2026_27_RULES,
+): AnalyticPointDistribution {
+  const minPt = -4;
+  const maxPt = 28;
+  const len = maxPt - minPt + 1;
+  const pmf = new Float64Array(len);
+  const idxOf = (pt: number) => Math.max(0, Math.min(len - 1, pt - minPt));
+
+  const pPlay = clamp(fv.pPlay, 0, 0.99);
+  const p60 = clamp(fv.p60Plus, 0, pPlay);
+  const pCameo = Math.max(0, pPlay - p60);
+  const pZero = Math.max(0, 1 - pPlay);
+
+  // Scenario 0: DNP (0 mins -> 0 pts)
+  pmf[idxOf(0)] += pZero;
+
+  const convolve = (dist: ArrayLike<number>, outcomes: Array<[number, number]>): Float64Array<ArrayBuffer> => {
+    const out = new Float64Array(len);
+    for (let i = 0; i < len; i++) {
+      const pi = dist[i];
+      if (pi <= 1e-12) continue;
+      for (let k = 0; k < outcomes.length; k++) {
+        const [delta, prob] = outcomes[k];
+        if (prob <= 1e-12) continue;
+        out[Math.max(0, Math.min(len - 1, i + delta))] += pi * prob;
+      }
+    }
+    return out;
+  };
+
+  const poissonOutcomes = (lam: number, mult: number, maxK: number): Array<[number, number]> => {
+    const m = Math.max(0, Math.min(10, lam));
+    const out: Array<[number, number]> = [];
+    let p = Math.exp(-m);
+    let rem = 1;
+    for (let k = 0; k < maxK; k++) {
+      if (k > 0) p = (p * m) / k;
+      out.push([k * mult, p]);
+      rem -= p;
+    }
+    if (rem > 1e-9) out.push([maxK * mult, rem]);
+    return out;
+  };
+
+  const pos = fv.position;
+  const goalPts = rules.goalPoints[pos];
+  const csPts = rules.cleanSheetPoints[pos];
+  const gcStep = rules.goalsConcededPerPenalty[pos];
+  const condGoal90 = Math.max(0, fv.xGPer90 * fv.attackMatchupMult * (fv.finishingMult ?? 1) * (fv.goalMult ?? 1));
+  const condAssist90 = Math.max(0, fv.xAPer90 * fv.attackMatchupMult * fv.assistMult);
+  const condSaves90 = pos === 'GKP' ? computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA) : 0;
+  const oppDcMult = fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25);
+
+  const addScenario = (weight: number, is60: boolean, frac: number) => {
+    if (weight <= 1e-6) return;
+    let d = new Float64Array(len);
+    d[idxOf(is60 ? rules.appearance60Plus : rules.appearanceUnder60)] = 1;
+
+    // Goals & assists
+    if (pos !== 'GKP' && condGoal90 * frac > 1e-4) {
+      d = convolve(d, poissonOutcomes(condGoal90 * frac, goalPts, 4));
+    }
+    if (condAssist90 * frac > 1e-4) {
+      d = convolve(d, poissonOutcomes(condAssist90 * frac, rules.assistPoints, 3));
+    }
+
+    // Correlated GA -> CS + GC penalty (+ CS-coupled GKP/DEF bonus)
+    const lamGA = Math.max(0.05, Math.min(5.0, fv.expectedTeamGA * frac));
+    const gaOut: Array<[number, number]> = [];
+    let pGA = Math.exp(-lamGA);
+    let remGA = 1;
+    for (let k = 0; k <= 7; k++) {
+      if (k > 0) pGA = (pGA * lamGA) / k;
+      const prob = k === 7 ? Math.max(0, remGA) : pGA;
+      remGA -= pGA;
+      let delta = 0;
+      if (is60 && k === 0) delta += csPts;
+      if (gcStep > 0 && k >= gcStep) delta -= Math.floor(k / gcStep);
+      gaOut.push([delta, prob]);
+    }
+    d = convolve(d, gaOut);
+
+    // GKP saves (+1 per 3 saves) & penalty-save rare tail
+    if (pos === 'GKP') {
+      const lamS = Math.max(0.05, condSaves90 * frac);
+      const sOut: Array<[number, number]> = [];
+      let pS = Math.exp(-lamS);
+      let remS = 1;
+      for (let k = 0; k <= 12; k++) {
+        if (k > 0) pS = (pS * lamS) / k;
+        const prob = k === 12 ? Math.max(0, remS) : pS;
+        remS -= pS;
+        sOut.push([Math.floor(k / rules.savesPerPoint), prob]);
+      }
+      d = convolve(d, sOut);
+      if (is60) d = convolve(d, [[0, 0.989], [rules.penaltySavePoints, 0.011]]);
+    }
+
+    // DefCon (+2 Bernoulli)
+    if (pos !== 'GKP') {
+      const pDc = negBinTailProb(fv.defConPer90 * frac * oppDcMult, rules.defConThreshold[pos], fv.dcAlpha);
+      if (pDc > 1e-5) d = convolve(d, [[0, 1 - pDc], [rules.defConPoints, pDc]]);
+    }
+
+    // Yellow & red cards
+    const pY = clamp(fv.yellowPer90 * frac, 0, 0.9);
+    const pR = clamp(fv.redPer90 * frac, 0, 0.2);
+    if (pY > 1e-5) d = convolve(d, [[0, 1 - pY], [rules.yellowCardPoints, pY]]);
+    if (pR > 1e-5) d = convolve(d, [[0, 1 - pR], [rules.redCardPoints, pR]]);
+
+    // Bonus (0..3 discrete distribution matching expected bonus in this scenario)
+    const expB = clamp(pPlay > 0.01 ? (fv.bonusExpected / pPlay) * (is60 ? 1.05 : 0.2) : 0, 0, 2.4);
+    if (expB > 1e-4) {
+      const p3 = clamp(expB * 0.18, 0, 0.45);
+      const p2 = clamp(expB * 0.15, 0, 0.35);
+      const p1 = clamp(expB - 3 * p3 - 2 * p2, 0, Math.max(0, 1 - p3 - p2));
+      const p0 = Math.max(0, 1 - p1 - p2 - p3);
+      d = convolve(d, [[0, p0], [1, p1], [2, p2], [3, p3]]);
+    }
+
+    for (let i = 0; i < len; i++) pmf[i] += weight * d[i];
+  };
+
+  addScenario(pCameo, false, 20 / 90);
+  addScenario(p60, true, clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0));
+
+  // Normalize & build CDF for quantiles + exact discrete CRPS
+  let total = 0;
+  let mean = 0;
+  for (let i = 0; i < len; i++) {
+    total += pmf[i];
+    mean += pmf[i] * (i + minPt);
+  }
+  const cdf = new Float64Array(len);
+  let run = 0;
+  let p10 = 0;
+  let p90 = 0;
+  let found10 = false;
+  let found90 = false;
+  for (let i = 0; i < len; i++) {
+    if (total > 0) pmf[i] /= total;
+    run += pmf[i];
+    cdf[i] = run;
+    if (!found10 && run >= 0.1) { p10 = i + minPt; found10 = true; }
+    if (!found90 && run >= 0.9) { p90 = i + minPt; found90 = true; }
+  }
+  if (!found90) p90 = maxPt;
+  mean = total > 0 ? mean / total : 0;
+
+  const crps = (actual: number): number => {
+    const actInt = Math.round(actual);
+    let score = 0;
+    for (let i = 0; i < len; i++) {
+      const x = i + minPt;
+      const diff = cdf[i] - (x >= actInt ? 1 : 0);
+      score += diff * diff;
+    }
+    return score;
+  };
+
+  return { minPt, pmf, mean: round2(mean), p10, p90, crps };
+}
+
 /**
  * Single shared fixture-level scoring entry point used identically by BOTH live predictions
  * and walk-forward backtests to guarantee exact parity from identical inputs.

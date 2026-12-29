@@ -48,3 +48,44 @@ Priority order: `Stage 0 (Audit & Baseline) → Stage 1 (Correct Data) → Stage
 | `2.2` roll threshold | `server/predictionEngine.ts:3265` | **(c) Replace in Stage 5** | Replaced with explicit decaying FT option value (`computeFtOptionValue`). |
 | Hard pruning (`chanceOfPlaying < 75`, `expectedMinutes < 35`) | `server/transferSolver.ts:154, 229` | **(c) Replace in Stage 5** | Replaced with dominance-safe Pareto filtering. |
 | Chip trigger thresholds (`TC 4.5`, `BB 9.0`, `FH 10.0`, `WC 12.0`) | `server/transferSolver.ts:806–889` | **(c) Replace in Stage 5** | Replaced with remaining-half-season opportunity-cost reserves decaying to `0` at GW19/GW38. |
+
+---
+
+## Stage 2 — Locked Multi-Horizon Evaluation Baseline (`scripts/eval-harness.ts`)
+
+Both seasons run leak-free (`2025/26` with `2023/24 + 2024/25` priors; `2024/25` with `2023/24` priors; labeled *partial reconstruction — no historical injury flags*).
+
+### 2025/26 (`Playable` = `minutes > 0` in `[k-4, k-1]`)
+| Horizon | n | Model RMSE | Ridge RMSE | Last-5 RMSE | 95% CI vs Ridge | Bias | Slope |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| h1 | 13,634 | 2.6545 | 2.7138 | 2.9123 | `[-0.071, -0.046]` | +0.015 | 1.031 |
+| h2 | 13,234 | 2.7120 | 2.8049 | 2.9595 | `[-0.171, -0.035]` | +0.061 | 0.900 |
+| h3 | 12,837 | 2.7343 | 2.8562 | 2.9865 | `[-0.237, -0.034]` | +0.091 | 0.853 |
+| h4 | 12,457 | 2.7746 | 2.9106 | 3.0010 | `[-0.256, -0.033]` | +0.115 | 0.767 |
+| h5 | 12,066 | 2.8008 | 2.9571 | 3.0244 | `[-0.303, -0.021]` | +0.130 | 0.717 |
+| h6 | 11,677 | 2.8010 | 2.9830 | 3.0216 | `[-0.311, -0.040]` | +0.148 | 0.697 |
+| cum1_5 | 12,072 | 7.6403 | 8.3928 | 9.5773 | `[-1.296, -0.304]` | +0.397 | 0.860 |
+
+- **`All` population (`h1`, `n = 27,510`):** Model `1.8979` vs Ridge `2.0072` (`CI [-0.123, -0.096]`), Last-5 `2.0775`, Spearman `0.719`; `cum1_5` (`n = 24,171`): `5.6862` vs Ridge `6.6793`.
+- **Oracle-Minutes (`Playable h1`):** `2.6545` vs `2.3071` (**gap = `0.3474` RMSE**; `DEF 0.3704`, `MID 0.3803`, `FWD 0.2554`, `GKP 0.1633`).
+- **`h1` Distributional (`Playable`):** `[p10, p90]` coverage `88.6%`, Mean CRPS `1.2038`.
+- **Probability Brier (`Playable h1`):** `pStart 0.1471` (skill `0.405`), `p60+ 0.1541` (`0.383`), `pPlay 0.1398` (`0.277`), `CS 0.1212` (`0.075`), `DefCon DEF 0.1115` (`0.145`).
+- **50-Fixture Analytic vs MC Parity (Starters):** `GKP 3.131/3.123 (-0.008)`, `DEF 3.027/3.332 (+0.304)`, `MID 3.214/3.421 (+0.208)`, `FWD 3.462/4.005 (+0.543)`.
+
+### 2024/25 (`Playable`)
+| Horizon | n | Model RMSE | Ridge RMSE | Last-5 RMSE | 95% CI vs Ridge | Bias | Slope |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| h1 | 13,829 | 2.5279 | 2.5769 | 2.7524 | `[-0.058, -0.040]` | +0.015 | 1.072 |
+| h2 | 13,435 | 2.5601 | 2.6515 | 2.7777 | `[-0.172, -0.032]` | +0.045 | 0.994 |
+| h3 | 13,035 | 2.5872 | 2.6961 | 2.8075 | `[-0.220, -0.025]` | +0.069 | 0.932 |
+| h4 | 12,627 | 2.6005 | 2.7300 | 2.8113 | `[-0.240, -0.045]` | +0.085 | 0.893 |
+| h5 | 12,240 | 2.6072 | 2.7548 | 2.8082 | `[-0.272, -0.047]` | +0.103 | 0.861 |
+| h6 | 11,847 | 2.6131 | 2.8063 | 2.8236 | `[-0.308, -0.070]` | +0.111 | 0.863 |
+| cum1_5 | 12,242 | 7.1294 | 7.8341 | 8.8454 | `[-1.259, -0.290]` | +0.337 | 0.952 |
+
+- **Oracle-Minutes (`Playable h1`):** `2.5279` vs `2.2442` (**gap = `0.2837` RMSE**); `[p10, p90]` coverage `88.7%`, Mean CRPS `1.1064`.
+
+### Part 1 Gate Decision: **PASS**
+All Stage 1 hygiene/leakage/rules checks and Stage 2 locked multi-horizon benchmarks pass cleanly. Key findings driving Part 2:
+1. Outfield MC parity drift (`+0.21` to `+0.54`) must be resolved in Stage 3.
+2. Strong `h = 2..6` positive bias (`+0.06 → +0.15`) and slope decay (`1.03 → 0.70`) + large `0.28–0.35` Oracle-Minutes gap make **per-horizon minutes modeling (`h = 1..6`)** the #1 priority for Stage 4.

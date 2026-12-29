@@ -7,6 +7,7 @@ import {
   analyzeSquad,
   buildCaptainRecommendations,
   buildDixonColesCdf,
+  computeAnalyticPointDistribution,
   computeCleanSheetProb,
   computeExpectedGkpSaves90,
   computeHaul10Prob,
@@ -2154,6 +2155,25 @@ test('Stage 1: end-to-end h=1..6 and walk-forward leakage invariance against mut
     });
     assert.deepEqual(fvA, fvB, `Horizon offset ${h} leaked future GW >= 5 data`);
   }
+});
+
+test('Stage 2: computeAnalyticPointDistribution produces valid normalized PMF, coherent [p10,p90], and proper CRPS', () => {
+  const strengths = computeTeamStrengthsPreDeadline(sampleFixtures.slice(0, 2), 6, [1, 2]);
+  const fv = extractPlayerFixtureFeatures({
+    playerId: 10, teamId: 1, position: 'MID', opponentId: 2, wasHome: true, cutoffEvent: 6,
+    targetKickoffTime: '2026-09-10T15:00:00Z',
+    priorMatches: sampleHistory, teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'season_ewma',
+  });
+  const dist = computeAnalyticPointDistribution(fv);
+  let sumP = 0;
+  for (let i = 0; i < dist.pmf.length; i++) {
+    assert.ok(dist.pmf[i] >= 0, 'PMF must be non-negative');
+    sumP += dist.pmf[i];
+  }
+  assert.ok(Math.abs(sumP - 1) < 1e-6, `PMF must sum to 1, got ${sumP}`);
+  assert.ok(dist.p10 <= dist.mean && dist.mean <= dist.p90, `Expected p10 (${dist.p10}) <= mean (${dist.mean}) <= p90 (${dist.p90})`);
+  // CRPS must be lower for an outcome near the mean than for an extreme 18-pt outlier
+  assert.ok(dist.crps(Math.round(dist.mean)) < dist.crps(18));
 });
 
 
