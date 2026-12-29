@@ -549,6 +549,81 @@ function decideUpgraded(params: {
   return { chip: null, moves: [], hits: 0, newSquad: squad, newBank: bank };
 }
 
+/**
+ * Production parity policy (Phase 5.1): invokes the ACTUAL shipped `solveMultiGwTransferPlans`
+ * from `server/transferSolver.ts` and executes only the immediate week-0 (gw === current gw) action.
+ */
+function decideShipped(params: {
+  squad: PlayerPrediction[];
+  pool: PlayerPrediction[];
+  bank: number;
+  fts: number;
+  sellPrices: Map<number, number>;
+  gw: number;
+  availableChips: FplChipName[];
+  lastFhGw: number | null;
+}) {
+  const { squad, pool, bank, fts, sellPrices, gw, availableChips, lastFhGw } = params;
+  const effChips = lastFhGw === gw - 1 ? availableChips.filter((c) => c !== 'freehit') : availableChips;
+  const solved = solveMultiGwTransferPlans({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bank,
+    freeTransfers: fts,
+    sellingPrices: sellPrices,
+    horizonGWs: 5,
+    availableChips: effChips,
+    nextGwNumber: gw,
+  });
+
+  const topPlan = solved.plans[0];
+  if (!topPlan) {
+    return { chip: null, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: squad, newBank: bank };
+  }
+
+  // Respect chip execution ONLY when the shipped plan recommends an immediate week-0 chip (label targets GW{gw})
+  if (topPlan.chipRecommended && effChips.includes(topPlan.chipRecommended)) {
+    const isThisGw = new RegExp(`\\bGW${gw}\\b`).test(topPlan.label);
+    if (isThisGw) {
+      const chip = topPlan.chipRecommended;
+      const totBudget = squad.reduce((s, p) => s + (sellPrices.get(p.id) ?? p.price), 0) + bank;
+      if (chip === 'freehit' && lastFhGw !== gw - 1) {
+        const fh = buildHeuristicChipSquad(pool, totBudget, 0, 5, true);
+        if (fh) return { chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: fh.squad, newBank: bank };
+      } else if (chip === 'wildcard') {
+        const wc = buildHeuristicChipSquad(pool, totBudget, 0, 5, false);
+        if (wc) return { chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: wc.squad, newBank: wc.bank };
+      } else if (chip === 'bboost' || chip === 'tcaptain') {
+        return { chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: squad, newBank: bank };
+      }
+    }
+  }
+
+  // Execute only immediate week-0 moves (gw === current gw)
+  const nowMoves = topPlan.moves.filter((m) => m.gw === gw);
+  if (nowMoves.length === 0) {
+    return { chip: null, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: squad, newBank: bank };
+  }
+
+  let curSq = [...squad];
+  let curBank = bank;
+  const applied: Array<{ outId: number; inP: PlayerPrediction }> = [];
+  for (const mv of nowMoves) {
+    const outIdx = curSq.findIndex((p) => p.id === mv.outPlayer.id);
+    if (outIdx < 0) continue;
+    const sp = sellPrices.get(mv.outPlayer.id) ?? mv.outPlayer.price;
+    const nextBank = r1(curBank + sp - mv.inPlayer.price);
+    const nextSq = curSq.map((p, idx) => (idx === outIdx ? mv.inPlayer : p));
+    if (nextBank >= -1e-4 && validateSquadLegality(nextSq, Math.max(0, nextBank)).isLegal) {
+      curSq = nextSq;
+      curBank = Math.max(0, nextBank);
+      applied.push({ outId: mv.outPlayer.id, inP: mv.inPlayer });
+    }
+  }
+  const hits = Math.max(0, applied.length - fts);
+  return { chip: null, moves: applied, hits, newSquad: curSq, newBank: curBank };
+}
+
 interface ReplayFrame {
   gw: number;
   poolModel: PlayerPrediction[];
@@ -749,11 +824,15 @@ function buildSeasonFrames(params: {
 function runReplay(
   frames: ReplayFrame[],
   useModel: 'model' | 'ridge',
-  policy: 'never' | 'legacy' | 'upgraded',
+  policy: 'never' | 'legacy' | 'upgraded' | 'shipped',
   withChips: boolean,
+  customInitSquad?: PlayerPrediction[],
+  customInitBank?: number,
 ) {
   const firstPool = useModel === 'model' ? frames[0].poolModel : frames[0].poolRidge;
-  const init = buildHeuristicChipSquad(firstPool, 100.0, 0, 5, false);
+  const init = customInitSquad
+    ? { squad: customInitSquad, bank: customInitBank ?? 0 }
+    : buildHeuristicChipSquad(firstPool, 100.0, 0, 5, false);
   if (!init) throw new Error('Failed to build initial £100m squad');
   let squad = init.squad;
   let bank = init.bank;
@@ -783,9 +862,12 @@ function runReplay(
     let hits = 0;
 
     if (policy !== 'never') {
-      const dec = policy === 'legacy'
-        ? decideLegacy({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw })
-        : decideUpgraded({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw });
+      const dec =
+        policy === 'legacy'
+          ? decideLegacy({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw })
+          : policy === 'shipped'
+            ? decideShipped({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw })
+            : decideUpgraded({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw });
 
       playedChip = dec.chip;
       activeSquad = dec.newSquad;
@@ -971,8 +1053,24 @@ async function main() {
     });
   }
 
+  const args = process.argv.slice(2);
+  const seasonIdx = args.indexOf('--season');
+  const seasonFilter = seasonIdx >= 0 && args[seasonIdx + 1] ? args[seasonIdx + 1] : null;
+  const chipModes: boolean[] = args.includes('--no-chips')
+    ? [false]
+    : args.includes('--with-chips')
+      ? [true]
+      : [false, true];
+  const onlyIdx = args.indexOf('--only');
+  const onlySet = onlyIdx >= 0 && args[onlyIdx + 1]
+    ? new Set(args[onlyIdx + 1].split(',').map((x) => x.trim().toLowerCase()))
+    : null;
+  const want = (k: string) => !onlySet || onlySet.has(k);
+
   for (const s of seasons) {
+    if (seasonFilter && !s.label.includes(seasonFilter)) continue;
     console.log(`\n## ${s.label} (GW4–${s.csv.maxGW})`);
+    const tf0 = Date.now();
     const frames = buildSeasonFrames({
       allMatches: s.csv.allMatches,
       fixtures: s.csv.fixtures,
@@ -982,21 +1080,46 @@ async function main() {
       defConDispersions: DEFAULT_DEFCON_DISPERSION,
       priorStrengths: s.priorStrengths,
     });
-    for (const withChips of [false, true]) {
-      const mUpg = runReplay(frames, 'model', 'upgraded', withChips);
-      const mLeg = runReplay(frames, 'model', 'legacy', withChips);
-      const rUpg = runReplay(frames, 'ridge', 'upgraded', withChips);
-      const never = runReplay(frames, 'model', 'never', false);
+    console.log(`Built ${frames.length} frames in ${((Date.now() - tf0) / 1000).toFixed(1)}s`);
+    for (const withChips of chipModes) {
       console.log(`\n### ${withChips ? 'WITH CHIPS (WC/FH/BB/TC, GW19 & GW38 expiry)' : 'NO CHIPS (Pure Transfers + Captaincy)'}`);
-      console.log(`| Strategy | Net Pts | Hits | Transfers | Cap Pts | Chips Used |`);
-      console.log(`| :--- | ---: | ---: | ---: | ---: | :--- |`);
-      console.log(`| Stage 4 Model + Upgraded Solver | **${mUpg.totalPts}** | ${mUpg.totalHits} | ${mUpg.totalTransfers} | ${mUpg.totalCapPts} | ${mUpg.usedChips.join(', ') || '—'} |`);
-      console.log(`| Stage 4 Model + Legacy Solver | ${mLeg.totalPts} | ${mLeg.totalHits} | ${mLeg.totalTransfers} | ${mLeg.totalCapPts} | ${mLeg.usedChips.join(', ') || '—'} |`);
-      console.log(`| Stage 2 Ridge + Upgraded Solver | ${rUpg.totalPts} | ${rUpg.totalHits} | ${rUpg.totalTransfers} | ${rUpg.totalCapPts} | ${rUpg.usedChips.join(', ') || '—'} |`);
-      console.log(`| Never-Transfer Baseline | ${never.totalPts} | 0 | 0 | ${never.totalCapPts} | — |`);
-      console.log(`- **Model gain (same Upgraded Solver):** ${mUpg.totalPts - rUpg.totalPts >= 0 ? '+' : ''}${mUpg.totalPts - rUpg.totalPts} vs Ridge, ${mUpg.totalPts - never.totalPts >= 0 ? '+' : ''}${mUpg.totalPts - never.totalPts} vs Never`);
-      console.log(`- **Solver gain (same Stage 4 Model):** ${mUpg.totalPts - mLeg.totalPts >= 0 ? '+' : ''}${mUpg.totalPts - mLeg.totalPts} vs Legacy`);
-      if (!withChips && mUpg.curseMeanPred !== null) {
+      console.log(`| Strategy | Net Pts | Hits | Transfers | Cap Pts | Chips Used | Time |`);
+      console.log(`| :--- | ---: | ---: | ---: | ---: | :--- | ---: |`);
+      let mShip: ReturnType<typeof runReplay> | null = null;
+      let mUpg: ReturnType<typeof runReplay> | null = null;
+      let mLeg: ReturnType<typeof runReplay> | null = null;
+      let rShip: ReturnType<typeof runReplay> | null = null;
+      let never: ReturnType<typeof runReplay> | null = null;
+      if (want('shipped')) {
+        const t0 = Date.now();
+        mShip = runReplay(frames, 'model', 'shipped', withChips);
+        console.log(`| **Stage 4 Model + SHIPPED solveMultiGwTransferPlans** | **${mShip.totalPts}** | ${mShip.totalHits} | ${mShip.totalTransfers} | ${mShip.totalCapPts} | ${mShip.usedChips.join(', ') || '—'} | ${((Date.now() - t0) / 1000).toFixed(1)}s |`);
+      }
+      if (want('upgraded')) {
+        const t0 = Date.now();
+        mUpg = runReplay(frames, 'model', 'upgraded', withChips);
+        console.log(`| Stage 4 Model + decideUpgraded (proxy) | ${mUpg.totalPts} | ${mUpg.totalHits} | ${mUpg.totalTransfers} | ${mUpg.totalCapPts} | ${mUpg.usedChips.join(', ') || '—'} | ${((Date.now() - t0) / 1000).toFixed(1)}s |`);
+      }
+      if (want('legacy')) {
+        const t0 = Date.now();
+        mLeg = runReplay(frames, 'model', 'legacy', withChips);
+        console.log(`| Stage 4 Model + Legacy Solver | ${mLeg.totalPts} | ${mLeg.totalHits} | ${mLeg.totalTransfers} | ${mLeg.totalCapPts} | ${mLeg.usedChips.join(', ') || '—'} | ${((Date.now() - t0) / 1000).toFixed(1)}s |`);
+      }
+      if (want('ridge')) {
+        const t0 = Date.now();
+        rShip = runReplay(frames, 'ridge', 'shipped', withChips);
+        console.log(`| Stage 2 Ridge + SHIPPED Solver | ${rShip.totalPts} | ${rShip.totalHits} | ${rShip.totalTransfers} | ${rShip.totalCapPts} | ${rShip.usedChips.join(', ') || '—'} | ${((Date.now() - t0) / 1000).toFixed(1)}s |`);
+      }
+      if (want('never')) {
+        const t0 = Date.now();
+        never = runReplay(frames, 'model', 'never', false);
+        console.log(`| Never-Transfer Baseline | ${never.totalPts} | 0 | 0 | ${never.totalCapPts} | — | ${((Date.now() - t0) / 1000).toFixed(1)}s |`);
+      }
+      if (mShip && rShip) console.log(`- **Model gain (same SHIPPED Solver):** ${mShip.totalPts - rShip.totalPts >= 0 ? '+' : ''}${mShip.totalPts - rShip.totalPts} vs Ridge`);
+      if (mShip && never) console.log(`- **Net vs Never-Transfer:** ${mShip.totalPts - never.totalPts >= 0 ? '+' : ''}${mShip.totalPts - never.totalPts}`);
+      if (mShip && mLeg) console.log(`- **SHIPPED Solver gain (same Stage 4 Model):** ${mShip.totalPts - mLeg.totalPts >= 0 ? '+' : ''}${mShip.totalPts - mLeg.totalPts} vs Legacy`);
+      if (mShip && mUpg) console.log(`- **SHIPPED vs decideUpgraded proxy:** ${mShip.totalPts - mUpg.totalPts >= 0 ? '+' : ''}${mShip.totalPts - mUpg.totalPts}`);
+      if (!withChips && mUpg && mUpg.curseMeanPred !== null) {
         console.log(`- **Optimizer's Curse (top-15 moves/GW):** pred Δ \`+${mUpg.curseMeanPred}\` vs realized Δ \`${mUpg.curseMeanAct! >= 0 ? '+' : ''}${mUpg.curseMeanAct}\` (gap = \`${r2(mUpg.curseMeanPred - mUpg.curseMeanAct!)}\` pts/move)`);
       }
     }

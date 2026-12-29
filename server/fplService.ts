@@ -286,11 +286,41 @@ export function deriveGameweekProgress(events: any[], fixtures: any[]): Gameweek
  * GW totals by fixture count), allocates `starts` strictly to fixtures with minutes > 0, and splits
  * non-explain continuous metrics (xG/xA/xGC/ICT) proportionally by minutes played.
  */
+export interface MatchFixtureTeamOverride {
+  teamId: number;
+  opponentId: number;
+  wasHome: boolean;
+}
+
+function resolveMatchSide(
+  fx: any,
+  metaTeamId: number,
+  override?: MatchFixtureTeamOverride,
+): { teamId: number; opponentId: number; wasHome: boolean } | null {
+  const homeId = Number(fx.team_h);
+  const awayId = Number(fx.team_a);
+  if (override && (override.teamId === homeId || override.teamId === awayId)) {
+    return override;
+  }
+  if (homeId === metaTeamId) return { teamId: homeId, opponentId: awayId, wasHome: true };
+  if (awayId === metaTeamId) return { teamId: awayId, opponentId: homeId, wasHome: false };
+  // Transferred player played this fixture for a former club and no override was supplied: skip instead of misattributing opponent/venue
+  return null;
+}
+
+/**
+ * Parses a live FPL `/event/{gw}/live/` element entry into per-fixture HistoricalPlayerMatch records.
+ * Resolves true match-time club/opponent/venue (supporting mid-season transfers via element-summary overrides),
+ * uses exact per-fixture `explain[].stats` counts for Double Gameweeks while proportionally splitting any
+ * stat identifier omitted from ALL explain arrays (e.g. `bps`, non-threshold `defensive_contribution`),
+ * and splits non-explain continuous metrics (xG/xA/xGC/ICT) proportionally by minutes played.
+ */
 export function parseLiveElementFixtureMatches(
   entry: any,
   meta: { teamId: number; position: ReturnType<typeof elementTypeToPosition> },
   gw: number,
   fixtureById: Map<number, any>,
+  matchTeamOverrideByFixture?: Map<number, MatchFixtureTeamOverride>,
 ): HistoricalPlayerMatch[] {
   const playerId = Number(entry?.id);
   const st = entry?.stats ?? {};
@@ -314,15 +344,15 @@ export function parseLiveElementFixtureMatches(
   const out: HistoricalPlayerMatch[] = [];
   if (validExplain.length === 1) {
     const { fx } = validExplain[0];
-    const wasHome = Number(fx.team_h) === meta.teamId;
-    const opponentId = wasHome ? Number(fx.team_a) : Number(fx.team_h);
+    const side = resolveMatchSide(fx, meta.teamId, matchTeamOverrideByFixture?.get(Number(fx.id)));
+    if (!side) return [];
     out.push({
       playerId,
-      teamId: meta.teamId,
-      opponentId,
+      teamId: side.teamId,
+      opponentId: side.opponentId,
       position: meta.position,
       event: gw,
-      wasHome,
+      wasHome: side.wasHome,
       minutes: Number(st.minutes ?? 0),
       starts: Number(st.starts ?? 0) > 0 ? 1 : 0,
       totalPoints: Number(st.total_points ?? 0),
@@ -352,12 +382,15 @@ export function parseLiveElementFixtureMatches(
 
   // Multi-fixture DGW handling using exact per-fixture explain[].stats
   const hasPerFxStats = validExplain.some((e) => Array.isArray(e.exp?.stats) && e.exp.stats.length > 0);
+  const presentStatKeys = new Set<string>();
   const parsedFx = validExplain.map(({ fx, exp }) => {
     const statMap = new Map<string, { value: number; points: number }>();
     let expPts = 0;
     if (Array.isArray(exp?.stats)) {
       for (const s of exp.stats) {
         const id = String(s?.identifier ?? '');
+        if (!id) continue;
+        presentStatKeys.add(id);
         const val = Number(s?.value ?? 0);
         const pts = Number(s?.points ?? 0);
         const prev = statMap.get(id);
@@ -386,19 +419,24 @@ export function parseLiveElementFixtureMatches(
 
   for (let i = 0; i < parsedFx.length; i++) {
     const { fx, statMap, expPts, fxMinutes } = parsedFx[i];
-    const wasHome = Number(fx.team_h) === meta.teamId;
-    const opponentId = wasHome ? Number(fx.team_a) : Number(fx.team_h);
+    const side = resolveMatchSide(fx, meta.teamId, matchTeamOverrideByFixture?.get(Number(fx.id)));
+    if (!side) continue;
     const minShare = totalFxMins > 0 ? fxMinutes / totalFxMins : 1 / parsedFx.length;
-    const getStat = (key: string, fallbackGW: number) =>
-      hasPerFxStats ? (statMap.get(key)?.value ?? 0) : fallbackGW * minShare;
+    // If explain[].stats omits a key across ALL fixtures (live API omits `bps` and non-threshold `defensive_contribution`),
+    // split the GW total proportionally by minutes instead of silently zeroing it out.
+    const getStat = (key: string, fallbackGW: number) => {
+      if (!hasPerFxStats) return fallbackGW * minShare;
+      if (presentStatKeys.has(key)) return statMap.get(key)?.value ?? 0;
+      return fallbackGW * minShare;
+    };
 
     out.push({
       playerId,
-      teamId: meta.teamId,
-      opponentId,
+      teamId: side.teamId,
+      opponentId: side.opponentId,
       position: meta.position,
       event: gw,
-      wasHome,
+      wasHome: side.wasHome,
       minutes: fxMinutes,
       starts: startsAlloc[i],
       totalPoints: hasPerFxStats ? expPts : Number(st.total_points ?? 0) * minShare,
@@ -532,6 +570,50 @@ async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
 
     gwResults.sort((a, b) => a.gw - b.gw);
 
+    // Identify any mid-season transferred players whose past fixture doesn't involve their current club,
+    // and fetch their element-summary once to reconstruct true match-time teamId / opponentId / wasHome.
+    const transferredPlayerIds = new Set<number>();
+    for (const { data } of gwResults) {
+      for (const entry of data?.elements ?? []) {
+        const playerId = Number(entry.id);
+        const meta = elMeta.get(playerId);
+        if (!meta) continue;
+        for (const exp of entry?.explain ?? []) {
+          const fx = fixtureById.get(Number(exp?.fixture));
+          if (!fx) continue;
+          if (Number(fx.team_h) !== meta.teamId && Number(fx.team_a) !== meta.teamId) {
+            transferredPlayerIds.add(playerId);
+          }
+        }
+      }
+    }
+
+    const matchOverridesByPlayer = new Map<number, Map<number, MatchFixtureTeamOverride>>();
+    if (transferredPlayerIds.size > 0) {
+      const ids = Array.from(transferredPlayerIds);
+      for (let i = 0; i < ids.length; i += 6) {
+        const settled = await Promise.allSettled(
+          ids.slice(i, i + 6).map(async (pid) => ({ pid, summary: await fetchFplJson<any>(`/element-summary/${pid}/`, false) })),
+        );
+        for (const s of settled) {
+          if (s.status !== 'fulfilled') continue;
+          const map = new Map<number, MatchFixtureTeamOverride>();
+          for (const h of s.value.summary?.history ?? []) {
+            const fxId = Number(h?.fixture);
+            const oppId = Number(h?.opponent_team);
+            const wasHome = Boolean(h?.was_home);
+            const fx = fixtureById.get(fxId);
+            if (!fx) continue;
+            const trueTeamId = wasHome ? Number(fx.team_h) : Number(fx.team_a);
+            if (oppId === (wasHome ? Number(fx.team_a) : Number(fx.team_h))) {
+              map.set(fxId, { teamId: trueTeamId, opponentId: oppId, wasHome });
+            }
+          }
+          matchOverridesByPlayer.set(s.value.pid, map);
+        }
+      }
+    }
+
     const allMatches: HistoricalPlayerMatch[] = [];
     for (const { gw, data } of gwResults) {
       const els: any[] = Array.isArray(data?.elements) ? data.elements : [];
@@ -540,7 +622,7 @@ async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
         const playerId = Number(entry.id);
         const meta = elMeta.get(playerId);
         if (!meta) continue;
-        const parsed = parseLiveElementFixtureMatches(entry, meta, gw, fixtureById);
+        const parsed = parseLiveElementFixtureMatches(entry, meta, gw, fixtureById, matchOverridesByPlayer.get(playerId));
         for (const m of parsed) allMatches.push(m);
       }
     }
@@ -816,7 +898,7 @@ function formatSetPieceRoles(el: any): { roles: string[]; primary: string | null
 }
 
 export async function getDashboardPayload(
-  window: TimeWindow = 'recent_5',
+  window: TimeWindow = 'season_ewma',
   retrain = false,
 ): Promise<DashboardPayload> {
   if (retrain) {
@@ -1673,7 +1755,7 @@ export function reconcilePostPicksTransfers(params: {
 
 export async function getManagerProfile(
   urlOrId: string,
-  window: TimeWindow = 'recent_5',
+  window: TimeWindow = 'season_ewma',
   forceRefresh = false,
 ): Promise<ManagerProfileResponse> {
   const entryId = extractEntryId(urlOrId);
@@ -2029,7 +2111,7 @@ export async function getSnapshotChanges(): Promise<SnapshotChangesResponse> {
 export async function analyzeCustomSquad(
   playerIds: number[],
   bank: number,
-  window: TimeWindow = 'recent_5',
+  window: TimeWindow = 'season_ewma',
   options?: {
     whatIfSchedule?: WhatIfScheduleMap;
     manualOverrides?: Record<number, ManualPlayerOverride>;

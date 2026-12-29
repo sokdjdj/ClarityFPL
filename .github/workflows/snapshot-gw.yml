@@ -1,0 +1,27 @@
+name: Pre-Deadline FPL Snapshot
+
+on:
+  schedule:
+    # Runs hourly; scripts/snapshot-gw.ts is write-once and refuses post-deadline writes.
+    # For tighter T-60 min cadence, trigger via cron or external scheduler near GW deadlines.
+    - cron: '15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Capture immutable pre-deadline snapshot (fails safely post-deadline)
+        run: bun run snapshot:gw
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: fpl-predeadline-snapshot-${{ github.run_id }}
+          path: snapshots/gw*-predictions-predeadline-*.json
+          if-no-files-found: ignore

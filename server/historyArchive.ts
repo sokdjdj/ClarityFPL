@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { Position } from '../src/types/fpl';
@@ -68,28 +69,61 @@ export interface SeasonWalkForwardDataset {
   defConDispersions: Record<Position, number>;
 }
 
+export const VAASTAV_COMMIT_SHA = '7ca01d3821a68ced454cd1f2195be40ed697629b';
+export const FORBIDDEN_ARCHIVE_COLUMNS = ['xp'] as const;
+
+export function verifyArchiveSha256(text: string, expectedSha256: string, label: string): void {
+  const actual = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+  if (actual !== expectedSha256) {
+    throw new Error(
+      `Archive checksum mismatch for ${label}: expected ${expectedSha256}, got ${actual} (pinned SHA ${VAASTAV_COMMIT_SHA})`,
+    );
+  }
+}
+
+export function assertNoIngestedForbiddenColumns(usedColumns: string[]): void {
+  const forbidden = new Set<string>(FORBIDDEN_ARCHIVE_COLUMNS);
+  for (const col of usedColumns) {
+    if (forbidden.has(col.trim().toLowerCase())) {
+      throw new Error(`Forbidden leakage column "${col}" must never be ingested from historical archives.`);
+    }
+  }
+}
+
 const SEASON_URLS: Array<{
   season: string;
   gwUrl: string;
+  gwSha256: string;
   playersUrl: string;
+  playersSha256: string;
   fixturesUrl: string;
+  fixturesSha256: string;
   teamsUrl: string;
+  teamsSha256: string;
   seasonWeight: number;
 }> = [
   {
     season: '2025/26',
-    gwUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2025-26/gws/merged_gw.csv',
-    playersUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2025-26/players_raw.csv',
-    fixturesUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2025-26/fixtures.csv',
-    teamsUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2025-26/teams.csv',
+    gwUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2025-26/gws/merged_gw.csv`,
+    gwSha256: '0d09f1f1cb1b5520ec8e2f25238aa652efe2a263d8ca7cb2b6538b27bf86727d',
+    playersUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2025-26/players_raw.csv`,
+    playersSha256: '412ce0172016f8f98f25177dc6de9f3cd2a8ec7a6135f9aa638d7fdee784d67b',
+    fixturesUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2025-26/fixtures.csv`,
+    fixturesSha256: '2d7e3950d346df14ca486cb09e9b9ba406d37d943775244eed06cdc021ffb3a9',
+    teamsUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2025-26/teams.csv`,
+    teamsSha256: 'b29df099cb0ad25413e284e53116099b0e0496874f99743dbc0870d8241b46c5',
     seasonWeight: 1.0,
   },
   {
     season: '2024/25',
-    gwUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2024-25/gws/merged_gw.csv',
-    playersUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2024-25/players_raw.csv',
-    fixturesUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2024-25/fixtures.csv',
-    teamsUrl: 'https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/2024-25/teams.csv',
+    gwUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2024-25/gws/merged_gw.csv`,
+    gwSha256: '5bbbcba6353b4c72ad273adcc8e3aa451946a826564679788f45b1cb3325b84e',
+    playersUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2024-25/players_raw.csv`,
+    playersSha256: '75686051b265cbe7755ac71213ecaad21b26ee1cc46a8bafbba19c39ce894b05',
+    fixturesUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2024-25/fixtures.csv`,
+    fixturesSha256: 'ce696e187569ca7c45da2562811d3c38f525b58e65575531be37bebd0769ee28',
+    teamsUrl: `https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/${VAASTAV_COMMIT_SHA}/data/2024-25/teams.csv`,
+    teamsSha256: 'd10a6db8feca6db9e44a3ba50b15168396667ea387fee9235d6b211c7f598c3b',
     seasonWeight: 0.55,
   },
 ];
@@ -198,6 +232,13 @@ async function fetchTextSafe(url: string, timeoutMs = 18_000): Promise<string | 
   }
 }
 
+async function fetchTextVerified(url: string, expectedSha256: string, label: string, timeoutMs = 20_000): Promise<string | null> {
+  const text = await fetchTextSafe(url, timeoutMs);
+  if (text === null) return null;
+  verifyArchiveSha256(text, expectedSha256, label);
+  return text;
+}
+
 function parseElementCodeMap(playersCsv: string | null): Map<number, { code: number; name: string; team: number }> {
   const out = new Map<number, { code: number; name: string; team: number }>();
   if (!playersCsv) return out;
@@ -304,10 +345,10 @@ async function fetchAndParseArchives(): Promise<MultiSeasonArchiveBundle> {
     const cfg = SEASON_URLS[si];
     const isLatest = si === 0;
     const [gwText, playersText, fixturesText, teamsText] = await Promise.all([
-      fetchTextSafe(cfg.gwUrl),
-      fetchTextSafe(cfg.playersUrl),
-      isLatest ? fetchTextSafe(cfg.fixturesUrl) : Promise.resolve(null),
-      isLatest ? fetchTextSafe(cfg.teamsUrl) : Promise.resolve(null),
+      fetchTextVerified(cfg.gwUrl, cfg.gwSha256, `${cfg.season} merged_gw.csv`),
+      fetchTextVerified(cfg.playersUrl, cfg.playersSha256, `${cfg.season} players_raw.csv`),
+      isLatest ? fetchTextVerified(cfg.fixturesUrl, cfg.fixturesSha256, `${cfg.season} fixtures.csv`) : Promise.resolve(null),
+      isLatest ? fetchTextVerified(cfg.teamsUrl, cfg.teamsSha256, `${cfg.season} teams.csv`) : Promise.resolve(null),
     ]);
     inputs.push({ season: cfg.season, seasonWeight: cfg.seasonWeight, gwText, playersText, fixturesText, teamsText, computeTeamStrengths: isLatest });
   }
@@ -783,11 +824,14 @@ export async function getSeason202526WalkForwardDataset(): Promise<SeasonWalkFor
     gwText = fs.readFileSync(localGwPath, 'utf8');
     playersText = fs.readFileSync(localPlayersPath, 'utf8');
     fixturesText = fs.readFileSync(localFixturesPath, 'utf8');
+    verifyArchiveSha256(gwText, cfg.gwSha256, 'local 2025/26 merged_gw.csv');
+    verifyArchiveSha256(playersText, cfg.playersSha256, 'local 2025/26 players_raw.csv');
+    verifyArchiveSha256(fixturesText, cfg.fixturesSha256, 'local 2025/26 fixtures.csv');
   } else {
     [gwText, playersText, fixturesText] = await Promise.all([
-      fetchTextSafe(cfg.gwUrl),
-      fetchTextSafe(cfg.playersUrl),
-      fetchTextSafe(cfg.fixturesUrl),
+      fetchTextVerified(cfg.gwUrl, cfg.gwSha256, '2025/26 merged_gw.csv'),
+      fetchTextVerified(cfg.playersUrl, cfg.playersSha256, '2025/26 players_raw.csv'),
+      fetchTextVerified(cfg.fixturesUrl, cfg.fixturesSha256, '2025/26 fixtures.csv'),
     ]);
   }
   if (!gwText || !playersText || !fixturesText) {

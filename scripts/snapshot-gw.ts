@@ -26,30 +26,46 @@ async function main() {
 
   const snapDir = path.resolve(process.cwd(), 'snapshots');
   fs.mkdirSync(snapDir, { recursive: true });
+  const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-');
   const fileName = isPreDeadline
-    ? `gw${dash.nextGW}-predictions-predeadline.json`
-    : `gw${dash.nextGW}-predictions-postdeadline-audit.json`;
+    ? `gw${dash.nextGW}-predictions-predeadline-${stamp}.json`
+    : `gw${dash.nextGW}-predictions-postdeadline-audit-${stamp}.json`;
   const outPath = path.join(snapDir, fileName);
 
-  // Preserve previous v4.1 snapshot before overwriting so both v4.1 and v5.0 pre-deadline predictions stay on disk
   if (fs.existsSync(outPath)) {
-    try {
-      const existing = JSON.parse(fs.readFileSync(outPath, 'utf8'));
-      if (typeof existing?.tag === 'string' && existing.tag.startsWith('v4.1')) {
-        const backupPath = path.join(snapDir, `gw${dash.nextGW}-predictions-predeadline-v4.1.json`);
-        if (!fs.existsSync(backupPath)) {
-          fs.copyFileSync(outPath, backupPath);
-        }
+    throw new Error(`Refusing to overwrite existing immutable snapshot: ${outPath}`);
+  }
+
+  // Capture raw pre-deadline transfer counters & ownership from official bootstrap-static
+  const rawCountersById = new Map<
+    number,
+    { transfers_in: number; transfers_out: number; transfers_in_event: number; transfers_out_event: number; selected: string | number }
+  >();
+  try {
+    const bsRes = await fetch('https://fantasy.premierleague.com/api/bootstrap-static/', {
+      headers: { 'User-Agent': 'PitchMetric-FPL/1.0 (+snapshot-client)', Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (bsRes.ok) {
+      const bs: any = await bsRes.json();
+      for (const el of bs?.elements ?? []) {
+        rawCountersById.set(Number(el.id), {
+          transfers_in: Number(el.transfers_in ?? 0),
+          transfers_out: Number(el.transfers_out ?? 0),
+          transfers_in_event: Number(el.transfers_in_event ?? 0),
+          transfers_out_event: Number(el.transfers_out_event ?? 0),
+          selected: el.selected_by_percent ?? '0',
+        });
       }
-    } catch {
-      // ignore backup error
     }
+  } catch {
+    // Recorded as null if bootstrap raw fetch fails
   }
 
   const captainBundle = buildCaptainRecommendations(dash.players, 'all', dash.lastSyncedAt);
 
   const snapshot = {
-    tag: 'v5.1-verified',
+    tag: 'v5.2-immutable',
     modelName: dash.model.modelName,
     isPreDeadline,
     capturedAt: new Date(nowMs).toISOString(),
@@ -68,40 +84,49 @@ async function main() {
       viceCaptainName: captainBundle.viceCaptain?.player.webName ?? null,
       pairExpectedPts: captainBundle.pairExpectedPts,
     },
-    players: dash.players.map((p) => ({
-      id: p.id,
-      code: p.code,
-      webName: p.webName,
-      teamId: p.teamId,
-      teamShort: p.teamShort,
-      position: p.position,
-      price: p.price,
-      ownershipPct: p.ownershipPct,
-      status: p.status,
-      chanceOfPlaying: p.chanceOfPlaying,
-      news: p.news,
-      nextOpponentLabel: p.nextOpponentLabel,
-      isBlankNext: p.isBlankNext,
-      isDgwNext: p.isDgwNext,
-      pPlay: p.pPlay,
-      pStart: p.pStart,
-      p60Plus: p.p60Plus,
-      expectedMinutes: p.expectedMinutes,
-      nextGwXPts: p.nextGwXPts,
-      fiveGwXPts: p.fiveGwXPts,
-      horizonGwXPts: p.horizonGwXPts,
-      simMeanXPts: p.simMeanXPts,
-      intervalLow: p.intervalLow,
-      intervalHigh: p.intervalHigh,
-      pBlank2OrLess: p.pBlank2OrLess,
-      pHaul10Plus: p.pHaul10Plus,
-      breakdown: p.breakdown,
-    })),
+    players: dash.players.map((p) => {
+      const raw = rawCountersById.get(p.id);
+      return {
+        id: p.id,
+        code: p.code,
+        webName: p.webName,
+        teamId: p.teamId,
+        teamShort: p.teamShort,
+        position: p.position,
+        price: p.price,
+        ownershipPct: p.ownershipPct,
+        transfers_in: raw?.transfers_in ?? null,
+        transfers_out: raw?.transfers_out ?? null,
+        transfers_in_event: raw?.transfers_in_event ?? p.transfersInEvent ?? 0,
+        transfers_out_event: raw?.transfers_out_event ?? p.transfersOutEvent ?? 0,
+        selected: raw?.selected ?? String(p.ownershipPct),
+        status: p.status,
+        chanceOfPlaying: p.chanceOfPlaying,
+        news: p.news,
+        nextOpponentLabel: p.nextOpponentLabel,
+        isBlankNext: p.isBlankNext,
+        isDgwNext: p.isDgwNext,
+        pPlay: p.pPlay,
+        pStart: p.pStart,
+        p60Plus: p.p60Plus,
+        expectedMinutes: p.expectedMinutes,
+        nextGwXPts: p.nextGwXPts,
+        fiveGwXPts: p.fiveGwXPts,
+        horizonGwXPts: p.horizonGwXPts,
+        simMeanXPts: p.simMeanXPts,
+        intervalLow: p.intervalLow,
+        intervalHigh: p.intervalHigh,
+        pBlank2OrLess: p.pBlank2OrLess,
+        pHaul10Plus: p.pHaul10Plus,
+        breakdown: p.breakdown,
+      };
+    }),
   };
 
-  fs.writeFileSync(outPath, JSON.stringify(snapshot, null, 2), 'utf8');
+  // Write-once flag 'wx' guarantees no existing snapshot can ever be clobbered
+  fs.writeFileSync(outPath, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', flag: 'wx' });
   console.log(
-    `Saved ${isPreDeadline ? 'PRE-DEADLINE' : 'POST-DEADLINE'} snapshot for GW${dash.nextGW} (${dash.players.length} players, ${snapshot.minutesBeforeDeadline} mins before deadline ${deadlineIso}) -> ${outPath}`,
+    `Saved IMMUTABLE ${isPreDeadline ? 'PRE-DEADLINE' : 'POST-DEADLINE'} snapshot for GW${dash.nextGW} (${dash.players.length} players, ${snapshot.minutesBeforeDeadline} mins before deadline ${deadlineIso}) -> ${outPath}`,
   );
 }
 

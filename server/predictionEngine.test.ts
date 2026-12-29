@@ -36,7 +36,13 @@ import {
   type HistoricalPlayerMatch,
   type TeamStrengths,
 } from './predictionEngine';
-import { buildMultiSeasonBundleFromTexts, computeWithinPlayerDefConDispersions, rebuildDefCon } from './historyArchive';
+import {
+  assertNoIngestedForbiddenColumns,
+  buildMultiSeasonBundleFromTexts,
+  computeWithinPlayerDefConDispersions,
+  rebuildDefCon,
+  verifyArchiveSha256,
+} from './historyArchive';
 import { FPL_2026_27_RULES } from './scoringConfig';
 import {
   deriveAvailabilityFactor,
@@ -2416,6 +2422,99 @@ test('buildInstantPendingLineup immediately replaces sold player with incoming p
   assert.equal(instant.freeTransfers, 0);
   assert.equal(instant.bank, 0);
 });
+
+test('Phase 0.3 & 1.5: archive SHA-256 verification fails loudly on mismatch and xP column guard blocks leakage', () => {
+  const sample = 'element,total_points\n1,6\n';
+  assert.throws(
+    () => verifyArchiveSha256(sample, '0'.repeat(64), 'test.csv'),
+    /checksum mismatch/i,
+  );
+  assert.doesNotThrow(() => assertNoIngestedForbiddenColumns(['element', 'expected_goals', 'bps']));
+  assert.throws(() => assertNoIngestedForbiddenColumns(['element', 'xP']), /Forbidden leakage column/i);
+  assert.throws(() => assertNoIngestedForbiddenColumns(['element', 'xp']), /Forbidden leakage column/i);
+});
+
+test('Phase 1.1: parseLiveElementFixtureMatches resolves transferred player true club/opponent and never misattributes current club', () => {
+  // Fixture 10: Team 3 (H) vs Team 8 (A). Player moved to Team 15 later in the season.
+  const fixtureById = new Map<number, any>([
+    [10, { id: 10, team_h: 3, team_a: 8, started: true, finished: true, kickoff_time: '2026-08-22T14:00:00Z' }],
+  ]);
+  const entry = {
+    id: 42,
+    stats: { minutes: 90, starts: 1, total_points: 6, goals_scored: 1, bps: 28, defensive_contribution: 4 },
+    explain: [{ fixture: 10, stats: [{ identifier: 'minutes', value: 90, points: 2 }, { identifier: 'goals_scored', value: 1, points: 4 }] }],
+  };
+  // Without override, player's current team (15) is not in fixture 10 -> skipped instead of faking opponent/venue
+  const skipped = parseLiveElementFixtureMatches(entry, { teamId: 15, position: 'MID' }, 2, fixtureById);
+  assert.equal(skipped.length, 0);
+
+  // With element-summary override, true club (3, home vs 8) is preserved accurately
+  const override = new Map([[10, { teamId: 3, opponentId: 8, wasHome: true }]]);
+  const fixed = parseLiveElementFixtureMatches(entry, { teamId: 15, position: 'MID' }, 2, fixtureById, override);
+  assert.equal(fixed.length, 1);
+  assert.equal(fixed[0].teamId, 3);
+  assert.equal(fixed[0].opponentId, 8);
+  assert.equal(fixed[0].wasHome, true);
+});
+
+test('Phase 1.2: DGW explain[].stats omitting bps and non-threshold defensive_contribution splits GW totals proportionally by minutes', () => {
+  const fixtureById = new Map<number, any>([
+    [101, { id: 101, team_h: 1, team_a: 2, started: true, finished: true, kickoff_time: '2026-10-01T19:00:00Z' }],
+    [102, { id: 102, team_h: 3, team_a: 1, started: true, finished: true, kickoff_time: '2026-10-04T15:00:00Z' }],
+  ]);
+  const entry = {
+    id: 7,
+    stats: { minutes: 120, starts: 2, total_points: 4, bps: 30, defensive_contribution: 9 },
+    explain: [
+      { fixture: 101, stats: [{ identifier: 'minutes', value: 90, points: 2 }] },
+      { fixture: 102, stats: [{ identifier: 'minutes', value: 30, points: 1 }] },
+    ],
+  };
+  const rows = parseLiveElementFixtureMatches(entry, { teamId: 1, position: 'DEF' }, 8, fixtureById);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].bps + rows[1].bps, 30);
+  assert.equal(Math.round(rows[0].bps), 23); // 90/120 * 30 = 22.5
+  assert.equal(rows[0].defCon + rows[1].defCon, 9);
+  assert.ok(rows[0].defCon > rows[1].defCon);
+});
+
+test('Phase 1.3: two-part club pStart invariants (healthy pre-availability vs post-availability inactive backup cap)', () => {
+  // Part A: Pre-availability healthy synthetic club (2 GKPs, 15 outfield)
+  const makeEntry = (position: 'GKP' | 'DEF' | 'MID' | 'FWD', pStart: number) => ({
+    position,
+    fv: {
+      position, pPlay: Math.min(0.99, pStart + 0.04), pStart, p60Plus: pStart * 0.9,
+      expectedMinutes: pStart * 85, avgMinsWhenPlaying: 80, avgMinsWhen60Plus: 86,
+      appExpected: 1.5, xGExpected: 0.2, xAExpected: 0.1, xCSExpected: 0.5, expectedGCPenalty: -0.3,
+      defConExpected: 0.1, defConProb: 0.05, savesExpected: 0.1, rawBonusExpected: 0.15,
+      bonusExpected: 0.15, bonusSavesExpected: 0.25, consistencyPct: 40, cardsExpected: -0.1,
+      componentSum: 2.5, xGPer90: 0.1, xAPer90: 0.1, xGCPer90: 1.2, expectedTeamGA: 1.2,
+      cleanSheetProb: 0.3, defConPer90: 5, bpsPer90: 16, savesPer90: 2.5, yellowPer90: 0.1,
+      redPer90: 0.005, oppAttackFactor: 1, attackMatchupMult: 1, restDays: 7, matchesLast14Days: 2,
+      hasMultiSeasonPrior: true, dcAlpha: 0.08, assistMult: 1, bonusMult: 1,
+    },
+  });
+  const healthyClub = [
+    makeEntry('GKP', 0.92), makeEntry('GKP', 0.08),
+    ...Array.from({ length: 10 }, () => makeEntry('MID', 0.85)),
+    ...Array.from({ length: 5 }, () => makeEntry('DEF', 0.25)),
+  ];
+  normalizeClubStartProbs(healthyClub, FPL_2026_27_RULES, 1);
+  const gkpSum = healthyClub.filter((e) => e.position === 'GKP').reduce((s, e) => s + e.fv.pStart, 0);
+  const outSum = healthyClub.filter((e) => e.position !== 'GKP').reduce((s, e) => s + e.fv.pStart, 0);
+  assert.ok(gkpSum >= 0.95 && gkpSum <= 1.08, `Healthy GKP sum ${gkpSum} outside [0.95, 1.08]`);
+  assert.ok(outSum >= 9.5 && outSum <= 10.5, `Healthy OUT sum ${outSum} outside [9.5, 10.5]`);
+
+  // Part B: Post-availability live sanity — zero-recent-minute backup GKP stays <= 0.05 (prevents v5.0 1.73 inflation)
+  const backupFv = extractPlayerFixtureFeatures({
+    playerId: 999, teamId: 1, position: 'GKP', opponentId: 2, wasHome: true,
+    cutoffEvent: 10, targetKickoffTime: '2026-11-01T15:00:00Z',
+    priorMatches: [{ playerId: 999, teamId: 1, opponentId: 3, position: 'GKP', event: 1, wasHome: true, minutes: 0, starts: 0, totalPoints: 0, goalsScored: 0, assists: 0, cleanSheets: 0, goalsConceded: 0, saves: 0, yellowCards: 0, redCards: 0, bonus: 0, bps: 0, creativity: 0, threat: 0, influence: 0, defCon: 0, xG: 0, xA: 0, xGC: 0, kickoffTime: '2026-08-15T14:00:00Z' }],
+    teamStrengths: new Map(), fixtures: [], window: 'season_ewma',
+  });
+  assert.ok(backupFv.pStart <= 0.05, `Zero-recent-minute backup GKP pStart ${backupFv.pStart} exceeds 0.05`);
+});
+
 
 
 
