@@ -96,7 +96,8 @@ const SEASON_URLS: Array<{
 
 const CACHE_DIR = path.resolve(process.cwd(), '.cache');
 const CACHE_FILE = path.join(CACHE_DIR, 'fpl-multiseason-priors-v4.json');
-const WF_2526_CACHE_FILE = path.join(CACHE_DIR, 'fpl-2025-26-walkforward-v2.json');
+const WF_2526_CACHE_FILE = path.join(CACHE_DIR, 'fpl-2025-26-walkforward-v3.json');
+const WF_2526_LEGACY_CACHE_FILE = path.join(CACHE_DIR, 'fpl-2025-26-walkforward-v2.json');
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 let memoryBundle: MultiSeasonArchiveBundle | null = null;
@@ -431,7 +432,7 @@ export function buildMultiSeasonBundleFromTexts(
 
     const codeByElement = parseElementCodeMap(playersText);
     const lines = gwText.split(/\r?\n/);
-    if (lines.length < 10) continue;
+    if (lines.length < 2) continue;
 
     const header = parseCsvLine(lines[0]).map((h) => h.trim());
     const col = (name: string) => header.indexOf(name);
@@ -470,6 +471,8 @@ export function buildMultiSeasonBundleFromTexts(
     let withXG = 0;
     let defConMismatchFixed = 0;
     const uniquePlayers = new Set<string>();
+    const seenElFx = new Set<string>();
+    const iFixture = col('fixture');
     const byPosition: Record<Position, number> = { GKP: 0, DEF: 0, MID: 0, FWD: 0 };
 
     for (let i = 1; i < lines.length; i++) {
@@ -482,6 +485,11 @@ export function buildMultiSeasonBundleFromTexts(
       const normName = normalizePlayerName(cols[iName]);
       if (!normName) continue;
       const elId = iEl >= 0 ? Number(cols[iEl]) : -1;
+      if (iEl >= 0 && iFixture >= 0) {
+        const dedupKey = `${elId}:${cols[iFixture]}`;
+        if (seenElFx.has(dedupKey)) continue;
+        seenElFx.add(dedupKey);
+      }
       const code = codeByElement.get(elId)?.code ?? null;
       if (code !== null) withCode++;
       uniquePlayers.add(code !== null ? `c:${code}` : `n:${normName}`);
@@ -760,13 +768,42 @@ export async function getSeason202526WalkForwardDataset(): Promise<SeasonWalkFor
     // Refetch on corrupt cache
   }
 
+  const localGwPath = path.join(CACHE_DIR, 'vaastav-2526-gw.csv');
+  const localPlayersPath = path.join(CACHE_DIR, 'vaastav-2526-players.csv');
+  const localFixturesPath = path.join(CACHE_DIR, 'vaastav-2526-fixtures.csv');
+  const hasLocal2526 =
+    fs.existsSync(localGwPath) && fs.existsSync(localPlayersPath) && fs.existsSync(localFixturesPath);
+
   const cfg = SEASON_URLS[0];
-  const [gwText, playersText, fixturesText] = await Promise.all([
-    fetchTextSafe(cfg.gwUrl),
-    fetchTextSafe(cfg.playersUrl),
-    fetchTextSafe(cfg.fixturesUrl),
-  ]);
-  if (!gwText || !playersText || !fixturesText) return null;
+  let gwText: string | null = null;
+  let playersText: string | null = null;
+  let fixturesText: string | null = null;
+
+  if (hasLocal2526) {
+    gwText = fs.readFileSync(localGwPath, 'utf8');
+    playersText = fs.readFileSync(localPlayersPath, 'utf8');
+    fixturesText = fs.readFileSync(localFixturesPath, 'utf8');
+  } else {
+    [gwText, playersText, fixturesText] = await Promise.all([
+      fetchTextSafe(cfg.gwUrl),
+      fetchTextSafe(cfg.playersUrl),
+      fetchTextSafe(cfg.fixturesUrl),
+    ]);
+  }
+  if (!gwText || !playersText || !fixturesText) {
+    // Graceful fallback to legacy v2 cache when offline without local CSVs
+    try {
+      if (fs.existsSync(WF_2526_LEGACY_CACHE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(WF_2526_LEGACY_CACHE_FILE, 'utf8'));
+        if (parsed && Array.isArray(parsed.allMatches) && parsed.allMatches.length > 5000) {
+          return { ...parsed, playerNamesByCode: new Map<number, string>(parsed.playerNamesByCode ?? []) };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
 
   const codeByElement = parseElementCodeMap(playersText);
   const fLines = fixturesText.split(/\r?\n/);
@@ -808,6 +845,7 @@ export async function getSeason202526WalkForwardDataset(): Promise<SeasonWalkFor
 
   const allMatches: HistoricalPlayerMatch[] = [];
   const playerNamesByCode = new Map<number, string>();
+  const seenElFx = new Set<string>();
   let maxGW = 0;
 
   for (let i = 1; i < lines.length; i++) {
@@ -821,6 +859,9 @@ export async function getSeason202526WalkForwardDataset(): Promise<SeasonWalkFor
     const fxId = Number(c[col('fixture')]);
     const fx = fxById.get(fxId);
     if (!fx) continue;
+    const dedupKey = `${elId}:${fxId}`;
+    if (seenElFx.has(dedupKey)) continue;
+    seenElFx.add(dedupKey);
 
     const gw = Number(c[col('GW')]);
     if (gw > maxGW) maxGW = gw;
@@ -896,6 +937,7 @@ export async function getSeason202526WalkForwardDataset(): Promise<SeasonWalkFor
       ownGoals: og,
       penaltiesSaved: penSaved,
       penaltiesMissed: penMissed,
+      value: col('value') >= 0 && c[col('value')] !== '' ? Number(c[col('value')]) / 10 : undefined,
       kickoffTime: fx.kickoffTime,
     });
   }

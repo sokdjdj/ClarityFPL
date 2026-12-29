@@ -17,6 +17,7 @@ import {
   extractPlayerFixtureFeatures,
   fitMinutesLogisticModel,
   isFixtureComplete,
+  isFixtureOfficial,
   negBinTailProb,
   normalizeClubStartProbs,
   poissonCleanSheetProb,
@@ -32,7 +33,8 @@ import {
   type HistoricalPlayerMatch,
   type TeamStrengths,
 } from './predictionEngine';
-import { computeWithinPlayerDefConDispersions, rebuildDefCon } from './historyArchive';
+import { buildMultiSeasonBundleFromTexts, computeWithinPlayerDefConDispersions, rebuildDefCon } from './historyArchive';
+import { FPL_2026_27_RULES } from './scoringConfig';
 import {
   deriveAvailabilityFactor,
   deriveAvailableChips,
@@ -2049,6 +2051,108 @@ test('Step 5a: beam search charges -4 hit when starting from 0 FTs and executing
       );
       assert.equal(plan.hitCost, plan.hitsTaken * 4);
     }
+  }
+});
+
+test('Stage 1: centralized BPS weights, official-finality guard, CSV dedup/AM exclusion, and GW19->20 no back-to-back Free Hit', () => {
+  // 1. Centralized BPS weights match official rules
+  assert.deepEqual(FPL_2026_27_RULES.bpsWeights.goal, { GKP: 12, DEF: 12, MID: 18, FWD: 24 });
+  assert.equal(FPL_2026_27_RULES.bpsWeights.cleanSheetGkpDef, 12);
+  assert.equal(FPL_2026_27_RULES.bpsWeights.penaltySave, 8);
+  const engineSrc = fs.readFileSync('server/predictionEngine.ts', 'utf8');
+  assert.equal(engineSrc.includes('rules.bpsWeights'), true, 'Simulator must source BPS weights from scoringConfig.ts');
+
+  // 2. Official-finality guard excludes finished_provisional fixtures from training when official fixtures exist
+  assert.equal(isFixtureOfficial({ finished: true }), true);
+  assert.equal(isFixtureOfficial({ finished: false }), false);
+  const mixedFixtures: FixtureRecord[] = [
+    { id: 1, event: 1, teamH: 1, teamA: 2, teamHScore: 2, teamAScore: 0, teamHDifficulty: 2, teamADifficulty: 4, finished: true, finishedProvisional: true, started: true, kickoffTime: '2026-08-15T14:00:00Z' },
+    { id: 2, event: 2, teamH: 2, teamA: 1, teamHScore: 5, teamAScore: 0, teamHDifficulty: 3, teamADifficulty: 3, finished: false, finishedProvisional: true, started: true, kickoffTime: '2026-08-22T14:00:00Z' },
+  ];
+  const officialOnlyStr = computeTeamStrengthsPreDeadline(mixedFixtures, 3, [1, 2], 0.92, undefined, undefined, 0, true);
+  const includeProvStr = computeTeamStrengthsPreDeadline(mixedFixtures, 3, [1, 2], 0.92, undefined, undefined, 0, false);
+  assert.ok(
+    (officialOnlyStr.get(1)?.attackHome ?? 0) > (includeProvStr.get(1)?.attackHome ?? 0),
+    'officialOnly=true must exclude unconfirmed 0-5 provisional result from training ratings',
+  );
+
+  // 3. CSV hygiene: deduplicates (element, fixture) and drops 2024/25 "AM" rows
+  const csvHeader = 'element,name,position,fixture,minutes,starts,goals_scored,assists,clean_sheets,goals_conceded,saves,penalties_saved,penalties_missed,own_goals,yellow_cards,red_cards,bonus,bps,expected_goals,expected_assists,expected_goals_conceded';
+  const gwCsv = [
+    csvHeader,
+    '10,Test Def,DEF,1,90,1,0,0,1,0,0,0,0,0,0,0,1,24,0.05,0.04,0.60',
+    '10,Test Def,DEF,1,90,1,0,0,1,0,0,0,0,0,0,0,1,24,0.05,0.04,0.60', // exact duplicate (element=10, fixture=1)
+    '99,Test Manager,AM,1,90,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0',        // Assistant Manager row must be ignored
+  ].join('\n');
+  const playersCsv = 'id,code,first_name,second_name,team\n10,1001,Test,Def,1\n99,9999,Test,Manager,1\n';
+  const bundle = buildMultiSeasonBundleFromTexts([{ season: '2024/25', seasonWeight: 1, gwText: gwCsv, playersText: playersCsv }]);
+  assert.equal(bundle.totalRowsLoaded, 1, 'Must deduplicate (element,fixture) and exclude AM rows');
+  assert.equal(bundle.priorsByCode.get(1001)?.matches, 1);
+
+  // 4. Official FPL chip rule: no back-to-back Free Hit across GW19 -> GW20
+  const fhGw19 = [{ name: 'freehit', event: 19 }];
+  assert.deepEqual(deriveAvailableChips(fhGw19, 20), ['wildcard', 'bboost', 'tcaptain']);
+  assert.deepEqual(deriveAvailableChips(fhGw19, 21), ['wildcard', 'freehit', 'bboost', 'tcaptain']);
+
+  // 5. Availability across h=1..6 handles null vs 0 chance cleanly
+  const availNull = deriveAvailabilityFactor({ status: 'a', chance_of_playing_next_round: null });
+  const availZero = deriveAvailabilityFactor({ status: 'i', chance_of_playing_next_round: 0 });
+  assert.equal(availNull.factor, 1.0);
+  assert.equal(availZero.factor, 0);
+  for (let offset = 0; offset < 6; offset++) {
+    assert.equal(deriveHorizonAvailabilityFactor({ status: 'a', news: '' }, availNull.factor, `2027-01-${10 + offset * 7}T15:00:00Z`, offset, '2027-01-01T12:00:00Z'), 1.0);
+    assert.equal(deriveHorizonAvailabilityFactor({ status: 'u', news: 'Loaned out' }, 0, `2027-01-${10 + offset * 7}T15:00:00Z`, offset, '2027-01-01T12:00:00Z'), 0);
+  }
+});
+
+test('Stage 1: end-to-end h=1..6 and walk-forward leakage invariance against mutated future GWs', () => {
+  const mkFx = (ev: number, hScore: number | null, aScore: number | null, fin: boolean): FixtureRecord => ({
+    id: ev, event: ev, teamH: ev % 2 === 1 ? 1 : 2, teamA: ev % 2 === 1 ? 2 : 1,
+    teamHScore: hScore, teamAScore: aScore, teamHDifficulty: 3, teamADifficulty: 3,
+    finished: fin, started: fin, kickoffTime: `2026-09-${String(ev).padStart(2, '0')}T15:00:00Z`,
+  });
+  const baseFixtures = [
+    mkFx(1, 2, 1, true), mkFx(2, 1, 1, true), mkFx(3, 0, 2, true), mkFx(4, 3, 0, true),
+    mkFx(5, 1, 0, true), mkFx(6, 2, 2, true), mkFx(7, 0, 1, true), mkFx(8, 1, 2, true),
+  ];
+  const mutatedFixtures = baseFixtures.map((f) =>
+    f.event! >= 5 ? { ...f, teamHScore: 9, teamAScore: 0 } : f,
+  );
+  const baseMatches: HistoricalPlayerMatch[] = [];
+  for (let ev = 1; ev <= 8; ev++) {
+    for (let pid = 1; pid <= 6; pid++) {
+      const teamId = pid <= 3 ? 1 : 2;
+      const oppId = teamId === 1 ? 2 : 1;
+      const pos: 'GKP' | 'DEF' | 'MID' | 'FWD' = pid % 3 === 1 ? 'GKP' : pid % 3 === 2 ? 'DEF' : 'MID';
+      baseMatches.push({
+        playerId: pid, teamId, opponentId: oppId, position: pos, event: ev, wasHome: (ev % 2 === 1) === (teamId === 1),
+        minutes: 90, starts: 1, totalPoints: 4, goalsScored: 0, assists: 0, cleanSheets: 0, goalsConceded: 1,
+        saves: pos === 'GKP' ? 3 : 0, yellowCards: 0, redCards: 0, bonus: 0, bps: 18, creativity: 10, threat: 10, influence: 15,
+        defCon: pos === 'DEF' ? 9 : 0, xG: pos === 'MID' ? 0.25 : 0.04, xA: 0.1, xGC: 1.1, kickoffTime: baseFixtures[ev - 1].kickoffTime,
+      });
+    }
+  }
+  const mutatedMatches = baseMatches.map((m) =>
+    m.event >= 5 ? { ...m, totalPoints: 25, goalsScored: 4, xG: 3.5, xGC: 0.0, defCon: 20 } : m,
+  );
+
+  // Predict GW5..GW8 from cutoffEvent=5: must be bit-identical regardless of GW5..8 outcomes
+  const strA = computeTeamStrengthsPreDeadline(baseFixtures, 5, [1, 2], 0.92, undefined, baseMatches, 0.65, true);
+  const strB = computeTeamStrengthsPreDeadline(mutatedFixtures, 5, [1, 2], 0.92, undefined, mutatedMatches, 0.65, true);
+  assert.deepEqual(strA, strB);
+  for (let h = 0; h < 4; h++) {
+    const fx = baseFixtures[4 + h];
+    const fvA = extractPlayerFixtureFeatures({
+      playerId: 2, teamId: 1, position: 'DEF', opponentId: 2, wasHome: fx.teamH === 1,
+      cutoffEvent: 5, targetKickoffTime: fx.kickoffTime, priorMatches: baseMatches.filter((m) => m.playerId === 2),
+      teamStrengths: strA, fixtures: baseFixtures, window: 'season_ewma',
+    });
+    const fvB = extractPlayerFixtureFeatures({
+      playerId: 2, teamId: 1, position: 'DEF', opponentId: 2, wasHome: fx.teamH === 1,
+      cutoffEvent: 5, targetKickoffTime: fx.kickoffTime, priorMatches: mutatedMatches.filter((m) => m.playerId === 2),
+      teamStrengths: strB, fixtures: mutatedFixtures, window: 'season_ewma',
+    });
+    assert.deepEqual(fvA, fvB, `Horizon offset ${h} leaked future GW >= 5 data`);
   }
 });
 

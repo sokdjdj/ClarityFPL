@@ -48,6 +48,8 @@ export interface HistoricalPlayerMatch {
   ownGoals?: number;
   penaltiesSaved?: number;
   penaltiesMissed?: number;
+  /** Player price in £m at match deadline (available in historical CSVs for Stage 5 replay). */
+  value?: number;
   kickoffTime: string | null;
 }
 
@@ -69,6 +71,14 @@ export interface FixtureRecord {
 
 export function isFixtureComplete(f: Pick<FixtureRecord, 'finished' | 'finishedProvisional'>): boolean {
   return Boolean(f.finished || f.finishedProvisional);
+}
+
+/**
+ * Official post-Opta-lockdown fixture finality check used to gate training/calibration rows
+ * so provisional BPS/bonus/DefCon never contaminate model fitting.
+ */
+export function isFixtureOfficial(f: Pick<FixtureRecord, 'finished'>): boolean {
+  return Boolean(f.finished);
 }
 
 export interface TeamStrengths {
@@ -220,10 +230,12 @@ export function estimateDixonColesRho(
   fixtures: FixtureRecord[],
   cutoffEvent: number,
   teamStrengths: Map<number, TeamStrengths>,
+  officialOnly = false,
 ): number {
+  const useOfficial = officialOnly && fixtures.some((f) => isFixtureOfficial(f));
   const completed = fixtures.filter(
     (f) =>
-      isFixtureComplete(f) &&
+      (useOfficial ? isFixtureOfficial(f) : isFixtureComplete(f)) &&
       f.event !== null &&
       f.event < cutoffEvent &&
       f.teamHScore !== null &&
@@ -554,7 +566,7 @@ export function computeExpectedGkpSaves90(savesPer90: number, expectedTeamGA: nu
   return clamp(fixtureSaves * 0.65 + savesPer90 * 0.35, 1.0, 5.4);
 }
 
-function prepareSimTeam(players: MatchSimPlayerInput[]): {
+function prepareSimTeam(players: MatchSimPlayerInput[], rules: SeasonScoringRules = FPL_2026_27_RULES): {
   all: SimPlayerState[];
   gkps: SimPlayerState[];
   outfield: SimPlayerState[];
@@ -585,17 +597,18 @@ function prepareSimTeam(players: MatchSimPlayerInput[]): {
     const pStart = clamp(fv.pStart, 0, pPlay);
     const p60 = clamp(fv.p60Plus, 0, pStart);
     const cond60 = pPlay > 0.05 ? p60 / pPlay : 0.75;
-    const goalBps = pos === 'GKP' || pos === 'DEF' ? 12 : pos === 'MID' ? 18 : 24;
+    const bw = rules.bpsWeights;
+    const goalBps = bw.goal[pos];
     const csExpProb = cond60 * Math.exp(-clamp(fv.expectedTeamGA, 0.15, 4.2));
     const expectedEventBps90 =
-      3 +
-      3 * cond60 +
+      bw.playUnder60 +
+      (bw.play60Plus - bw.playUnder60) * cond60 +
       condGoal90 * goalBps +
-      condAssist90 * 9 +
-      (pos === 'GKP' || pos === 'DEF' ? csExpProb * 12 - fv.expectedTeamGA * 4 : 0) +
-      (pos === 'GKP' ? condSaves90 * 2 : 0) -
-      fv.yellowPer90 * 3 -
-      fv.redPer90 * 9;
+      condAssist90 * bw.assist +
+      (pos === 'GKP' || pos === 'DEF' ? csExpProb * bw.cleanSheetGkpDef + fv.expectedTeamGA * bw.goalConcededGkpDef : 0) +
+      (pos === 'GKP' ? condSaves90 * bw.save : 0) +
+      fv.yellowPer90 * bw.yellowCard +
+      fv.redPer90 * bw.redCard;
     const baseOpenPlayBps90 = clamp(fv.bpsPer90 - expectedEventBps90, 1.0, 22);
     const pEarlySub = pStart > 0.02 ? clamp((pStart - p60) / pStart, 0.01, 0.42) : 0.15;
     const pFull90 = clamp((fv.avgMinsWhen60Plus - 74) / 16, 0.28, 0.86);
@@ -674,8 +687,8 @@ export function simulateMatchFixture10k(params: {
   } = params;
 
   const rand = mulberry32(seed);
-  const homePool = prepareSimTeam(homePlayers);
-  const awayPool = prepareSimTeam(awayPlayers);
+  const homePool = prepareSimTeam(homePlayers, rules);
+  const awayPool = prepareSimTeam(awayPlayers, rules);
   const teams = [homePool, awayPool];
   const lambdas = [clamp(lambdaHome, 0.2, 4.5), clamp(lambdaAway, 0.2, 4.5)];
   const dcMaxG = 12;
@@ -1150,22 +1163,23 @@ export function simulateMatchFixture10k(params: {
           if (dc >= dcThresh) sc.dcPts[i] = rules.defConPoints;
         }
 
-        // Official FPL BPS calculation with position-calibrated open-play BPS dispersion
-        const goalBps = st.posOrd <= 1 ? 12 : st.posOrd === 2 ? 18 : 24;
+        // Official FPL BPS calculation sourced from centralized scoringConfig.ts rules
+        const bw = rules.bpsWeights;
+        const goalBps = bw.goal[st.input.position];
         const openBpsSd = st.posOrd === 0 ? 3.0 : st.posOrd === 1 ? 3.4 : st.posOrd === 2 ? 3.9 : 4.1;
         const openBps = Math.round(st.baseOpenPlayBps90 * frac + sampleStandardNormal(rand) * openBpsSd * Math.sqrt(frac));
         const evBps =
-          (m >= 60 ? 6 : 3) +
+          (m >= 60 ? bw.play60Plus : bw.playUnder60) +
           sc.goals[i] * goalBps +
-          sc.assists[i] * 9 +
-          (keptCS && st.posOrd <= 1 ? 12 : 0) +
-          saves * 2 +
-          sc.penSaved[i] * 9 -
-          sc.penMissed[i] * 6 -
-          sc.og[i] * 6 -
-          sc.yc[i] * 3 -
-          sc.rc[i] * 9 -
-          (st.posOrd <= 1 ? gc * 4 : 0);
+          sc.assists[i] * bw.assist +
+          (keptCS && st.posOrd <= 1 ? bw.cleanSheetGkpDef : 0) +
+          saves * bw.save +
+          sc.penSaved[i] * bw.penaltySave +
+          sc.penMissed[i] * bw.penaltyMiss +
+          sc.og[i] * bw.ownGoal +
+          sc.yc[i] * bw.yellowCard +
+          sc.rc[i] * bw.redCard +
+          (st.posOrd <= 1 ? gc * bw.goalConcededGkpDef : 0);
         sc.bps[i] = Math.max(1, openBps + evBps);
         participantOrder[pCount++] = (t << 12) | i;
       }
@@ -1395,10 +1409,12 @@ export function computeTeamStrengthsPreDeadline(
   priorSeasonStrengths?: Map<number, TeamStrengths>,
   allMatchesOrIndex?: HistoricalPlayerMatch[] | PrecomputedTeamMatchXG,
   xgWeight = 0.65,
+  officialOnly = false,
 ): Map<number, TeamStrengths> {
+  const useOfficial = officialOnly && fixtures.some((f) => isFixtureOfficial(f));
   const completed = fixtures.filter(
     (f) =>
-      isFixtureComplete(f) &&
+      (useOfficial ? isFixtureOfficial(f) : isFixtureComplete(f)) &&
       f.event !== null &&
       f.event < cutoffEvent &&
       f.teamHScore !== null &&
@@ -2534,14 +2550,15 @@ export function runWalkForwardBacktest(params: {
     else fixturesByEvent.set(f.event, [f]);
   }
 
+  const hasOfficialFixtures = fixtures.some((f) => isFixtureOfficial(f));
   const matchXGIndex = buildTeamMatchXGIndex(fixtures, allMatches);
   const strengthsCacheV5 = new Map<number, Map<number, TeamStrengths>>();
   const getStrengthsV5 = (gw: number) => {
     const cached = strengthsCacheV5.get(gw);
     if (cached) return cached;
-    // Strictly pre-deadline: computeTeamStrengthsPreDeadline only queries events < gw
+    // Strictly pre-deadline & official-finality gated when official fixtures exist
     const s = computeTeamStrengthsPreDeadline(
-      fixtures, gw, teamIds, cfg.fitDecay, priorSeasonTeamStrengths, matchXGIndex, 0.65,
+      fixtures, gw, teamIds, cfg.fitDecay, priorSeasonTeamStrengths, matchXGIndex, 0.65, hasOfficialFixtures,
     );
     strengthsCacheV5.set(gw, s);
     return s;
@@ -2692,7 +2709,7 @@ export function runWalkForwardBacktest(params: {
         )
       : null;
   const finalStrengthsV5 = getStrengthsV5(latestGW + 1);
-  const dixonColesRho = estimateDixonColesRho(fixtures, latestGW + 1, finalStrengthsV5);
+  const dixonColesRho = estimateDixonColesRho(fixtures, latestGW + 1, finalStrengthsV5, hasOfficialFixtures);
 
   const fitV5PhysicsModel = (cutoffGW: number): Record<Position, PositionRidgeModel> => {
     const out = {} as Record<Position, PositionRidgeModel>;

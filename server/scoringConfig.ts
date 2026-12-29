@@ -16,6 +16,20 @@ export interface SeasonScoringRules {
   yellowCardPoints: number;
   redCardPoints: number;
   bonusMax: number;
+  bpsWeights: {
+    playUnder60: number;
+    play60Plus: number;
+    goal: Record<Position, number>;
+    assist: number;
+    cleanSheetGkpDef: number;
+    save: number;
+    penaltySave: number;
+    penaltyMiss: number;
+    ownGoal: number;
+    yellowCard: number;
+    redCard: number;
+    goalConcededGkpDef: number;
+  };
   defConThreshold: Record<Position, number>;
   defConPoints: number;
   squadLimits: {
@@ -45,6 +59,20 @@ export const FPL_2026_27_RULES: SeasonScoringRules = {
   yellowCardPoints: -1,
   redCardPoints: -3,
   bonusMax: 3,
+  bpsWeights: {
+    playUnder60: 3,
+    play60Plus: 6,
+    goal: { GKP: 12, DEF: 12, MID: 18, FWD: 24 },
+    assist: 9,
+    cleanSheetGkpDef: 12,
+    save: 2,
+    penaltySave: 8,
+    penaltyMiss: -6,
+    ownGoal: -6,
+    yellowCard: -3,
+    redCard: -9,
+    goalConcededGkpDef: -4,
+  },
   defConThreshold: { GKP: 999, DEF: 10, MID: 12, FWD: 12 },
   defConPoints: 2,
   squadLimits: {

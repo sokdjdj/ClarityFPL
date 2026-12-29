@@ -27,6 +27,7 @@ import {
   computeTeamStrengthsPreDeadline,
   extractPlayerFixtureFeatures,
   isFixtureComplete,
+  isFixtureOfficial,
   normalizeClubStartProbs,
   predictFromModel,
   round1,
@@ -600,7 +601,8 @@ export function reconstructSellingPrice(nowPrice: number, purchasePrice: number)
 }
 
 /**
- * Derives remaining available chips for the current half-season (GW1-19 vs GW20-38).
+ * Derives remaining available chips for the current half-season (GW1-19 vs GW20-38),
+ * enforcing the official FPL rule against back-to-back Free Hits (including GW19 -> GW20).
  */
 export function deriveAvailableChips(
   chipsUsed: Array<{ name?: string; event?: number }>,
@@ -616,8 +618,36 @@ export function deriveAvailableChips(
       })
       .map((c) => String(c?.name ?? '')),
   );
+  const usedFreeHitPrevGW = chipsUsed.some(
+    (c) => String(c?.name ?? '') === 'freehit' && Number(c?.event ?? 0) === nextGW - 1,
+  );
   const allChips: FplChipName[] = ['wildcard', 'freehit', 'bboost', 'tcaptain'];
-  return allChips.filter((c) => !usedInCurrentHalf.has(c));
+  return allChips.filter((c) => !usedInCurrentHalf.has(c) && !(c === 'freehit' && usedFreeHitPrevGW));
+}
+
+/**
+ * Opt-in immutable pre-deadline snapshot writer for future live GWs.
+ * Never overwrites an existing snapshot for the same GW.
+ */
+export function savePreDeadlineSnapshot(
+  bootstrap: any,
+  fixtures: any[],
+  targetGW: number,
+  snapshotDir = path.resolve(process.cwd(), '.cache', 'snapshots'),
+): string | null {
+  try {
+    fs.mkdirSync(snapshotDir, { recursive: true });
+    const filePath = path.join(snapshotDir, `gw${targetGW}-predeadline.json`);
+    if (fs.existsSync(filePath)) return filePath;
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ capturedAt: new Date().toISOString(), targetGW, bootstrap, fixtures }),
+      'utf8',
+    );
+    return filePath;
+  } catch {
+    return null;
+  }
 }
 
 function formatSetPieceRoles(el: any): { roles: string[]; primary: string | null } {
@@ -697,8 +727,12 @@ export async function getDashboardPayload(
     }
   }
 
-  // Run honest leak-free walk-forward backtest on all completed GW data (v5 pure physics primary)
-  const evalLatestGW = bundle.isLiveGWInProgress ? bundle.completedGW : bundle.latestGW;
+  // Gate walk-forward training/calibration on officially finished GWs (post Opta BPS/DefCon lock) when available
+  const officialEvents = (bootstrap.events ?? []).filter((e: any) => Boolean(e.finished)).map((e: any) => Number(e.id));
+  const officialCompletedGW = officialEvents.length > 0 ? Math.max(...officialEvents) : bundle.completedGW;
+  const evalLatestGW = bundle.isLiveGWInProgress
+    ? Math.min(bundle.completedGW, officialCompletedGW)
+    : Math.max(officialCompletedGW, bundle.completedGW);
   const wf = runWalkForwardBacktest({
     allMatches,
     fixtures: fixtureRecords,
@@ -712,7 +746,7 @@ export async function getDashboardPayload(
     priorSeasonTeamStrengths: priorSeasonTeamStrengthsByTeamId,
   });
 
-  // Compute current pre-nextGW team strengths with prior-season carryover & 65% xG/xGC blend (100% parity with walk-forward)
+  // Compute current pre-nextGW team strengths with prior-season carryover & 65% xG/xGC blend (official-finality gated)
   const liveStrengths = computeTeamStrengthsPreDeadline(
     fixtureRecords,
     bundle.nextGW,
@@ -721,6 +755,7 @@ export async function getDashboardPayload(
     priorSeasonTeamStrengthsByTeamId,
     allMatches,
     0.65,
+    fixtureRecords.some((f) => isFixtureOfficial(f)),
   );
 
   // Build real Premier League team standings from actual finished fixtures + player xG/xGC totals
