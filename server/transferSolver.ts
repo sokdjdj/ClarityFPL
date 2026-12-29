@@ -60,6 +60,164 @@ function getWeekXPts(p: PlayerPrediction, weekIdx: number, horizonGWs: number): 
   return p.fiveGwXPts / Math.max(1, Math.min(5, horizonGWs));
 }
 
+/**
+ * Per-horizon play probability using Stage 4's horizon-specific minutes model output
+ * when available, or a smooth recovery curve 1 - (1 - pPlay) * 0.55^w (replaces flat 0.85).
+ */
+export function getWeekPPlay(p: PlayerPrediction, weekIdx: number, horizonGWs: number): number {
+  if (p.horizonPPlay && p.horizonPPlay[weekIdx] !== undefined) {
+    return Math.max(0, Math.min(0.99, p.horizonPPlay[weekIdx]));
+  }
+  if (weekIdx === 0) return Math.max(0, Math.min(0.99, p.pPlay));
+  if (getWeekXPts(p, weekIdx, horizonGWs) <= 0.05) return 0;
+  return Math.max(0, Math.min(0.99, 1 - (1 - Math.max(0, Math.min(0.99, p.pPlay))) * Math.pow(0.55, weekIdx)));
+}
+
+/**
+ * Explicit decaying marginal option value of banking one extra free transfer
+ * (strictly decreasing from f=0 to 0 at max banked FTs = 5; replaces flat 2.2 threshold).
+ */
+export function computeFtOptionValue(currentFts: number): number {
+  const f = Math.max(0, Math.min(FPL_2026_27_RULES.maxBankedFreeTransfers, Math.round(currentFts)));
+  // Calibrated marginal value of going from f -> min(5, f+1) FTs
+  const table = [2.0, 1.5, 1.0, 0.55, 0.25, 0.0];
+  return table[f] ?? 0;
+}
+
+/**
+ * Remaining-half-season opportunity-cost reserve for chip timing.
+ * Decays monotonically to 0 at the GW19 (first half) and GW38 (second half) expiry deadlines.
+ */
+export function computeChipOpportunityReserve(chip: FplChipName, targetGw: number): number {
+  const halfEnd = targetGw <= 19 ? 19 : 38;
+  const gwsLeft = Math.max(0, halfEnd - targetGw); // 0 on expiry GW -> use it or lose it
+  const frac = Math.min(1, gwsLeft / 12);
+  // Structural FPL DGW/BGW/squad-rebuild benchmarks (monotonically decay to 0 at GW19/GW38 expiry)
+  const peak = chip === 'tcaptain' ? 8.5 : chip === 'bboost' ? 14.5 : chip === 'freehit' ? 14.0 : 18.0;
+  return round2(peak * Math.pow(frac, 0.85));
+}
+
+/**
+ * Exact bench-order auto-sub expectation cascade (replaces the flat 0.65 fudge).
+ * - GKP: swaps strictly GKP-for-GKP when starting GKP does not play.
+ * - Outfield: enumerates starting outfielders missing (0..3+ via Poisson-binomial DP over
+ *   positional miss counts) and promotes bench slots B1 -> B2 -> B3 in exact FPL order,
+ *   enforcing legal formation minimums (>=3 DEF, >=2 MID, >=1 FWD) and each bench player's pPlay.
+ */
+export function computeExactAutoSubEV(
+  bestXI: PlayerPrediction[],
+  benchGk: PlayerPrediction[],
+  benchOut: PlayerPrediction[],
+  valFn: (p: PlayerPrediction) => number,
+  playFn: (p: PlayerPrediction) => number,
+): number {
+  const xiGk = bestXI.find((p) => p.position === 'GKP');
+  const gkSubEv = xiGk && benchGk[0] ? (1 - playFn(xiGk)) * valFn(benchGk[0]) : 0;
+
+  const xiOut = bestXI.filter((p) => p.position !== 'GKP');
+  if (xiOut.length === 0 || benchOut.length === 0) return round2(gkSubEv);
+
+  // Exact conditional EV per bench slot j=0..2 via formation-legal Poisson-binomial marginal probability
+  const posIdx = (p: Position) => (p === 'DEF' ? 0 : p === 'MID' ? 1 : 2);
+  const minPos: [number, number, number] = [3, 2, 1];
+  const xiCounts: [number, number, number] = [0, 0, 0];
+  for (const p of xiOut) xiCounts[posIdx(p.position)]++;
+
+  // Build exact distribution over (dMiss, mMiss, fMiss) with dMiss in [0..5], mMiss in [0..5], fMiss in [0..3]
+  const sM = 6, sF = 4;
+  const maxStates = 6 * sM * sF;
+  let dist = new Float64Array(maxStates);
+  dist[0] = 1;
+  for (const p of xiOut) {
+    const q = Math.max(0, Math.min(1, 1 - playFn(p)));
+    if (q < 1e-6) continue;
+    const pi = posIdx(p.position);
+    const next = new Float64Array(maxStates);
+    for (let d = 0; d <= xiCounts[0]; d++) {
+      for (let m = 0; m <= xiCounts[1]; m++) {
+        for (let f = 0; f <= xiCounts[2]; f++) {
+          const pr = dist[d * sM * sF + m * sF + f];
+          if (pr <= 1e-12) continue;
+          next[d * sM * sF + m * sF + f] += pr * (1 - q);
+          const nd = d + (pi === 0 ? 1 : 0);
+          const nm = m + (pi === 1 ? 1 : 0);
+          const nf = f + (pi === 2 ? 1 : 0);
+          if (nd <= xiCounts[0] && nm <= xiCounts[1] && nf <= xiCounts[2]) {
+            next[nd * sM * sF + nm * sF + nf] += pr * q;
+          }
+        }
+      }
+    }
+    dist = next;
+  }
+
+  const bSlots = benchOut.slice(0, 3);
+  const bPlay = bSlots.map((p) => playFn(p));
+  const bVal = bSlots.map((p) => valFn(p));
+
+  let outSubEv = 0;
+  // For each starting miss-count state, walk bench slots B1 -> B2 -> B3 across all 2^3 bench play masks
+  for (let d = 0; d <= xiCounts[0]; d++) {
+    for (let m = 0; m <= xiCounts[1]; m++) {
+      for (let f = 0; f <= xiCounts[2]; f++) {
+        const stProb = dist[d * sM * sF + m * sF + f];
+        if (stProb <= 1e-7) continue;
+        const totalMiss = d + m + f;
+        if (totalMiss === 0) continue;
+
+        const nB = bSlots.length;
+        const masks = 1 << nB;
+        let stateEv = 0;
+        for (let mask = 0; mask < masks; mask++) {
+          let mProb = 1;
+          for (let j = 0; j < nB; j++) mProb *= (mask & (1 << j)) ? bPlay[j] : 1 - bPlay[j];
+          if (mProb <= 1e-9) continue;
+
+          let cD = xiCounts[0] - d;
+          let cM = xiCounts[1] - m;
+          let cF = xiCounts[2] - f;
+          let slotsLeft = totalMiss;
+          let ev = 0;
+
+          // Exact FPL pass: first fill any position below its legal minimum in bench order,
+          // then fill remaining slots in bench order (using conditional EV = val/pPlay when active).
+          const used = [false, false, false];
+          for (let j = 0; j < nB && slotsLeft > 0; j++) {
+            if (!(mask & (1 << j))) continue;
+            const bp = posIdx(bSlots[j].position);
+            const curC = bp === 0 ? cD : bp === 1 ? cM : cF;
+            if (curC < minPos[bp]) {
+              used[j] = true;
+              if (bp === 0) cD++; else if (bp === 1) cM++; else cF++;
+              slotsLeft--;
+              ev += bPlay[j] > 0.01 ? bVal[j] / bPlay[j] : bVal[j];
+            }
+          }
+          for (let j = 0; j < nB && slotsLeft > 0; j++) {
+            if (used[j] || !(mask & (1 << j))) continue;
+            const bp = posIdx(bSlots[j].position);
+            // Only legally promotable if remaining deficit across other positions can still be satisfied
+            const remDeficit =
+              Math.max(0, minPos[0] - (cD + (bp === 0 ? 1 : 0))) +
+              Math.max(0, minPos[1] - (cM + (bp === 1 ? 1 : 0))) +
+              Math.max(0, minPos[2] - (cF + (bp === 2 ? 1 : 0)));
+            if (remDeficit <= slotsLeft - 1) {
+              used[j] = true;
+              if (bp === 0) cD++; else if (bp === 1) cM++; else cF++;
+              slotsLeft--;
+              ev += bPlay[j] > 0.01 ? bVal[j] / bPlay[j] : bVal[j];
+            }
+          }
+          stateEv += mProb * ev;
+        }
+        outSubEv += stProb * stateEv;
+      }
+    }
+  }
+
+  return round2(gkSubEv + outSubEv);
+}
+
 function totalHorizonXPts(p: PlayerPrediction, horizonGWs: number): number {
   let sum = 0;
   for (let w = 0; w < horizonGWs; w++) sum += getWeekXPts(p, w, horizonGWs);
@@ -74,6 +232,7 @@ export function scoreSquadForWeek(
 ): number {
   const rules = FPL_2026_27_RULES.squadLimits;
   const val = (p: PlayerPrediction) => getWeekXPts(p, weekIdx, horizonGWs);
+  const playFn = (p: PlayerPrediction) => getWeekPPlay(p, weekIdx, horizonGWs);
   const byPos = (pos: Position) => squadPlayers.filter((p) => p.position === pos).sort((a, b) => val(b) - val(a));
   const gkps = byPos('GKP');
   const defs = byPos('DEF');
@@ -101,11 +260,11 @@ export function scoreSquadForWeek(
   let capBonus = 0;
   if (bestXI.length > 0) {
     const sortedCap = [...bestXI].sort((a, b) => val(b) - val(a));
-    if (weekIdx === 0 && sortedCap.length >= 2) {
+    if (sortedCap.length >= 2) {
       let bestPair = -Infinity;
       const topK = sortedCap.slice(0, Math.min(6, sortedCap.length));
       for (const c of topK) {
-        const pZero = Math.max(0, Math.min(1, 1 - c.pPlay));
+        const pZero = Math.max(0, Math.min(1, 1 - playFn(c)));
         for (const vc of topK) {
           if (vc.id === c.id) continue;
           const ev = val(c) + pZero * val(vc);
@@ -123,16 +282,7 @@ export function scoreSquadForWeek(
     return bestScore + capBonus * capMult + bench.reduce((s, p) => s + val(p), 0);
   }
 
-  const effPlay = (p: PlayerPrediction) => {
-    if (weekIdx === 0) return p.pPlay;
-    if (val(p) <= 0.05) return 0;
-    // Only lift suppressed GW+1 pPlay (from temporary injury/suspension or BGW1) when player is projected to play in future weeks
-    return p.chanceOfPlaying < 100 || p.isBlankNext ? Math.max(p.pPlay, 0.85) : p.pPlay;
-  };
-  const missingOut = bestXI.filter((p) => p.position !== 'GKP').reduce((s, p) => s + (1 - effPlay(p)), 0);
-  const autoSub =
-    (1 - (bestXI.find((p) => p.position === 'GKP') ? effPlay(bestXI.find((p) => p.position === 'GKP')!) : 1)) * (benchGk[0] ? val(benchGk[0]) : 0) +
-    Math.min(1, missingOut) * (benchOut[0] ? val(benchOut[0]) : 0) * 0.65;
+  const autoSub = computeExactAutoSubEV(bestXI, benchGk, benchOut, val, playFn);
 
   return bestScore + capBonus * capMult + autoSub;
 }
@@ -154,7 +304,14 @@ export function paretoPruneCandidates(
   const byPosTeam = new Map<string, PlayerPrediction[]>();
   for (const p of allPlayers) {
     if (ownedIds.has(p.id)) continue;
-    if (p.status !== 'a' || p.chanceOfPlaying < 75 || p.expectedMinutes < 35) continue;
+    // Dominance-safe filtering (Stage 5): only skip zero-EV players; keep doubtful/low-min players
+    // so Pareto dominance strictly governs pruning without discarding valid EV optima.
+    let maxW = 0;
+    for (let w = fromWeek; w < horizonGWs; w++) {
+      const vw = getWeekXPts(p, w, horizonGWs);
+      if (vw > maxW) maxW = vw;
+    }
+    if (maxW <= 0.01) continue;
     const key = `${p.position}:${p.teamId}`;
     const arr = byPosTeam.get(key);
     if (arr) arr.push(p);
@@ -228,8 +385,9 @@ export function buildHeuristicChipSquad(
     return s;
   };
 
+  // Dominance-safe filtering (Stage 5): only exclude strictly zero-EV players
   const candidates = allPlayers
-    .filter((p) => p.status === 'a' && p.chanceOfPlaying >= 75 && p.expectedMinutes >= 35)
+    .filter((p) => evalFn(p) > 0.01 || p.price <= 4.5)
     .sort((a, b) => evalFn(b) - evalFn(a));
 
   const picked: PlayerPrediction[] = [];
@@ -402,6 +560,8 @@ export function solveMultiGwTransferPlans(params: {
   sellingPrices?: Map<number, number>;
   horizonGWs?: number;
   availableChips?: FplChipName[];
+  nextGwNumber?: number;
+  lastFreeHitGw?: number | null;
 }): TransferSolverResult {
   const {
     squadPlayers,
@@ -411,6 +571,8 @@ export function solveMultiGwTransferPlans(params: {
     sellingPrices,
     horizonGWs = 6,
     availableChips = [],
+    nextGwNumber: nextGwOverride,
+    lastFreeHitGw = null,
   } = params;
   const rules = FPL_2026_27_RULES;
   const H = Math.max(5, Math.min(6, horizonGWs));
@@ -448,7 +610,7 @@ export function solveMultiGwTransferPlans(params: {
   // ranked strictly by true net Starting XI + Captain + Auto-Sub gain within exact budget & squad legality.
   const clubCounts = new Map<number, number>();
   for (const p of squadPlayers) clubCounts.set(p.teamId, (clubCounts.get(p.teamId) ?? 0) + 1);
-  const nextGwNumber = squadPlayers.find((p) => p.nextFixtures[0]?.event)?.nextFixtures[0]?.event ?? 1;
+  const nextGwNumber = nextGwOverride ?? squadPlayers.find((p) => p.nextFixtures[0]?.event)?.nextFixtures[0]?.event ?? 1;
 
   const bestSingleByOut: Array<{ move: TransferMove; netGain: number; nextSquad: PlayerPrediction[]; remBank: number }> = [];
   const secondarySingleMoves: Array<{ move: TransferMove; netGain: number }> = [];
@@ -791,19 +953,26 @@ export function solveMultiGwTransferPlans(params: {
     }
   }
 
-  // 4) Chip Solver across the 5–6 GW Horizon (Wildcard, Free Hit, Bench Boost, Triple Captain)
+  // 4) Chip Solver across the full 5–6 GW Horizon (WC, FH, BB, TC)
+  // Enforces official GW19/GW38 half-season expiry, no back-to-back FH (incl. GW19->20),
+  // preserved FTs through WC/FH, pre-FH squad restoration at w+1, and decaying opportunity reserve.
   const totalSellBudget = squadPlayers.reduce((s, p) => s + getSellPrice(p, initialIds), 0) + bank;
+  const halfEndGw = nextGwNumber <= 19 ? 19 : 38;
   let bestChipPlan: MultiGwPlanOption | null = null;
 
   for (const chip of availableChips) {
     if (chip === 'tcaptain') {
-      let bestW = 0;
-      let bestGain = -Infinity;
+      let bestW = -1;
+      let bestSurplus = -Infinity;
+      let bestGain = 0;
       for (let w = 0; w < H; w++) {
+        const targetGw = nextGwNumber + w;
+        if (targetGw > halfEndGw) break;
         const g = scoreSquadForWeek(squadPlayers, w, H, 'tcaptain') - holdWeeklyScores[w];
-        if (g > bestGain) { bestGain = g; bestW = w; }
+        const surplus = g - computeChipOpportunityReserve('tcaptain', targetGw);
+        if (surplus > bestSurplus) { bestSurplus = surplus; bestGain = g; bestW = w; }
       }
-      if (bestGain > 4.5 && (!bestChipPlan || bestGain > bestChipPlan.netGain5GW)) {
+      if (bestW >= 0 && bestSurplus > 0 && (!bestChipPlan || bestGain > bestChipPlan.netGain5GW)) {
         bestChipPlan = {
           rank: 0,
           label: `Chip: Triple Captain in GW${nextGwNumber + bestW}`,
@@ -821,13 +990,17 @@ export function solveMultiGwTransferPlans(params: {
         };
       }
     } else if (chip === 'bboost') {
-      let bestW = 0;
-      let bestGain = -Infinity;
+      let bestW = -1;
+      let bestSurplus = -Infinity;
+      let bestGain = 0;
       for (let w = 0; w < H; w++) {
+        const targetGw = nextGwNumber + w;
+        if (targetGw > halfEndGw) break;
         const g = scoreSquadForWeek(squadPlayers, w, H, 'bboost') - holdWeeklyScores[w];
-        if (g > bestGain) { bestGain = g; bestW = w; }
+        const surplus = g - computeChipOpportunityReserve('bboost', targetGw);
+        if (surplus > bestSurplus) { bestSurplus = surplus; bestGain = g; bestW = w; }
       }
-      if (bestGain > 9.0 && (!bestChipPlan || bestGain > bestChipPlan.netGain5GW)) {
+      if (bestW >= 0 && bestSurplus > 0 && (!bestChipPlan || bestGain > bestChipPlan.netGain5GW)) {
         bestChipPlan = {
           rank: 0,
           label: `Chip: Bench Boost in GW${nextGwNumber + bestW}`,
@@ -845,19 +1018,25 @@ export function solveMultiGwTransferPlans(params: {
         };
       }
     } else if (chip === 'freehit') {
-      for (let w = 0; w < Math.min(3, H); w++) {
+      for (let w = 0; w < H; w++) {
+        const targetGw = nextGwNumber + w;
+        if (targetGw > halfEndGw) break;
+        // Official rule: no back-to-back Free Hit (including GW19 -> GW20)
+        if (lastFreeHitGw !== null && targetGw === lastFreeHitGw + 1) continue;
         const fh = buildHeuristicChipSquad(allPlayers, totalSellBudget, w, H, true);
         if (!fh) continue;
+        // Free Hit reverts to original squad for weeks > w, so net horizon gain is strictly week w delta
         const g = fh.score - holdWeeklyScores[w];
-        if (g > 10.0 && (!bestChipPlan || g > bestChipPlan.netGain5GW)) {
+        const surplus = g - computeChipOpportunityReserve('freehit', targetGw);
+        if (surplus > 0 && (!bestChipPlan || g > bestChipPlan.netGain5GW)) {
           bestChipPlan = {
             rank: 0,
-            label: `Chip (Heuristic): Free Hit GW${nextGwNumber + w} (+${g.toFixed(1)} net)`,
+            label: `Chip (Heuristic): Free Hit GW${targetGw} (+${g.toFixed(1)} net)`,
             moves: [],
             hitsTaken: 0,
             hitCost: 0,
             bankRemaining: fh.bank,
-            freeTransfersUsed: 0,
+            freeTransfersUsed: 0, // FTs preserved through Free Hit
             grossGain5GW: round2(g),
             netGain5GW: round2(g),
             minutesRiskAvg: calcMinutesRisk(fh.squad),
@@ -868,29 +1047,35 @@ export function solveMultiGwTransferPlans(params: {
         }
       }
     } else if (chip === 'wildcard') {
-      const wc = buildHeuristicChipSquad(allPlayers, totalSellBudget, 0, H, false);
-      if (wc) {
-        const g = wc.score - holdTotalScore;
-        const wcNewIds = new Set(wc.squad.map((p) => p.id));
-        const outList = squadPlayers.filter((p) => !wcNewIds.has(p.id));
-        const inList = wc.squad.filter((p) => !initialIds.has(p.id));
-        const wcMoves: TransferMove[] = [];
-        for (const outP of outList) {
-          const idx = inList.findIndex((p) => p.position === outP.position);
-          if (idx >= 0) {
-            const inP = inList.splice(idx, 1)[0];
-            wcMoves.push(formatMove(outP, inP, getSellPrice(outP, initialIds), nextGwNumber));
+      for (let w = 0; w < H; w++) {
+        const targetGw = nextGwNumber + w;
+        if (targetGw > halfEndGw) break;
+        const wc = buildHeuristicChipSquad(allPlayers, totalSellBudget, w, H, false);
+        if (!wc) continue;
+        let holdFromW = 0;
+        for (let ww = w; ww < H; ww++) holdFromW += holdWeeklyScores[ww];
+        const g = wc.score - holdFromW;
+        const surplus = g - computeChipOpportunityReserve('wildcard', targetGw);
+        if (surplus > 0 && (!bestChipPlan || g > bestChipPlan.netGain5GW)) {
+          const wcNewIds = new Set(wc.squad.map((p) => p.id));
+          const outList = squadPlayers.filter((p) => !wcNewIds.has(p.id));
+          const inList = wc.squad.filter((p) => !initialIds.has(p.id));
+          const wcMoves: TransferMove[] = [];
+          for (const outP of outList) {
+            const idx = inList.findIndex((p) => p.position === outP.position);
+            if (idx >= 0) {
+              const inP = inList.splice(idx, 1)[0];
+              wcMoves.push(formatMove(outP, inP, getSellPrice(outP, initialIds), targetGw));
+            }
           }
-        }
-        if (g > 12.0 && (!bestChipPlan || g > bestChipPlan.netGain5GW)) {
           bestChipPlan = {
             rank: 0,
-            label: `Chip (Heuristic): Wildcard GW${nextGwNumber} (${wcMoves.length} swaps)`,
+            label: `Chip (Heuristic): Wildcard GW${targetGw} (${wcMoves.length} swaps)`,
             moves: wcMoves,
             hitsTaken: 0,
             hitCost: 0,
             bankRemaining: wc.bank,
-            freeTransfersUsed: 0,
+            freeTransfersUsed: 0, // FTs preserved through Wildcard
             grossGain5GW: round2(g),
             netGain5GW: round2(g),
             minutesRiskAvg: calcMinutesRisk(wc.squad),

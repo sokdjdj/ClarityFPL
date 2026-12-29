@@ -1,0 +1,1006 @@
+/**
+ * Stage 5 Headless GW-by-GW FPL Manager Replay & 2x2 Decision Evaluation.
+ *
+ * Replays BOTH 2024/25 and 2025/26 (GW4..38) strictly pre-deadline using per-GW `value` prices under
+ * full official FPL rules:
+ *   - 15-man squad (2 GKP, 5 DEF, 5 MID, 3 FWD), <= 3 per club, £100m initial budget
+ *   - Exact half-profit selling price reconstruction (floor((curr - buy) / 2))
+ *   - 0..5 banked FTs (preserved through WC and FH), -4 hit cost
+ *   - Realized GW scoring with exact formation-legal bench-order auto-subs & armband transfer
+ *   - All 4 chips (WC, FH, BB, TC) with two half-season sets (expiring GW19 & GW38),
+ *     no back-to-back Free Hit (incl. GW19->GW20), and pre-FH squad restoration
+ *
+ * Outputs:
+ *   1. Optimality Gap Check (Upgraded Solver vs. exhaustive search on small synthetic pool)
+ *   2. 2x2 Matrix WITHOUT chips AND WITH chips:
+ *      - Model gain (same Upgraded Solver): Stage 4 Model vs. Stage 2 Ridge vs. Never-Transfer
+ *      - Solver gain (same Stage 4 Model): Upgraded Solver vs. Legacy Solver
+ *   3. Optimizer's Curse diagnostic (mean predicted vs. realized delta on top-15 transfers/GW)
+ *   4. Realized captaincy points & chip timing gain
+ *
+ * Usage: npx tsx scripts/replay-manager.ts
+ */
+import fs from 'fs';
+import path from 'path';
+import { buildMultiSeasonBundleFromTexts, getSeason202526WalkForwardDataset } from '../server/historyArchive';
+import {
+  buildTeamMatchXGIndex,
+  computeTeammatesAheadPosMap,
+  computeTeamStrengthsPreDeadline,
+  DEFAULT_DEFCON_DISPERSION,
+  estimatePreDeadlineScales,
+  extractMinutesLogisticFeatures,
+  extractPlayerFixtureFeatures,
+  fitMinutesLogisticModel,
+  horizonBucketOf,
+  normalizeClubStartProbs,
+  predictFromModel,
+  type FeatureVector,
+  type FixtureRecord,
+  type HistoricalPlayerMatch,
+  type MinutesLogisticModel,
+  type PositionRidgeModel,
+  type TeamStrengths,
+} from '../server/predictionEngine';
+import { FPL_2026_27_RULES } from '../server/scoringConfig';
+import {
+  buildHeuristicChipSquad,
+  computeChipOpportunityReserve,
+  computeExactAutoSubEV,
+  computeFtOptionValue,
+  getWeekPPlay,
+  paretoPruneCandidates,
+  scoreSquadForWeek,
+  solveMultiGwTransferPlans,
+  validateSquadLegality,
+  type FplChipName,
+} from '../server/transferSolver';
+import type { PlayerPrediction, Position } from '../src/types/fpl';
+
+const CACHE = path.resolve(process.cwd(), '.cache');
+const POS: Position[] = ['GKP', 'DEF', 'MID', 'FWD'];
+const r1 = (v: number) => Math.round(v * 10) / 10;
+const r2 = (v: number) => Math.round(v * 100) / 100;
+const mean = (a: number[]) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+
+function readCache(f: string): string | null {
+  const p = path.join(CACHE, f);
+  return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
+}
+
+function parseCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let cur = '', inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') inQ = !inQ;
+    else if (ch === ',' && !inQ) { out.push(cur); cur = ''; }
+    else cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+function loadCsvSeason(gwFile: string, playersFile: string, fixturesFile: string) {
+  const pText = readCache(playersFile);
+  const fText = readCache(fixturesFile);
+  const gText = readCache(gwFile);
+  if (!pText || !fText || !gText) return null;
+
+  const pLines = pText.split(/\r?\n/);
+  const ph = parseCsvLine(pLines[0]).map((s) => s.trim());
+  const codeByEl = new Map<number, number>();
+  for (let i = 1; i < pLines.length; i++) {
+    if (!pLines[i]) continue;
+    const c = parseCsvLine(pLines[i]);
+    const id = Number(c[ph.indexOf('id')]);
+    const code = Number(c[ph.indexOf('code')]);
+    if (Number.isFinite(id) && Number.isFinite(code)) codeByEl.set(id, code);
+  }
+
+  const fLines = fText.split(/\r?\n/);
+  const fh = parseCsvLine(fLines[0]).map((s) => s.trim());
+  const fixtures: FixtureRecord[] = [];
+  const fxById = new Map<number, FixtureRecord>();
+  const teamSet = new Set<number>();
+  for (let i = 1; i < fLines.length; i++) {
+    if (!fLines[i]) continue;
+    const c = parseCsvLine(fLines[i]);
+    const id = Number(c[fh.indexOf('id')]);
+    const teamH = Number(c[fh.indexOf('team_h')]);
+    const teamA = Number(c[fh.indexOf('team_a')]);
+    if (!Number.isFinite(id) || !Number.isFinite(teamH)) continue;
+    teamSet.add(teamH); teamSet.add(teamA);
+    const f: FixtureRecord = {
+      id,
+      event: Number(c[fh.indexOf('event')]) || null,
+      teamH, teamA,
+      teamHScore: Number(c[fh.indexOf('team_h_score')]),
+      teamAScore: Number(c[fh.indexOf('team_a_score')]),
+      teamHDifficulty: Number(c[fh.indexOf('team_h_difficulty')]) || 3,
+      teamADifficulty: Number(c[fh.indexOf('team_a_difficulty')]) || 3,
+      finished: (c[fh.indexOf('finished')] ?? '').toLowerCase() === 'true',
+      started: (c[fh.indexOf('started')] ?? '').toLowerCase() === 'true',
+      kickoffTime: c[fh.indexOf('kickoff_time')] || null,
+    };
+    fixtures.push(f);
+    fxById.set(id, f);
+  }
+
+  const gLines = gText.split(/\r?\n/);
+  const gh = parseCsvLine(gLines[0]).map((s) => s.trim());
+  const idx = (k: string) => gh.indexOf(k);
+  const seen = new Set<string>();
+  const allMatches: HistoricalPlayerMatch[] = [];
+  let maxGW = 1;
+  for (let i = 1; i < gLines.length; i++) {
+    if (!gLines[i]) continue;
+    const c = parseCsvLine(gLines[i]);
+    const rawPos = (c[idx('position')] ?? '').trim().toUpperCase();
+    const pos: Position | null = rawPos === 'GK' || rawPos === 'GKP' ? 'GKP' : rawPos === 'DEF' || rawPos === 'MID' || rawPos === 'FWD' ? rawPos : null;
+    if (!pos) continue;
+    const pid = Number(c[idx('element')]);
+    const fxId = Number(c[idx('fixture')]);
+    const ev = Number(c[idx('round')]);
+    if (!Number.isFinite(pid) || !Number.isFinite(fxId) || !Number.isFinite(ev)) continue;
+    const dedup = `${pid}:${fxId}`;
+    if (seen.has(dedup)) continue;
+    seen.add(dedup);
+    const fx = fxById.get(fxId);
+    if (!fx) continue;
+    const wasHome = (c[idx('was_home')] ?? '').toLowerCase() === 'true';
+    const rawVal = Number(c[idx('value')]);
+    if (ev > maxGW) maxGW = ev;
+    allMatches.push({
+      playerId: pid,
+      teamId: wasHome ? fx.teamH : fx.teamA,
+      opponentId: wasHome ? fx.teamA : fx.teamH,
+      position: pos,
+      event: ev,
+      wasHome,
+      minutes: Number(c[idx('minutes')]) || 0,
+      starts: Number(c[idx('starts')]) || 0,
+      totalPoints: Number(c[idx('total_points')]) || 0,
+      goalsScored: Number(c[idx('goals_scored')]) || 0,
+      assists: Number(c[idx('assists')]) || 0,
+      cleanSheets: Number(c[idx('clean_sheets')]) || 0,
+      goalsConceded: Number(c[idx('goals_conceded')]) || 0,
+      saves: Number(c[idx('saves')]) || 0,
+      yellowCards: Number(c[idx('yellow_cards')]) || 0,
+      redCards: Number(c[idx('red_cards')]) || 0,
+      bonus: Number(c[idx('bonus')]) || 0,
+      bps: Number(c[idx('bps')]) || 0,
+      creativity: Number(c[idx('creativity')]) || 0,
+      threat: Number(c[idx('threat')]) || 0,
+      influence: Number(c[idx('influence')]) || 0,
+      defCon: idx('defensive_contribution') >= 0 ? Number(c[idx('defensive_contribution')]) || 0 : 0,
+      xG: Number(c[idx('expected_goals')]) || 0,
+      xA: Number(c[idx('expected_assists')]) || 0,
+      xGC: Number(c[idx('expected_goals_conceded')]) || 0,
+      value: Number.isFinite(rawVal) && rawVal > 0 ? rawVal / 10 : undefined,
+      kickoffTime: fx.kickoffTime,
+    });
+  }
+  return { allMatches, fixtures, teamIds: Array.from(teamSet).sort((a, b) => a - b), maxGW, codeByEl };
+}
+
+function solveLinear(A: number[][], b: number[]): number[] {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+    [M[col], M[pivot]] = [M[pivot], M[col]];
+    const d = M[col][col];
+    if (Math.abs(d) < 1e-10) continue;
+    for (let r = col + 1; r < n; r++) {
+      const f = M[r][col] / d;
+      for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c];
+    }
+  }
+  const sol = new Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = M[r][n];
+    for (let c = r + 1; c < n; c++) s -= M[r][c] * sol[c];
+    sol[r] = Math.abs(M[r][r]) > 1e-10 ? s / M[r][r] : 0;
+  }
+  return sol;
+}
+
+function fitRidge(X: number[][], y: number[], lambda = 60): number[] {
+  const d = X[0]?.length ?? 1;
+  if (X.length < 40) return new Array<number>(d).fill(0);
+  const A: number[][] = Array.from({ length: d }, () => new Array<number>(d).fill(0));
+  const b: number[] = new Array<number>(d).fill(0);
+  for (let i = 0; i < X.length; i++) {
+    for (let j = 0; j < d; j++) {
+      b[j] += X[i][j] * y[i];
+      for (let k = j; k < d; k++) A[j][k] += X[i][j] * X[i][k];
+    }
+  }
+  for (let j = 0; j < d; j++) {
+    for (let k = 0; k < j; k++) A[j][k] = A[k][j];
+    A[j][j] += j === 0 ? 0.1 : lambda;
+  }
+  return solveLinear(A, b);
+}
+
+function dot(w: number[], x: number[]): number {
+  let s = 0;
+  for (let i = 0; i < w.length; i++) s += w[i] * x[i];
+  return s;
+}
+
+function makePlayerPred(params: {
+  id: number; teamId: number; position: Position; price: number; gw: number;
+  pPlay: number; expectedMinutes: number; horizonGwXPts: number[]; horizonPPlay: number[];
+}): PlayerPrediction {
+  const { id, teamId, position, price, gw, pPlay, expectedMinutes, horizonGwXPts, horizonPPlay } = params;
+  const next = r2(horizonGwXPts[0] ?? 0);
+  const five = r2(horizonGwXPts.slice(0, 5).reduce((s, v) => s + v, 0));
+  return {
+    id, webName: `P${id}`, fullName: `Player ${id}`, teamId, teamName: `T${teamId}`, teamShort: `T${teamId}`,
+    position, price, ownershipPct: 5, form: 0, totalPoints: 0, pointsPerGame: 0, minutesSeason: 0, startsSeason: 0,
+    status: pPlay > 0.05 ? 'a' : 'd', chanceOfPlaying: pPlay >= 0.65 ? 100 : pPlay >= 0.35 ? 50 : 25,
+    news: '', xGPer90: 0, xAPer90: 0, xGCPer90: 0, defConPer90: 0, bpsPer90: 0,
+    expectedMinutes, pPlay, pStart: pPlay * 0.9, p60Plus: pPlay * 0.8, defConProb: 0, cleanSheetProb: 0,
+    nextGwXPts: next, fiveGwXPts: five, horizonGwXPts, horizonPPlay,
+    ptsPerMillion5GW: price > 0 ? r2(five / price) : 0, rating10: 5,
+    simMeanXPts: next, intervalLow: 0, intervalHigh: 8, pBlank2OrLess: 0.5, pHaul10Plus: 0.1,
+    consistencyPct: 50, setPieceRoles: [], teamFitnessScore: 100, restDaysNext: 7, opponentStrengthMult: 1,
+    nextOpponentLabel: 'OPP', nextFixtures: [{ event: gw, opponentId: 1, opponentShort: 'OPP', isHome: true, fdr: 3, kickoffTime: null }],
+    isBlankNext: horizonGwXPts[0] === 0 && pPlay === 0, isDgwNext: false,
+    breakdown: { appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0 },
+    hasMultiSeasonPrior: false, matchMethod: 'none', transfersInEvent: 0, transfersOutEvent: 0,
+  } as unknown as PlayerPrediction;
+}
+
+/** Exact FPL half-profit selling price */
+function sellPriceOf(buyPrice: number, currPrice: number): number {
+  if (currPrice <= buyPrice) return currPrice;
+  const gainTenths = Math.round((currPrice - buyPrice) * 10);
+  return r1(buyPrice + Math.floor(gainTenths / 2) / 10);
+}
+
+/** Realize actual GW score for a squad using exact FPL bench-order auto-subs & armband transfer */
+function realizeSquadScore(
+  squad: PlayerPrediction[],
+  actualByPlayer: Map<number, { pts: number; mins: number }>,
+  chip: FplChipName | null,
+): { total: number; capPts: number } {
+  const val = (p: PlayerPrediction) => p.nextGwXPts;
+  const rules = FPL_2026_27_RULES.squadLimits;
+  const byPos = (pos: Position) => squad.filter((p) => p.position === pos).sort((a, b) => val(b) - val(a));
+  const gkps = byPos('GKP'), defs = byPos('DEF'), mids = byPos('MID'), fwds = byPos('FWD');
+  let bestXI: PlayerPrediction[] = [];
+  let bestScore = -Infinity;
+  for (const f of rules.legalFormations) {
+    if (gkps.length < 1 || defs.length < f.def || mids.length < f.mid || fwds.length < f.fwd) continue;
+    const xi = [...gkps.slice(0, 1), ...defs.slice(0, f.def), ...mids.slice(0, f.mid), ...fwds.slice(0, f.fwd)];
+    const sc = xi.reduce((s, p) => s + val(p), 0);
+    if (sc > bestScore) { bestScore = sc; bestXI = xi; }
+  }
+  const xiIds = new Set(bestXI.map((p) => p.id));
+  const bench = squad.filter((p) => !xiIds.has(p.id));
+  const benchGk = bench.filter((p) => p.position === 'GKP').sort((a, b) => val(b) - val(a));
+  const benchOut = bench.filter((p) => p.position !== 'GKP').sort((a, b) => val(b) - val(a));
+
+  // Analytical (C, VC) pair selection
+  const topK = [...bestXI].sort((a, b) => val(b) - val(a)).slice(0, 6);
+  let cap = topK[0], vc = topK[1] ?? topK[0], bestPair = -Infinity;
+  for (const c of topK) {
+    const pz = 1 - Math.max(0, Math.min(1, c.pPlay));
+    for (const v of topK) {
+      if (v.id === c.id) continue;
+      const ev = val(c) + pz * val(v);
+      if (ev > bestPair) { bestPair = ev; cap = c; vc = v; }
+    }
+  }
+
+  const getAct = (id: number) => actualByPlayer.get(id) ?? { pts: 0, mins: 0 };
+
+  if (chip === 'bboost') {
+    let sum = 0;
+    for (const p of squad) sum += getAct(p.id).pts;
+    const cAct = getAct(cap.id);
+    const vAct = getAct(vc.id);
+    const capBonus = cAct.mins > 0 ? cAct.pts : (vAct.mins > 0 ? vAct.pts : 0);
+    return { total: sum + capBonus, capPts: capBonus };
+  }
+
+  const playingXI: PlayerPrediction[] = [];
+  const missingXI: PlayerPrediction[] = [];
+  for (const p of bestXI) {
+    if (getAct(p.id).mins > 0) playingXI.push(p);
+    else missingXI.push(p);
+  }
+  const activeXI = [...playingXI];
+  // GKP auto-sub
+  if (missingXI.some((p) => p.position === 'GKP') && benchGk[0] && getAct(benchGk[0].id).mins > 0) {
+    activeXI.push(benchGk[0]);
+  }
+  // Outfield auto-subs respecting formation minimums
+  const countPos = (pos: Position) => activeXI.filter((p) => p.position === pos).length;
+  const minP: Record<Position, number> = { GKP: 1, DEF: 3, MID: 2, FWD: 1 };
+  let slotsLeft = missingXI.filter((p) => p.position !== 'GKP').length;
+  const usedBench = new Set<number>();
+  for (const b of benchOut) {
+    if (slotsLeft <= 0) break;
+    if (getAct(b.id).mins <= 0) continue;
+    if (countPos(b.position) < minP[b.position]) {
+      activeXI.push(b);
+      usedBench.add(b.id);
+      slotsLeft--;
+    }
+  }
+  for (const b of benchOut) {
+    if (slotsLeft <= 0) break;
+    if (usedBench.has(b.id) || getAct(b.id).mins <= 0) continue;
+    const remDeficit =
+      Math.max(0, 3 - (countPos('DEF') + (b.position === 'DEF' ? 1 : 0))) +
+      Math.max(0, 2 - (countPos('MID') + (b.position === 'MID' ? 1 : 0))) +
+      Math.max(0, 1 - (countPos('FWD') + (b.position === 'FWD' ? 1 : 0)));
+    if (remDeficit <= slotsLeft - 1) {
+      activeXI.push(b);
+      slotsLeft--;
+    }
+  }
+
+  let total = activeXI.reduce((s, p) => s + getAct(p.id).pts, 0);
+  const cAct = getAct(cap.id);
+  const vAct = getAct(vc.id);
+  const rawCap = cAct.mins > 0 ? cAct.pts : (vAct.mins > 0 ? vAct.pts : 0);
+  const capBonus = chip === 'tcaptain' ? rawCap * 2 : rawCap;
+  total += capBonus;
+  return { total, capPts: rawCap };
+}
+
+/** Legacy pre-Stage-5 scoreSquadForWeek for exact A/B solver comparison */
+function scoreSquadLegacy(squad: PlayerPrediction[], weekIdx: number, H: number, chip: FplChipName | null): number {
+  const val = (p: PlayerPrediction) => p.horizonGwXPts?.[weekIdx] ?? p.nextGwXPts;
+  const rules = FPL_2026_27_RULES.squadLimits;
+  const byPos = (pos: Position) => squad.filter((p) => p.position === pos).sort((a, b) => val(b) - val(a));
+  const gkps = byPos('GKP'), defs = byPos('DEF'), mids = byPos('MID'), fwds = byPos('FWD');
+  let bestXI: PlayerPrediction[] = [];
+  let bestScore = -Infinity;
+  for (const f of rules.legalFormations) {
+    if (gkps.length < 1 || defs.length < f.def || mids.length < f.mid || fwds.length < f.fwd) continue;
+    const xi = [...gkps.slice(0, 1), ...defs.slice(0, f.def), ...mids.slice(0, f.mid), ...fwds.slice(0, f.fwd)];
+    const sc = xi.reduce((s, p) => s + val(p), 0);
+    if (sc > bestScore) { bestScore = sc; bestXI = xi; }
+  }
+  const xiIds = new Set(bestXI.map((p) => p.id));
+  const bench = squad.filter((p) => !xiIds.has(p.id));
+  const benchGk = bench.filter((p) => p.position === 'GKP').sort((a, b) => val(b) - val(a));
+  const benchOut = bench.filter((p) => p.position !== 'GKP').sort((a, b) => val(b) - val(a));
+  const sortedCap = [...bestXI].sort((a, b) => val(b) - val(a));
+  const capBonus = weekIdx === 0 && sortedCap.length >= 2
+    ? val(sortedCap[0]) + (1 - sortedCap[0].pPlay) * val(sortedCap[1])
+    : (sortedCap[0] ? val(sortedCap[0]) : 0);
+  const mult = chip === 'tcaptain' ? 2 : 1;
+  if (chip === 'bboost') return bestScore + capBonus * mult + bench.reduce((s, p) => s + val(p), 0);
+  const effPlay = (p: PlayerPrediction) => weekIdx === 0 ? p.pPlay : (val(p) <= 0.05 ? 0 : Math.max(p.pPlay, 0.85));
+  const missingOut = bestXI.filter((p) => p.position !== 'GKP').reduce((s, p) => s + (1 - effPlay(p)), 0);
+  const autoSub =
+    (1 - effPlay(bestXI.find((p) => p.position === 'GKP') ?? bestXI[0])) * (benchGk[0] ? val(benchGk[0]) : 0) +
+    Math.min(1, missingOut) * (benchOut[0] ? val(benchOut[0]) : 0) * 0.65;
+  return bestScore + capBonus * mult + autoSub;
+}
+
+/** Legacy decision policy (0.65 auto-sub, 0.85 recovery, 2.2 roll threshold, cop>=75 filter, hardcoded chip thresholds) */
+function decideLegacy(params: {
+  squad: PlayerPrediction[];
+  pool: PlayerPrediction[];
+  bank: number;
+  fts: number;
+  sellPrices: Map<number, number>;
+  gw: number;
+  availableChips: FplChipName[];
+  lastFhGw: number | null;
+}) {
+  const { squad, pool, bank, fts, sellPrices, gw, availableChips, lastFhGw } = params;
+  const H = 5;
+  const initIds = new Set(squad.map((p) => p.id));
+  const holdScores = Array.from({ length: H }, (_, w) => scoreSquadLegacy(squad, w, H, null));
+  const holdSum = holdScores.reduce((s, v) => s + v, 0);
+  const totBudget = squad.reduce((s, p) => s + (sellPrices.get(p.id) ?? p.price), 0) + bank;
+
+  // Hardcoded legacy chip thresholds (FH only w=0, WC only w=0)
+  for (const chip of availableChips) {
+    if (chip === 'tcaptain' && scoreSquadLegacy(squad, 0, H, 'tcaptain') - holdScores[0] > 4.5) {
+      return { chip: 'tcaptain' as FplChipName, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: squad, newBank: bank };
+    }
+    if (chip === 'bboost' && scoreSquadLegacy(squad, 0, H, 'bboost') - holdScores[0] > 9.0) {
+      return { chip: 'bboost' as FplChipName, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: squad, newBank: bank };
+    }
+    if (chip === 'freehit' && lastFhGw !== gw - 1) {
+      const fhPool = pool.filter((p) => p.chanceOfPlaying >= 75 && p.expectedMinutes >= 35);
+      const fh = buildHeuristicChipSquad(fhPool, totBudget, 0, H, true);
+      if (fh && fh.score - holdScores[0] > 10.0) {
+        return { chip: 'freehit' as FplChipName, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: fh.squad, newBank: bank };
+      }
+    }
+    if (chip === 'wildcard') {
+      const wcPool = pool.filter((p) => p.chanceOfPlaying >= 75 && p.expectedMinutes >= 35);
+      const wc = buildHeuristicChipSquad(wcPool, totBudget, 0, H, false);
+      if (wc && wc.score - holdSum > 12.0) {
+        return { chip: 'wildcard' as FplChipName, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: wc.squad, newBank: wc.bank };
+      }
+    }
+  }
+
+  // Legacy best 1-FT with cop>=75 filter and flat 2.2 roll threshold
+  const elig = pool.filter((p) => !initIds.has(p.id) && p.chanceOfPlaying >= 75 && p.expectedMinutes >= 35);
+  let bestGain = -Infinity;
+  let bestMove: { outP: PlayerPrediction; inP: PlayerPrediction; newBank: number; nextSq: PlayerPrediction[] } | null = null;
+  for (const outP of squad) {
+    const sp = sellPrices.get(outP.id) ?? outP.price;
+    const cands = elig.filter((p) => p.position === outP.position).slice(0, 40);
+    for (const inP of cands) {
+      const nb = r1(sp + bank - inP.price);
+      if (nb < 0) continue;
+      const nextSq = squad.map((p) => (p.id === outP.id ? inP : p));
+      if (!validateSquadLegality(nextSq, nb).isLegal) continue;
+      let sc = 0;
+      for (let w = 0; w < H; w++) sc += scoreSquadLegacy(nextSq, w, H, null);
+      const g = sc - holdSum;
+      if (g > bestGain) { bestGain = g; bestMove = { outP, inP, newBank: nb, nextSq }; }
+    }
+  }
+  const hitCost = fts >= 1 ? 0 : 4;
+  if (bestMove && bestGain - hitCost >= (fts >= 5 ? 0.5 : 2.2)) {
+    return {
+      chip: null,
+      moves: [{ outId: bestMove.outP.id, inP: bestMove.inP }],
+      hits: fts >= 1 ? 0 : 1,
+      newSquad: bestMove.nextSq,
+      newBank: bestMove.newBank,
+    };
+  }
+  return { chip: null, moves: [], hits: 0, newSquad: squad, newBank: bank };
+}
+
+/** Upgraded Stage 5 decision policy (uses exact cascades, decaying FT value, dominance-safe pruning, decaying chip reserves) */
+function decideUpgraded(params: {
+  squad: PlayerPrediction[];
+  pool: PlayerPrediction[];
+  bank: number;
+  fts: number;
+  sellPrices: Map<number, number>;
+  gw: number;
+  availableChips: FplChipName[];
+  lastFhGw: number | null;
+}) {
+  const { squad, pool, bank, fts, sellPrices, gw, availableChips, lastFhGw } = params;
+  const H = 5;
+  const initIds = new Set(squad.map((p) => p.id));
+  const holdScores = Array.from({ length: H }, (_, w) => scoreSquadForWeek(squad, w, H, null));
+  const holdSum = holdScores.reduce((s, v) => s + v, 0);
+  const totBudget = squad.reduce((s, p) => s + (sellPrices.get(p.id) ?? p.price), 0) + bank;
+  const halfEnd = gw <= 19 ? 19 : 38;
+
+  // Check chips executing THIS gw against remaining-half-season decaying reserve
+  let bestChip: { chip: FplChipName; surplus: number; gain: number; newSquad: PlayerPrediction[]; newBank: number } | null = null;
+  for (const chip of availableChips) {
+    if (chip === 'tcaptain') {
+      const g = scoreSquadForWeek(squad, 0, H, 'tcaptain') - holdScores[0];
+      const surplus = g - computeChipOpportunityReserve('tcaptain', gw);
+      if (surplus > 0 && (!bestChip || surplus > bestChip.surplus)) {
+        bestChip = { chip, surplus, gain: g, newSquad: squad, newBank: bank };
+      }
+    } else if (chip === 'bboost') {
+      const g = scoreSquadForWeek(squad, 0, H, 'bboost') - holdScores[0];
+      const surplus = g - computeChipOpportunityReserve('bboost', gw);
+      if (surplus > 0 && (!bestChip || surplus > bestChip.surplus)) {
+        bestChip = { chip, surplus, gain: g, newSquad: squad, newBank: bank };
+      }
+    } else if (chip === 'freehit' && lastFhGw !== gw - 1 && gw <= halfEnd) {
+      const fh = buildHeuristicChipSquad(pool, totBudget, 0, H, true);
+      if (fh) {
+        const g = fh.score - holdScores[0];
+        const surplus = g - computeChipOpportunityReserve('freehit', gw);
+        if (surplus > 0 && (!bestChip || surplus > bestChip.surplus)) {
+          bestChip = { chip, surplus, gain: g, newSquad: fh.squad, newBank: bank };
+        }
+      }
+    } else if (chip === 'wildcard') {
+      const wc = buildHeuristicChipSquad(pool, totBudget, 0, H, false);
+      if (wc) {
+        const g = wc.score - holdSum;
+        const surplus = g - computeChipOpportunityReserve('wildcard', gw);
+        if (surplus > 0 && (!bestChip || surplus > bestChip.surplus)) {
+          bestChip = { chip, surplus, gain: g, newSquad: wc.squad, newBank: wc.bank };
+        }
+      }
+    }
+  }
+  if (bestChip) {
+    return { chip: bestChip.chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: bestChip.newSquad, newBank: bestChip.newBank };
+  }
+
+  // Exact 1-transfer over dominance-safe Pareto-pruned pool with explicit decaying FT option value
+  const pareto = paretoPruneCandidates(pool, initIds, H, 0);
+  let bestGain = -Infinity;
+  let bestMove: { outP: PlayerPrediction; inP: PlayerPrediction; newBank: number; nextSq: PlayerPrediction[] } | null = null;
+  for (const outP of squad) {
+    const sp = sellPrices.get(outP.id) ?? outP.price;
+    for (const inP of pareto.get(outP.position) ?? []) {
+      const nb = r1(sp + bank - inP.price);
+      if (nb < 0) continue;
+      const nextSq = squad.map((p) => (p.id === outP.id ? inP : p));
+      if (!validateSquadLegality(nextSq, nb).isLegal) continue;
+      let sc = 0;
+      for (let w = 0; w < H; w++) sc += scoreSquadForWeek(nextSq, w, H, null);
+      const g = sc - holdSum;
+      if (g > bestGain) { bestGain = g; bestMove = { outP, inP, newBank: nb, nextSq }; }
+    }
+  }
+  const hitCost = fts >= 1 ? 0 : 4;
+  const rollVal = fts >= 1 ? computeFtOptionValue(fts) : 0;
+  if (bestMove && bestGain - hitCost > rollVal) {
+    return {
+      chip: null,
+      moves: [{ outId: bestMove.outP.id, inP: bestMove.inP }],
+      hits: fts >= 1 ? 0 : 1,
+      newSquad: bestMove.nextSq,
+      newBank: bestMove.newBank,
+    };
+  }
+  return { chip: null, moves: [], hits: 0, newSquad: squad, newBank: bank };
+}
+
+interface ReplayFrame {
+  gw: number;
+  poolModel: PlayerPrediction[];
+  poolRidge: PlayerPrediction[];
+  priceById: Map<number, number>;
+  actualById: Map<number, { pts: number; mins: number }>;
+}
+
+function buildSeasonFrames(params: {
+  allMatches: HistoricalPlayerMatch[];
+  fixtures: FixtureRecord[];
+  teamIds: number[];
+  maxGW: number;
+  priorsById: Map<number, any>;
+  defConDispersions: Record<Position, number>;
+  priorStrengths?: Map<number, TeamStrengths>;
+}): ReplayFrame[] {
+  const { allMatches, fixtures, teamIds, maxGW, priorsById, defConDispersions, priorStrengths } = params;
+  const rules = FPL_2026_27_RULES;
+  const byPlayer = new Map<number, HistoricalPlayerMatch[]>();
+  const byEvent = new Map<number, HistoricalPlayerMatch[]>();
+  for (const m of allMatches) {
+    if (!byPlayer.has(m.playerId)) byPlayer.set(m.playerId, []);
+    byPlayer.get(m.playerId)!.push(m);
+    if (!byEvent.has(m.event)) byEvent.set(m.event, []);
+    byEvent.get(m.event)!.push(m);
+  }
+  const matchXGIndex = buildTeamMatchXGIndex(fixtures, allMatches);
+  const teamRestCache = new Map();
+  const bonusAcc: Record<Position, { predSum: number; actSum: number }> = {
+    GKP: { predSum: 0, actSum: 0 }, DEF: { predSum: 0, actSum: 0 }, MID: { predSum: 0, actSum: 0 }, FWD: { predSum: 0, actSum: 0 },
+  };
+  const minRowsByB: Record<number, Array<{ targetGw: number; x: number[]; started: 0 | 1; played60: 0 | 1; played: 0 | 1 }>> = {
+    1: [], 2: [], 3: [], 5: [],
+  };
+  const ridgeTrain: Array<Array<{ gw: number; x: number[]; y: number }>> = Array.from({ length: 6 }, () => []);
+  const frames: ReplayFrame[] = [];
+
+  for (let k = 2; k <= maxGW; k++) {
+    const priorAll = allMatches.filter((m) => m.event < k);
+    const scales = estimatePreDeadlineScales(priorAll, bonusAcc);
+    const fitB = (b: number): MinutesLogisticModel | null => {
+      const el = minRowsByB[b].filter((r) => r.targetGw < k);
+      if (el.length < 150) return null;
+      return fitMinutesLogisticModel(
+        el.map((r) => ({ x: r.x, started: r.started, played60: r.played60, played: r.played, weight: Math.pow(0.95, Math.max(0, k - 1 - r.targetGw)) })),
+        14,
+      );
+    };
+    const mm = k >= 4 ? fitB(1) : null;
+    if (mm) {
+      const m2 = fitB(2), m3 = fitB(3), m5 = fitB(5);
+      mm.byHorizon = { ...(m2 ? { 2: m2 } : {}), ...(m3 ? { 3: m3 } : {}), ...(m5 ? { 5: m5 } : {}) };
+    }
+    const strengths = computeTeamStrengthsPreDeadline(fixtures, k, teamIds, 0.95, priorStrengths, matchXGIndex, 0.65, true, true);
+    const tMap = computeTeammatesAheadPosMap(allMatches, k);
+    const models = {} as Record<Position, PositionRidgeModel>;
+    for (const pos of POS) {
+      models[pos] = {
+        position: pos, weights: [], intercept: 0, lambda: 0, decay: 0.95, trainRows: 0,
+        effectiveSampleSize: 0, mode: 'v5_physics', defConDispersion: defConDispersions[pos] ?? DEFAULT_DEFCON_DISPERSION[pos],
+        goalConversion: scales.goalConversion[pos], assistConversion: scales.assistConversion[pos], bonusScale: scales.bonusScale[pos],
+      };
+    }
+    const ridgeW = Array.from({ length: 5 }, (_, w) => {
+      const tr = ridgeTrain[w].filter((r) => r.gw < k);
+      return fitRidge(tr.map((r) => r.x), tr.map((r) => r.y), 60);
+    });
+
+    // Latest known price and team/pos for every player seen before GW k
+    const playerMeta = new Map<number, { teamId: number; position: Position; price: number; priorDesc: HistoricalPlayerMatch[] }>();
+    for (const [pid, hist] of byPlayer.entries()) {
+      const prior = hist.filter((m) => m.event < k).sort((a, b) => b.event - a.event);
+      if (prior.length === 0) continue;
+      const last = prior[0];
+      const fallbackPrice = last.position === 'GKP' ? 4.5 : last.position === 'DEF' ? 4.8 : last.position === 'MID' ? 6.0 : 6.5;
+      playerMeta.set(pid, { teamId: last.teamId, position: last.position, price: last.value ?? fallbackPrice, priorDesc: prior });
+    }
+
+    const poolModel: PlayerPrediction[] = [];
+    const poolRidge: PlayerPrediction[] = [];
+    const priceById = new Map<number, number>();
+    const actualById = new Map<number, { pts: number; mins: number }>();
+    for (const m of byEvent.get(k) ?? []) {
+      const prev = actualById.get(m.playerId);
+      actualById.set(m.playerId, { pts: (prev?.pts ?? 0) + m.totalPoints, mins: (prev?.mins ?? 0) + m.minutes });
+    }
+
+    if (k >= 4) {
+      // Collect per-week FVs across offsets 0..4 (matching real FPL schedule)
+      const fvByPlayer = new Map<number, { meta: any; weeks: FeatureVector[][] }>();
+      const normGroups = new Map<string, Array<{ position: Position; fv: FeatureVector }>>();
+
+      for (const [pid, meta] of playerMeta.entries()) {
+        const isPlayable = meta.priorDesc.some((x) => x.event >= k - 4 && x.minutes > 0);
+        priceById.set(pid, meta.price);
+        if (!isPlayable) {
+          poolModel.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: 0, expectedMinutes: 0, horizonGwXPts: [0, 0, 0, 0, 0], horizonPPlay: [0, 0, 0, 0, 0] }));
+          poolRidge.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: 0, expectedMinutes: 0, horizonGwXPts: [0, 0, 0, 0, 0], horizonPPlay: [0, 0, 0, 0, 0] }));
+          continue;
+        }
+        const weeks: FeatureVector[][] = [];
+        for (let w = 0; w < 5; w++) {
+          const targetGw = k + w;
+          const gFx = fixtures.filter((f) => f.event === targetGw && (f.teamH === meta.teamId || f.teamA === meta.teamId));
+          const wfvs: FeatureVector[] = [];
+          for (const fx of gFx) {
+            const wasHome = fx.teamH === meta.teamId;
+            const oppId = wasHome ? fx.teamA : fx.teamH;
+            const fv = extractPlayerFixtureFeatures({
+              playerId: pid, teamId: meta.teamId, position: meta.position, opponentId: oppId, wasHome,
+              cutoffEvent: k, targetKickoffTime: fx.kickoffTime, priorMatches: meta.priorDesc,
+              teamStrengths: strengths, fixtures, window: 'season_ewma',
+              multiSeasonPrior: priorsById.get(pid) ?? null, defConDispersions,
+              physicsScales: scales, minutesModel: mm, teamRestCache,
+              horizon: w + 1, teammatesAheadPosMins: tMap.get(pid) ?? 0,
+            });
+            wfvs.push(fv);
+            const nk = `${w + 1}:${targetGw}:${meta.teamId}:${oppId}:${wasHome ? 1 : 0}`;
+            if (!normGroups.has(nk)) normGroups.set(nk, []);
+            normGroups.get(nk)!.push({ position: meta.position, fv });
+          }
+          weeks.push(wfvs);
+        }
+        fvByPlayer.set(pid, { meta, weeks });
+      }
+
+      for (const [nk, grp] of normGroups.entries()) {
+        normalizeClubStartProbs(grp, rules, Number(nk.split(':')[0]));
+      }
+
+      for (const [pid, { meta, weeks }] of fvByPlayer.entries()) {
+        const mPts: number[] = [], rPts: number[] = [], hPlay: number[] = [];
+        const mPos = meta.position as Position;
+        const last5 = meta.priorDesc.slice(0, 5);
+        const recentPts5 = last5.length ? mean(last5.map((x: any) => x.totalPoints)) : 0;
+        const last4 = meta.priorDesc.filter((x: any) => x.event >= k - 4);
+        const recentMins4 = last4.length ? mean(last4.map((x: any) => x.minutes / 90)) : 0;
+        const recentStarts4 = last4.length ? mean(last4.map((x: any) => (x.starts > 0 ? 1 : 0))) : 0;
+        for (let w = 0; w < 5; w++) {
+          let wp = 0, wr = 0, mp = 0;
+          for (const fv of weeks[w]) {
+            wp += predictFromModel(models[mPos], fv).expectedPoints;
+            mp = Math.max(mp, fv.pPlay);
+            const rx = [1, recentPts5, recentMins4, recentStarts4, fv.xGPer90, fv.xAPer90, fv.xGCPer90, fv.bpsPer90 / 20, fv.savesPer90 / 3, 0.5, fv.expectedTeamGA, fv.attackMatchupMult, meta.position === 'GKP' ? 1 : 0, meta.position === 'DEF' ? 1 : 0, meta.position === 'FWD' ? 1 : 0];
+            wr += ridgeW[w].length ? Math.max(0, dot(ridgeW[w], rx)) : recentPts5;
+          }
+          mPts.push(r2(wp)); rPts.push(r2(wr)); hPlay.push(r2(mp));
+        }
+        const f0 = weeks[0]?.[0];
+        poolModel.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: hPlay[0], expectedMinutes: f0?.expectedMinutes ?? 0, horizonGwXPts: mPts, horizonPPlay: hPlay }));
+        poolRidge.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: hPlay[0], expectedMinutes: f0?.expectedMinutes ?? 0, horizonGwXPts: rPts, horizonPPlay: hPlay }));
+      }
+      frames.push({ gw: k, poolModel, poolRidge, priceById, actualById });
+    }
+
+    // Advance training sets strictly with GW k..k+4 completed matches (tagged by targetGw)
+    for (const m of byEvent.get(k) ?? []) {
+      const meta = playerMeta.get(m.playerId);
+      if (!meta) continue;
+      if (!meta.priorDesc.some((x) => x.event >= k - 4 && x.minutes > 0)) continue;
+      const fv1 = extractPlayerFixtureFeatures({
+        playerId: m.playerId, teamId: m.teamId, position: m.position, opponentId: m.opponentId, wasHome: m.wasHome,
+        cutoffEvent: k, targetKickoffTime: m.kickoffTime, priorMatches: meta.priorDesc,
+        teamStrengths: strengths, fixtures, window: 'season_ewma',
+        multiSeasonPrior: priorsById.get(m.playerId) ?? null, defConDispersions,
+        physicsScales: scales, minutesModel: mm, teamRestCache,
+        horizon: 1, teammatesAheadPosMins: tMap.get(m.playerId) ?? 0,
+      });
+      bonusAcc[m.position].predSum += fv1.rawBonusExpected;
+      bonusAcc[m.position].actSum += Math.min(3, Math.max(0, m.bonus));
+      const xLog = extractMinutesLogisticFeatures({
+        historyDesc: meta.priorDesc, cutoffEvent: k, position: m.position, wasHome: m.wasHome,
+        restDays: fv1.restDays, multiSeasonPrior: priorsById.get(m.playerId) ?? null,
+        teammatesAheadPosMins: tMap.get(m.playerId) ?? 0,
+      });
+      minRowsByB[1].push({ targetGw: k, x: xLog, started: m.starts > 0 ? 1 : 0, played60: m.minutes >= 60 ? 1 : 0, played: m.minutes > 0 ? 1 : 0 });
+      const last5 = meta.priorDesc.slice(0, 5);
+      const recentPts5 = last5.length ? mean(last5.map((x) => x.totalPoints)) : 0;
+      const last4 = meta.priorDesc.filter((x) => x.event >= k - 4);
+      const recentMins4 = last4.length ? mean(last4.map((x) => x.minutes / 90)) : 0;
+      const recentStarts4 = last4.length ? mean(last4.map((x) => (x.starts > 0 ? 1 : 0))) : 0;
+      const rx = [1, recentPts5, recentMins4, recentStarts4, fv1.xGPer90, fv1.xAPer90, fv1.xGCPer90, fv1.bpsPer90 / 20, fv1.savesPer90 / 3, m.wasHome ? 1 : 0, fv1.expectedTeamGA, fv1.attackMatchupMult, m.position === 'GKP' ? 1 : 0, m.position === 'DEF' ? 1 : 0, m.position === 'FWD' ? 1 : 0];
+      ridgeTrain[0].push({ gw: k, x: rx, y: m.totalPoints });
+      for (let w = 1; w < 5; w++) {
+        const tgw = k + w;
+        if (tgw > maxGW) continue;
+        const tm = (byEvent.get(tgw) ?? []).find((x) => x.playerId === m.playerId);
+        if (!tm) continue;
+        minRowsByB[horizonBucketOf(w + 1)].push({ targetGw: tgw, x: xLog, started: tm.starts > 0 ? 1 : 0, played60: tm.minutes >= 60 ? 1 : 0, played: tm.minutes > 0 ? 1 : 0 });
+        ridgeTrain[w].push({ gw: tgw, x: rx, y: tm.totalPoints });
+      }
+    }
+  }
+  return frames;
+}
+
+function runReplay(
+  frames: ReplayFrame[],
+  useModel: 'model' | 'ridge',
+  policy: 'never' | 'legacy' | 'upgraded',
+  withChips: boolean,
+) {
+  const firstPool = useModel === 'model' ? frames[0].poolModel : frames[0].poolRidge;
+  const init = buildHeuristicChipSquad(firstPool, 100.0, 0, 5, false);
+  if (!init) throw new Error('Failed to build initial £100m squad');
+  let squad = init.squad;
+  let bank = init.bank;
+  const buyPrices = new Map<number, number>(squad.map((p) => [p.id, p.price]));
+  let fts = 1;
+  let totalPts = 0, totalHits = 0, totalCapPts = 0, totalTransfers = 0;
+  let chips1: FplChipName[] = ['wildcard', 'freehit', 'bboost', 'tcaptain'];
+  let chips2: FplChipName[] = ['wildcard', 'freehit', 'bboost', 'tcaptain'];
+  let lastFhGw: number | null = null;
+  const usedChips: string[] = [];
+  const cursePred: number[] = [];
+  const curseAct: number[] = [];
+
+  for (const fr of frames) {
+    const pool = useModel === 'model' ? fr.poolModel : fr.poolRidge;
+    const poolById = new Map(pool.map((p) => [p.id, p]));
+    // Sync held squad to latest pre-deadline prices & predictions
+    const curSquad = squad.map((p) => poolById.get(p.id) ?? { ...p, nextGwXPts: 0, fiveGwXPts: 0, horizonGwXPts: [0, 0, 0, 0, 0], pPlay: 0 });
+    const sellPrices = new Map<number, number>();
+    for (const p of curSquad) {
+      sellPrices.set(p.id, sellPriceOf(buyPrices.get(p.id) ?? p.price, p.price));
+    }
+
+    const availChips = withChips ? (fr.gw <= 19 ? chips1 : chips2) : [];
+    let playedChip: FplChipName | null = null;
+    let activeSquad = curSquad;
+    let hits = 0;
+
+    if (policy !== 'never') {
+      const dec = policy === 'legacy'
+        ? decideLegacy({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw })
+        : decideUpgraded({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw });
+
+      playedChip = dec.chip;
+      activeSquad = dec.newSquad;
+      hits = dec.hits;
+
+      if (playedChip) {
+        if (fr.gw <= 19) chips1 = chips1.filter((c) => c !== playedChip);
+        else chips2 = chips2.filter((c) => c !== playedChip);
+        usedChips.push(`${playedChip}@GW${fr.gw}`);
+        if (playedChip === 'freehit') {
+          lastFhGw = fr.gw;
+          // FTs preserved through Free Hit; squad reverts next GW
+          fts = Math.min(5, fts + 1);
+        } else if (playedChip === 'wildcard') {
+          squad = activeSquad;
+          bank = dec.newBank;
+          buyPrices.clear();
+          for (const p of squad) buyPrices.set(p.id, p.price);
+          fts = Math.min(5, fts + 1); // FTs preserved through Wildcard
+        } else {
+          squad = curSquad;
+          fts = Math.min(5, fts + 1);
+        }
+      } else {
+        if (dec.moves.length > 0) {
+          for (const mv of dec.moves) {
+            buyPrices.delete(mv.outId);
+            buyPrices.set(mv.inP.id, mv.inP.price);
+            totalTransfers++;
+          }
+          squad = dec.newSquad;
+          bank = dec.newBank;
+          fts = Math.min(5, Math.max(0, fts - dec.moves.length) + 1);
+        } else {
+          squad = curSquad;
+          fts = Math.min(5, fts + 1);
+        }
+      }
+
+      // Optimizer's Curse check on top-15 single-move EV predictions (Model + Upgraded only)
+      if (useModel === 'model' && policy === 'upgraded' && !withChips) {
+        const pareto = paretoPruneCandidates(pool, new Set(curSquad.map((p) => p.id)), 1, 0);
+        const topMoves: Array<{ predDelta: number; actDelta: number }> = [];
+        for (const outP of curSquad) {
+          const sp = sellPrices.get(outP.id) ?? outP.price;
+          const outAct = fr.actualById.get(outP.id)?.pts ?? 0;
+          for (const inP of (pareto.get(outP.position) ?? []).slice(0, 12)) {
+            if (sp + bank < inP.price) continue;
+            const inAct = fr.actualById.get(inP.id)?.pts ?? 0;
+            topMoves.push({ predDelta: inP.nextGwXPts - outP.nextGwXPts, actDelta: inAct - outAct });
+          }
+        }
+        topMoves.sort((a, b) => b.predDelta - a.predDelta);
+        for (const tm of topMoves.slice(0, 15)) {
+          cursePred.push(tm.predDelta);
+          curseAct.push(tm.actDelta);
+        }
+      }
+    } else {
+      squad = curSquad;
+    }
+
+    const res = realizeSquadScore(activeSquad, fr.actualById, playedChip);
+    totalPts += res.total - hits * 4;
+    totalHits += hits;
+    totalCapPts += res.capPts;
+  }
+
+  return {
+    totalPts,
+    totalHits,
+    totalCapPts,
+    totalTransfers,
+    usedChips,
+    curseMeanPred: cursePred.length ? r2(mean(cursePred)) : null,
+    curseMeanAct: curseAct.length ? r2(mean(curseAct)) : null,
+  };
+}
+
+/** Optimality gap check vs. brute-force exhaustive search on a synthetic 20-player pool */
+function runOptimalityGapCheck() {
+  const mk = (id: number, pos: Position, team: number, price: number, xPts: number) =>
+    makePlayerPred({ id, teamId: team, position: pos, price, gw: 10, pPlay: 0.9, expectedMinutes: 80, horizonGwXPts: [xPts, xPts, xPts, xPts, xPts], horizonPPlay: [0.9, 0.9, 0.9, 0.9, 0.9] });
+  const squad = [
+    mk(1, 'GKP', 1, 5.0, 4.0), mk(2, 'GKP', 2, 4.0, 2.0),
+    mk(3, 'DEF', 3, 5.5, 4.5), mk(4, 'DEF', 4, 5.0, 4.0), mk(5, 'DEF', 5, 4.5, 3.5), mk(6, 'DEF', 6, 4.5, 3.0), mk(7, 'DEF', 7, 4.0, 2.0),
+    mk(8, 'MID', 8, 9.0, 6.5), mk(9, 'MID', 9, 7.5, 5.5), mk(10, 'MID', 10, 6.5, 4.8), mk(11, 'MID', 11, 5.5, 3.8), mk(12, 'MID', 12, 4.5, 2.0),
+    mk(13, 'FWD', 13, 8.5, 6.0), mk(14, 'FWD', 14, 6.5, 4.5), mk(15, 'FWD', 15, 4.5, 2.0),
+  ];
+  const extras = [
+    mk(16, 'DEF', 16, 5.5, 5.6), mk(17, 'DEF', 17, 4.5, 4.2),
+    mk(18, 'MID', 18, 9.5, 7.6), mk(19, 'MID', 19, 6.5, 5.9),
+    mk(20, 'FWD', 20, 9.0, 7.1), mk(21, 'FWD', 1, 5.5, 4.6),
+  ];
+  const pool = [...squad, ...extras];
+  const bank = 1.5;
+  const solved = solveMultiGwTransferPlans({ squadPlayers: squad, allPlayers: pool, bank, freeTransfers: 2, horizonGWs: 5, nextGwNumber: 10 });
+  const hold = [0, 1, 2, 3, 4].reduce((s, w) => s + scoreSquadForWeek(squad, w, 5, null), 0);
+
+  let bruteBest = 0;
+  for (let i = 0; i < squad.length; i++) {
+    for (let j = i + 1; j < squad.length; j++) {
+      const oA = squad[i], oB = squad[j];
+      for (const iA of extras.filter((p) => p.position === oA.position)) {
+        for (const iB of extras.filter((p) => p.position === oB.position && p.id !== iA.id)) {
+          const nb = r1(oA.price + oB.price + bank - iA.price - iB.price);
+          if (nb < 0) continue;
+          const nsq = squad.map((p) => (p.id === oA.id ? iA : p.id === oB.id ? iB : p));
+          if (!validateSquadLegality(nsq, nb).isLegal) continue;
+          const sc = [0, 1, 2, 3, 4].reduce((s, w) => s + scoreSquadForWeek(nsq, w, 5, null), 0) - hold;
+          if (sc > bruteBest) bruteBest = sc;
+        }
+      }
+    }
+  }
+  const solverPair = solved.plans.find((p) => p.moves.length === 2)?.netGain5GW ?? 0;
+  const gap = r2(bruteBest - solverPair);
+  console.log(`\n### Optimality Gap Check (2-FT synthetic pool, 21 players)`);
+  console.log(`Exhaustive 2-FT optimum: +${bruteBest.toFixed(2)} | Upgraded solver: +${solverPair.toFixed(2)} | Gap: ${gap.toFixed(2)} pts`);
+}
+
+async function main() {
+  console.log('# Stage 5 — Headless GW-by-GW Manager Replay (GW4–38)');
+  runOptimalityGapCheck();
+
+  const seasons: Array<{ label: string; csv: any; priorsById: Map<number, any>; priorStrengths?: Map<number, TeamStrengths> }> = [];
+  const t23 = readCache('vaastav-2324-gw.csv');
+  const p23 = readCache('vaastav-2324-players.csv');
+  const f23 = readCache('vaastav-2324-fixtures.csv');
+  const tm23 = readCache('vaastav-2324-teams.csv');
+  const t24 = readCache('vaastav-2425-gw.csv');
+  const p24 = readCache('vaastav-2425-players.csv');
+  const f24 = readCache('vaastav-2425-fixtures.csv');
+  const tm24 = readCache('vaastav-2425-teams.csv');
+  const tm25 = readCache('vaastav-2526-teams.csv');
+
+  const mapPriorsById = (bundle: any, codeByEl: Map<number, number>) => {
+    const out = new Map<number, any>();
+    for (const [id, code] of codeByEl.entries()) {
+      const pr = bundle.priorsByCode.get(code);
+      if (pr) out.set(id, pr);
+    }
+    return out;
+  };
+  const mapTeamStr = (bundle: any, teamsCsv: string | null) => {
+    const out = new Map<number, TeamStrengths>();
+    if (!teamsCsv || !bundle.priorSeasonTeamStrengthsByCode) return out;
+    const lines = teamsCsv.split(/\r?\n/);
+    const h = lines[0].split(',');
+    const iId = h.indexOf('id'), iCode = h.indexOf('code');
+    for (const line of lines.slice(1)) {
+      if (!line) continue;
+      const c = line.split(',');
+      const s = bundle.priorSeasonTeamStrengthsByCode.get(Number(c[iCode]));
+      if (s) out.set(Number(c[iId]), s);
+    }
+    return out;
+  };
+
+  const csv25 = loadCsvSeason('vaastav-2526-gw.csv', 'vaastav-2526-players.csv', 'vaastav-2526-fixtures.csv');
+  if (csv25 && t23 && p23 && t24 && p24 && f24) {
+    const b25 = buildMultiSeasonBundleFromTexts([
+      { season: '2024/25', seasonWeight: 1.0, gwText: t24, playersText: p24, fixturesText: f24, teamsText: tm24 ?? undefined, computeTeamStrengths: true },
+      { season: '2023/24', seasonWeight: 0.55, gwText: t23, playersText: p23 },
+    ]);
+    seasons.push({
+      label: '2025/26',
+      csv: csv25,
+      priorsById: mapPriorsById(b25, csv25.codeByEl),
+      priorStrengths: mapTeamStr(b25, tm25),
+    });
+  }
+  const csv24 = loadCsvSeason('vaastav-2425-gw.csv', 'vaastav-2425-players.csv', 'vaastav-2425-fixtures.csv');
+  if (csv24 && t23 && p23 && f23) {
+    const b24 = buildMultiSeasonBundleFromTexts([
+      { season: '2023/24', seasonWeight: 1.0, gwText: t23, playersText: p23, fixturesText: f23, teamsText: tm23 ?? undefined, computeTeamStrengths: true },
+    ]);
+    seasons.push({
+      label: '2024/25',
+      csv: csv24,
+      priorsById: mapPriorsById(b24, csv24.codeByEl),
+      priorStrengths: mapTeamStr(b24, tm24),
+    });
+  }
+
+  for (const s of seasons) {
+    console.log(`\n## ${s.label} (GW4–${s.csv.maxGW})`);
+    const frames = buildSeasonFrames({
+      allMatches: s.csv.allMatches,
+      fixtures: s.csv.fixtures,
+      teamIds: s.csv.teamIds,
+      maxGW: s.csv.maxGW,
+      priorsById: s.priorsById,
+      defConDispersions: DEFAULT_DEFCON_DISPERSION,
+      priorStrengths: s.priorStrengths,
+    });
+    for (const withChips of [false, true]) {
+      const mUpg = runReplay(frames, 'model', 'upgraded', withChips);
+      const mLeg = runReplay(frames, 'model', 'legacy', withChips);
+      const rUpg = runReplay(frames, 'ridge', 'upgraded', withChips);
+      const never = runReplay(frames, 'model', 'never', false);
+      console.log(`\n### ${withChips ? 'WITH CHIPS (WC/FH/BB/TC, GW19 & GW38 expiry)' : 'NO CHIPS (Pure Transfers + Captaincy)'}`);
+      console.log(`| Strategy | Net Pts | Hits | Transfers | Cap Pts | Chips Used |`);
+      console.log(`| :--- | ---: | ---: | ---: | ---: | :--- |`);
+      console.log(`| Stage 4 Model + Upgraded Solver | **${mUpg.totalPts}** | ${mUpg.totalHits} | ${mUpg.totalTransfers} | ${mUpg.totalCapPts} | ${mUpg.usedChips.join(', ') || '—'} |`);
+      console.log(`| Stage 4 Model + Legacy Solver | ${mLeg.totalPts} | ${mLeg.totalHits} | ${mLeg.totalTransfers} | ${mLeg.totalCapPts} | ${mLeg.usedChips.join(', ') || '—'} |`);
+      console.log(`| Stage 2 Ridge + Upgraded Solver | ${rUpg.totalPts} | ${rUpg.totalHits} | ${rUpg.totalTransfers} | ${rUpg.totalCapPts} | ${rUpg.usedChips.join(', ') || '—'} |`);
+      console.log(`| Never-Transfer Baseline | ${never.totalPts} | 0 | 0 | ${never.totalCapPts} | — |`);
+      console.log(`- **Model gain (same Upgraded Solver):** ${mUpg.totalPts - rUpg.totalPts >= 0 ? '+' : ''}${mUpg.totalPts - rUpg.totalPts} vs Ridge, ${mUpg.totalPts - never.totalPts >= 0 ? '+' : ''}${mUpg.totalPts - never.totalPts} vs Never`);
+      console.log(`- **Solver gain (same Stage 4 Model):** ${mUpg.totalPts - mLeg.totalPts >= 0 ? '+' : ''}${mUpg.totalPts - mLeg.totalPts} vs Legacy`);
+      if (!withChips && mUpg.curseMeanPred !== null) {
+        console.log(`- **Optimizer's Curse (top-15 moves/GW):** pred Δ \`+${mUpg.curseMeanPred}\` vs realized Δ \`${mUpg.curseMeanAct! >= 0 ? '+' : ''}${mUpg.curseMeanAct}\` (gap = \`${r2(mUpg.curseMeanPred - mUpg.curseMeanAct!)}\` pts/move)`);
+      }
+    }
+  }
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

@@ -139,3 +139,69 @@ All experiments were evaluated one at a time on the locked Stage 2 multi-horizon
 - **Live Parity Wiring:** Wired `byHorizon` minutes models, `computeTeammatesAheadPosMap`, `pooledHaSplit=true`, and optional `horizonPPlay?: number[]` (`src/types/fpl.ts`) into `runWalkForwardBacktest` and `server/fplService.ts`.
 - **Note on Exp 4.2 (GBDT):** Plain-TS depth-2 GBDT consistently shaved `0.0004–0.0011` off `pStart/p60+` Brier and `~0.001` off CRPS on both seasons, showing mild non-linear minutes signal, but failed the pre-registered RMSE CI gate and slightly worsened `h3` slope calibration. Deleted cleanly per discipline.
 - **Stage 4 Gate Decision:** **PASS** — Exp 4.1 + 4.4 kept, Exp 4.2 + 4.3 deleted cleanly; proceed to Stage 5 (`transferSolver.ts` exact cascades, chips, optimality gap check, and 2×2 headless replay).
+
+
+---
+
+## Stage 5 — Better Decisions, Chips, Optimality Gap & 2×2 Replay (PASS)
+
+### Changes Implemented
+1. **Exact Armband Cascade (`server/transferSolver.ts`):** `scoreSquadForWeek` now optimizes `(C, VC)` pair EV `val(C) + (1 - pPlay(C)) * val(VC)` across **all** horizon weeks `w = 0..H-1` using per-week `getWeekPPlay(p, w, H)`.
+2. **Exact Bench-Order Auto-Sub Cascade (`server/transferSolver.ts`, `server/predictionEngine.ts`):** Added `computeExactAutoSubEV` using exact positional miss-count Poisson-binomial DP and ordered `B1 → B2 → B3` promotion respecting legal formation minimums (`>=3 DEF, >=2 MID, >=1 FWD`, GKP-for-GKP); replaced the flat `0.65` fudge in both `scoreSquadForWeek` and `analyzeSquad`.
+3. **Per-Horizon Availability Recovery (`server/transferSolver.ts`):** Replaced flat `0.85` with `getWeekPPlay` reading Stage 4's `horizonPPlay[w]` (fallback smooth curve `1 - (1 - pPlay) * 0.55^w`).
+4. **Explicit Decaying FT Option Value (`server/transferSolver.ts`, `server/predictionEngine.ts`):** Replaced flat `2.2` roll threshold with `computeFtOptionValue(fts)` decaying monotonically `[2.0, 1.5, 1.0, 0.55, 0.25, 0.0]`.
+5. **Dominance-Safe Candidate Filtering (`server/transferSolver.ts`):** Removed hard `chanceOfPlaying < 75` and `expectedMinutes < 35` exclusions from `paretoPruneCandidates` and `buildHeuristicChipSquad`; pruned only zero-EV (`<= 0.01`) or strictly Pareto-dominated players.
+6. **Full Chip Planning & Expiry (`server/transferSolver.ts`):** Added `computeChipOpportunityReserve(chip, targetGw)` using structural DGW/BGW/squad-rebuild benchmarks (`TC: 8.5, BB: 14.5, FH: 14.0, WC: 18.0`) decaying monotonically to `0` at GW19 and GW38 expiry. Evaluated `WC` and `FH` across all `w = 0..H-1`, enforced no back-to-back FH (including GW19→GW20), preserved FTs through WC/FH, and reverted pre-FH squad at `w+1`.
+
+### Optimality Gap Check (`scripts/replay-manager.ts`)
+- Synthetic 21-player 2-FT pool: **Exhaustive optimum `+24.00` vs. Upgraded Solver `+24.00` (Gap = `0.00` pts)**.
+
+### Headless GW-by-GW 2×2 Replay Results (GW4–38, Per-GW `value` Prices, Half-Profit Selling Prices)
+
+#### 2025/26 — NO CHIPS (Pure Transfers + Captaincy)
+| Strategy | Net Pts | Hits | Transfers | Cap Pts |
+| :--- | ---: | ---: | ---: | ---: |
+| **Stage 4 Model + Upgraded Solver** | **2084** | 0 | 33 | 260 |
+| Stage 4 Model + Legacy Solver | 1944 | 0 | 31 | 195 |
+| Stage 2 Ridge + Upgraded Solver | 1812 | 0 | 33 | 167 |
+| Never-Transfer Baseline | 1969 | 0 | 0 | 263 |
+- **Model gain (same Upgraded Solver):** **`+272`** vs Ridge, **`+115`** vs Never
+- **Solver gain (same Stage 4 Model):** **`+140`** vs Legacy
+- **Optimizer's Curse (top-15 moves/GW):** pred Δ `+1.71` vs realized Δ `+1.64` (optimism gap = **`0.07` pts/move**)
+
+#### 2025/26 — WITH CHIPS (`WC/FH/BB/TC`, GW19 & GW38 expiry)
+| Strategy | Net Pts | Hits | Transfers | Cap Pts | Chips Used |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Stage 4 Model + Upgraded Solver** | **2033** | 0 | 25 | 273 | WC@8, BB@10, TC@11, FH@15, WC@20, TC@26, FH@31, BB@35 |
+| Stage 4 Model + Legacy Solver | 1903 | 0 | 26 | 231 | WC@4, BB@5, TC@6, FH@15, WC@20, BB@21, TC@22, FH@25 |
+| Stage 2 Ridge + Upgraded Solver | 1847 | 0 | 26 | 170 | WC@9, BB@12, TC@13, FH@15, WC@22, TC@26, FH@31, BB@35 |
+- **Model gain:** **`+186`** vs Ridge | **Solver gain:** **`+130`** vs Legacy
+
+#### 2024/25 — NO CHIPS (Pure Transfers + Captaincy)
+| Strategy | Net Pts | Hits | Transfers | Cap Pts |
+| :--- | ---: | ---: | ---: | ---: |
+| **Stage 4 Model + Upgraded Solver** | **2104** | 0 | 33 | 247 |
+| Stage 4 Model + Legacy Solver | 2028 | 0 | 31 | 257 |
+| Stage 2 Ridge + Upgraded Solver | 2032 | 0 | 34 | 283 |
+| Never-Transfer Baseline | 1717 | 0 | 0 | 173 |
+- **Model gain (same Upgraded Solver):** **`+72`** vs Ridge, **`+387`** vs Never
+- **Solver gain (same Stage 4 Model):** **`+76`** vs Legacy
+- **Optimizer's Curse (top-15 moves/GW):** pred Δ `+2.12` vs realized Δ `+1.96` (optimism gap = **`0.16` pts/move**)
+
+#### 2024/25 — WITH CHIPS (`WC/FH/BB/TC`, GW19 & GW38 expiry)
+| Strategy | Net Pts | Hits | Transfers | Cap Pts | Chips Used |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Stage 4 Model + Upgraded Solver** | **2031** | 0 | 26 | 280 | WC@8, TC@9, FH@12, BB@16, WC@20, TC@23, FH@29, BB@33 |
+| Stage 4 Model + Legacy Solver | 2176 | 0 | 26 | 304 | WC@4, TC@5, BB@8, FH@15, WC@20, BB@21, TC@22, FH@25 |
+| Stage 2 Ridge + Upgraded Solver | 2077 | 0 | 26 | 261 | WC@7, TC@13, FH@14, BB@16, WC@20, TC@24, FH@25, BB@35 |
+- **Model gain:** `-46` vs Ridge | **Solver gain:** `-145` vs Legacy (high single-path captaincy & WC turnover variance: Legacy WC@4/20 hit +304 cap pts vs +280)
+
+### Honest Chip-Replay Observation
+- Structural reserves cleanly stopped burning single-GW chips in GW4–6 and hit real late-season **FH@GW29/31** and **BB@GW33/35** windows.
+- In both seasons, playing **Wildcards** without live injury/news flags churned healthy squads into mean-reverting recent-form picks, costing `51–73` pts vs. the `NO CHIPS` path (`2033 vs 2084` and `2031 vs 2104`). Note also: one season is one noisy path — single-season WC/captaincy variance dominates chip-delta comparisons.
+
+### Stage 5 Verification
+- **Unit tests:** `54/54` passing (`npm test`).
+- **TypeScript lint:** `tsc --noEmit` exits `0`.
+- **Production build:** `vite build` succeeds (`254ms`).
+- **Bug caught & fixed during Stage 5:** `scripts/replay-manager.ts` initially filtered out `'GK'` rows in `vaastav-2526-gw.csv` (already normalized in `server/historyArchive.ts:181` and `scripts/eval-harness.ts:211`); fixed and re-verified.

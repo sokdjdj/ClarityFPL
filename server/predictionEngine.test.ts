@@ -48,7 +48,15 @@ import {
   resolveLatestPicksGW,
 } from './fplService';
 import { AI_MODEL, parseScoutingBriefResponse } from './aiService';
-import { paretoPruneCandidates, scoreSquadForWeek, solveMultiGwTransferPlans, validateSquadLegality } from './transferSolver';
+import {
+  computeChipOpportunityReserve,
+  computeExactAutoSubEV,
+  computeFtOptionValue,
+  paretoPruneCandidates,
+  scoreSquadForWeek,
+  solveMultiGwTransferPlans,
+  validateSquadLegality,
+} from './transferSolver';
 import { applyManualOverridesToPlayers, recomputeAnalyticalCaptainsClient } from '../src/utils/userOverrides';
 import {
   applyPendingTransfersToManager,
@@ -2243,6 +2251,56 @@ test('Stage 3: CPS lineup sampling preserves exact marginal pStart, analytic oth
   for (let d = 0; d < fwdSim.minsDraws.length; d++) if (fwdSim.minsDraws[d] >= 46) fwd60++;
   const empStart = fwd60 / fwdSim.minsDraws.length;
   assert.ok(Math.abs(empStart - 0.35) < 0.04, `Expected doubtful FWD start rate ~0.35, got ${empStart.toFixed(3)}`);
+});
+
+test('Stage 5: exact auto-sub cascade, decaying FT option value, decaying chip reserves, and dominance-safe pruning', () => {
+  // 1) FT option value strictly decays from 0 FTs down to exact 0 at 5 FTs
+  assert.ok(computeFtOptionValue(0) > computeFtOptionValue(1));
+  assert.ok(computeFtOptionValue(1) > computeFtOptionValue(2));
+  assert.ok(computeFtOptionValue(2) > computeFtOptionValue(4));
+  assert.equal(computeFtOptionValue(5), 0);
+
+  // 2) Chip reserves decay monotonically and reach exact 0 on GW19 and GW38 expiry deadlines
+  for (const chip of ['wildcard', 'freehit', 'bboost', 'tcaptain'] as const) {
+    assert.ok(computeChipOpportunityReserve(chip, 10) > computeChipOpportunityReserve(chip, 16));
+    assert.equal(computeChipOpportunityReserve(chip, 19), 0);
+    assert.ok(computeChipOpportunityReserve(chip, 26) > computeChipOpportunityReserve(chip, 35));
+    assert.equal(computeChipOpportunityReserve(chip, 38), 0);
+  }
+
+  // 3) Exact bench-order auto-sub cascade: GKP-for-GKP + formation protection (3-4-3 losing a DEF must skip MID B1 and pick DEF B2!)
+  const mkP = (id: number, pos: 'GKP' | 'DEF' | 'MID' | 'FWD', pPlay: number, xPts: number, cop = 100) => ({
+    id, webName: `P${id}`, fullName: `Player ${id}`, teamId: id, teamName: `T${id}`, teamShort: `T${id}`,
+    position: pos, price: 5.0, ownershipPct: 5, form: 0, totalPoints: 0, pointsPerGame: 0, minutesSeason: 0, startsSeason: 0,
+    status: cop >= 50 ? 'a' as const : 'd' as const, chanceOfPlaying: cop, news: '',
+    xGPer90: 0, xAPer90: 0, xGCPer90: 0, defConPer90: 0, bpsPer90: 0,
+    expectedMinutes: pPlay * 85, pPlay, pStart: pPlay, p60Plus: pPlay, defConProb: 0, cleanSheetProb: 0,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, xPts, xPts, xPts, xPts],
+    ptsPerMillion5GW: xPts, rating10: 5, simMeanXPts: xPts, intervalLow: 0, intervalHigh: 8,
+    pBlank2OrLess: 0.4, pHaul10Plus: 0.1, consistencyPct: 50, setPieceRoles: [], teamFitnessScore: 100,
+    restDaysNext: 7, opponentStrengthMult: 1, nextOpponentLabel: 'OPP',
+    nextFixtures: [{ event: 19, opponentId: 99, opponentShort: 'OPP', isHome: true, difficulty: 3, kickoffTime: null }],
+    isBlankNext: false, isDgwNext: false,
+    breakdown: { appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0 },
+    hasMultiSeasonPrior: false, matchMethod: 'none' as const, transfersInEvent: 0, transfersOutEvent: 0,
+  }) as unknown as PlayerPrediction;
+  const xi = [
+    mkP(1, 'GKP', 0.0, 0.0), // GK definitely out
+    mkP(2, 'DEF', 0.0, 0.0), mkP(3, 'DEF', 1.0, 4.0), mkP(4, 'DEF', 1.0, 4.0), // only 2 playing DEFs!
+    mkP(5, 'MID', 1.0, 5.0), mkP(6, 'MID', 1.0, 5.0), mkP(7, 'MID', 1.0, 5.0), mkP(8, 'MID', 1.0, 5.0),
+    mkP(9, 'FWD', 1.0, 5.0), mkP(10, 'FWD', 1.0, 5.0), mkP(11, 'FWD', 1.0, 5.0),
+  ];
+  const benchGk = [mkP(12, 'GKP', 1.0, 3.0)];
+  const benchOut = [mkP(13, 'MID', 1.0, 6.0), mkP(14, 'DEF', 1.0, 2.5), mkP(15, 'MID', 1.0, 2.0)];
+  // Exact FPL rule: GK2 (3.0) subs for GK1; MID B1 (6.0) is skipped to preserve >=3 DEF so DEF B2 (2.5) enters -> total 5.5
+  const subEv = computeExactAutoSubEV(xi, benchGk, benchOut, (p) => p.nextGwXPts, (p) => p.pPlay);
+  assert.ok(Math.abs(subEv - 5.5) < 0.05, `Expected exact formation-legal auto-sub EV 5.5, got ${subEv}`);
+
+  // 4) Dominance-safe pruning retains a high-EV doubtful player (chanceOfPlaying=50)
+  const doubtfulStar = mkP(99, 'MID', 0.55, 6.8, 50);
+  const weakFit = mkP(100, 'MID', 0.95, 2.1, 100);
+  const pruned = paretoPruneCandidates([doubtfulStar, weakFit], new Set(), 5, 0).get('MID')!;
+  assert.ok(pruned.some((p) => p.id === 99), 'Dominance-safe pruning must NOT drop doubtful player who is non-dominated');
 });
 
 

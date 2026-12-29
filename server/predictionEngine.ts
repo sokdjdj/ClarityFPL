@@ -16,7 +16,7 @@ import type {
 } from '../src/types/fpl';
 import { FPL_2026_27_RULES, type SeasonScoringRules } from './scoringConfig';
 import type { MultiSeasonPlayerPrior } from './historyArchive';
-import { solveMultiGwTransferPlans, type FplChipName } from './transferSolver';
+import { computeExactAutoSubEV, computeFtOptionValue, solveMultiGwTransferPlans, type FplChipName } from './transferSolver';
 export type { Position };
 
 export interface HistoricalPlayerMatch {
@@ -3728,11 +3728,13 @@ export function analyzeSquad(params: {
   const benchOut = benchRaw.filter((p) => p.position !== 'GKP').sort((a, b) => b.nextGwXPts - a.nextGwXPts);
   const benchOrder = [...benchGkp.slice(0, 1), ...benchOut];
 
-  // Auto-sub EV approximation: expected bench cameo when a starter misses
-  const missingOut = bestXI.filter((p) => p.position !== 'GKP').reduce((s, p) => s + (1 - p.pPlay), 0);
-  const autoSubExpectedPts = round2(
-    (1 - (bestXI.find((p) => p.position === 'GKP')?.pPlay ?? 1)) * (benchGkp[0]?.nextGwXPts ?? 0) +
-      Math.min(1, missingOut) * (benchOut[0]?.nextGwXPts ?? 0) * 0.65,
+  // Exact bench-order auto-sub EV cascade (replaces flat 0.65 fudge)
+  const autoSubExpectedPts = computeExactAutoSubEV(
+    bestXI,
+    benchGkp,
+    benchOut,
+    (p) => p.nextGwXPts,
+    (p) => p.pPlay,
   );
 
   const capBundle = buildCaptainRecommendations(bestXI, 'squad', new Date().toISOString(), 0.35, jointDraws);
@@ -3757,9 +3759,10 @@ export function analyzeSquad(params: {
   });
 
   const netGain5GW = solved.plans[0]?.netGain5GW ?? 0;
+  const ftOptionVal = computeFtOptionValue(clampedFT);
   const recommendRoll =
     solved.plans[0]?.moves.length === 0 ||
-    (netGain5GW < 2.2 && flaggedPlayers.filter((p) => p.chanceOfPlaying < 50).length === 0);
+    (netGain5GW < ftOptionVal && flaggedPlayers.filter((p) => p.chanceOfPlaying < 50).length === 0);
 
   return {
     formation: bestFormation,
