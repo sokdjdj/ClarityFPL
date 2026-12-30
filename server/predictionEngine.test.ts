@@ -2515,6 +2515,109 @@ test('Phase 1.3: two-part club pStart invariants (healthy pre-availability vs po
   assert.ok(backupFv.pStart <= 0.05, `Zero-recent-minute backup GKP pStart ${backupFv.pStart} exceeds 0.05`);
 });
 
+test('Ongoing liveAuditGW emits provisional live audit row for started/finished fixtures only without contaminating finalized KPIs', () => {
+  const playerNames = new Map<number, string>();
+  const fixtures: FixtureRecord[] = [];
+  const allMatches: HistoricalPlayerMatch[] = [];
+  const posOf = (i: number): 'GKP' | 'DEF' | 'MID' | 'FWD' => (i < 2 ? 'GKP' : i < 7 ? 'DEF' : i < 12 ? 'MID' : 'FWD');
+
+  // 4 teams playing GW1..5 finalized, plus GW6 live (1 finished fixture: 1 vs 2, 1 upcoming: 3 vs 4)
+  for (let gw = 1; gw <= 6; gw++) {
+    const pairs: Array<[number, number, boolean, boolean]> = gw < 6
+      ? [[1, 2, true, true], [3, 4, true, true]]
+      : [[1, 2, true, true], [3, 4, false, false]]; // GW6: team 1v2 finished, 3v4 upcoming
+    pairs.forEach(([h, a, started, finished], pi) => {
+      fixtures.push({
+        id: gw * 10 + pi,
+        event: gw,
+        teamH: h,
+        teamA: a,
+        teamHScore: finished ? 2 : null,
+        teamAScore: finished ? 1 : null,
+        teamHDifficulty: 3,
+        teamADifficulty: 3,
+        finished,
+        finishedProvisional: finished,
+        started,
+        kickoffTime: `2026-09-${String(gw * 3).padStart(2, '0')}T14:00:00Z`,
+      });
+      for (const [teamId, oppId, wasHome] of [[h, a, true], [a, h, false]] as const) {
+        for (let i = 0; i < 14; i++) {
+          const pid = teamId * 100 + i;
+          playerNames.set(pid, `P${pid}`);
+          const played = i < 11;
+          allMatches.push({
+            playerId: pid,
+            teamId,
+            opponentId: oppId,
+            position: posOf(i),
+            event: gw,
+            wasHome,
+            minutes: !started ? 0 : played ? 90 : 0,
+            starts: !started ? 0 : played ? 1 : 0,
+            totalPoints: !started ? 0 : played ? (i % 3) + 2 : 0,
+            goalsScored: 0,
+            assists: 0,
+            cleanSheets: 0,
+            goalsConceded: started && played ? 1 : 0,
+            saves: 0,
+            yellowCards: 0,
+            redCards: 0,
+            bonus: 0,
+            bps: started && played ? 18 : 0,
+            creativity: started && played ? 10 : 0,
+            threat: started && played ? 10 : 0,
+            influence: started && played ? 15 : 0,
+            defCon: 0,
+            xG: started && played ? 0.2 : 0,
+            xA: started && played ? 0.1 : 0,
+            xGC: started && played ? 1.0 : 0,
+            kickoffTime: `2026-09-${String(gw * 3).padStart(2, '0')}T14:00:00Z`,
+          });
+        }
+      }
+    });
+  }
+
+  const base = runWalkForwardBacktest({
+    allMatches,
+    fixtures,
+    playerNames,
+    teamIds: [1, 2, 3, 4],
+    latestGW: 5,
+    isLiveGWInProgress: true,
+    window: 'season_ewma',
+  });
+  const withLive = runWalkForwardBacktest({
+    allMatches,
+    fixtures,
+    playerNames,
+    teamIds: [1, 2, 3, 4],
+    latestGW: 5,
+    isLiveGWInProgress: true,
+    liveAuditGW: 6,
+    window: 'season_ewma',
+  });
+
+  // Finalized summary metrics must be strictly unaffected by liveAuditGW
+  assert.equal(withLive.summary.evalRowCount, base.summary.evalRowCount);
+  assert.equal(withLive.summary.rmse, base.summary.rmse);
+  assert.equal(withLive.summary.baselineRmse, base.summary.baselineRmse);
+  assert.equal(withLive.summary.calibrationBias, base.summary.calibrationBias);
+  assert.equal(withLive.auditRows.length, base.auditRows.length + 1);
+
+  const liveRow = withLive.auditRows[withLive.auditRows.length - 1];
+  assert.equal(liveRow.gw, 6);
+  assert.equal(liveRow.status, 'live');
+  assert.equal(liveRow.isLive, true);
+  assert.equal(liveRow.fixturesPlayed, 1);
+  assert.equal(liveRow.fixturesTotal, 2);
+  // Only teams 1 & 2 (11 active each = 22) should be evaluated — upcoming teams 3 & 4 excluded
+  assert.equal(liveRow.activePlayers, 22);
+  assert.ok(Number.isFinite(liveRow.rmse) && liveRow.rmse >= 0);
+  assert.ok(liveRow.notes.includes('Provisional live'));
+});
+
 
 
 

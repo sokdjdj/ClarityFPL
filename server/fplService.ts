@@ -971,6 +971,8 @@ export async function getDashboardPayload(
   const evalLatestGW = bundle.isLiveGWInProgress
     ? Math.min(bundle.completedGW, officialCompletedGW)
     : Math.max(officialCompletedGW, bundle.completedGW);
+  const liveAuditGW =
+    bundle.isLiveGWInProgress && bundle.liveGWNumber > evalLatestGW ? bundle.liveGWNumber : null;
   const wf = runWalkForwardBacktest({
     allMatches,
     fixtures: fixtureRecords,
@@ -978,6 +980,7 @@ export async function getDashboardPayload(
     teamIds,
     latestGW: Math.max(4, evalLatestGW),
     isLiveGWInProgress: bundle.isLiveGWInProgress,
+    liveAuditGW,
     window,
     multiSeasonPriorsByPlayerId,
     defConDispersions: archive.defConDispersions,

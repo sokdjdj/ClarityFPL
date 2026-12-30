@@ -48,6 +48,11 @@ export function PredictionEngineView({
   const [sortBy, setSortBy] = useState<BreakdownSortKey>('nextGwXPts');
   const [sortAsc, setSortAsc] = useState(false);
 
+  const liveAuditRow = useMemo(
+    () => data.model.auditRows.find((r) => r.status === 'live') ?? null,
+    [data.model.auditRows],
+  );
+
   const auditRows = useMemo(() => {
     const rev = [...data.model.auditRows].reverse();
     return showAllAudit ? rev : rev.slice(0, 5);
@@ -149,7 +154,11 @@ export function PredictionEngineView({
               className="liquid-btn liquid-glass-plum inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-white disabled:opacity-60 whitespace-nowrap"
             >
               {syncing ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00FF87]" /> : <RefreshCw className="w-3.5 h-3.5 text-[#00FF87]" />}
-              <span>Refresh & Sync GW 1–{data.currentCompletedGW}</span>
+              <span>
+                {data.isLiveGWInProgress
+                  ? `Refresh & Sync GW 1–${data.liveGWNumber} (live)`
+                  : `Refresh & Sync GW 1–${data.currentCompletedGW}`}
+              </span>
             </button>
             <button
               type="button"
@@ -190,6 +199,7 @@ export function PredictionEngineView({
           <div className="text-xl font-semibold text-slate-900 mt-1">GW 4–{Math.max(4, data.currentCompletedGW)} Walk-Forward</div>
           <div className="text-xs font-mono text-slate-500 mt-1 tabular-nums">
             Spearman ρ = {data.model.spearman.toFixed(3)}
+            {liveAuditRow ? ` · +GW${liveAuditRow.gw} live` : ''}
           </div>
         </div>
         <div className="p-5">
@@ -272,7 +282,11 @@ export function PredictionEngineView({
             </thead>
             <tbody className="divide-y divide-slate-200/50 font-mono tabular-nums">
               {auditRows.map((row) => (
-                <tr key={row.gw} className="hover:bg-slate-50/60">
+                <tr
+                  key={row.gw}
+                  className={row.status === 'live' ? 'bg-amber-50/40 hover:bg-amber-50/70' : 'hover:bg-slate-50/60'}
+                  title={row.notes}
+                >
                   <td className="pl-6 pr-2 py-2.5 font-semibold text-slate-900 whitespace-nowrap">
                     GW{row.gw}
                     {row.postponedCount > 0 && (
@@ -300,13 +314,15 @@ export function PredictionEngineView({
                   </td>
                   <td className="pl-2 pr-6 py-2.5 text-right">
                     <span
-                      className={`inline-block px-2 py-0.5 rounded text-[10px] font-medium ${
+                      className={`inline-block px-2 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${
                         row.status === 'live'
-                          ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                          ? 'bg-amber-50 text-amber-800 border border-amber-300'
                           : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                       }`}
                     >
-                      {row.status === 'live' ? `live (${row.fixturesPlayed}/${row.fixturesTotal})` : row.status}
+                      {row.status === 'live'
+                        ? `live (${row.fixturesPlayed}/${row.fixturesTotal}${data.liveFixturesInPlay > 0 && row.gw === data.liveGWNumber ? `, ${data.liveFixturesInPlay} in play` : ''})`
+                        : row.status}
                     </span>
                   </td>
                 </tr>
@@ -314,6 +330,11 @@ export function PredictionEngineView({
             </tbody>
           </table>
         </div>
+        {liveAuditRow && (
+          <div className="px-6 py-2.5 border-t border-amber-200/60 bg-amber-50/40 text-[11px] text-amber-900">
+            GW{liveAuditRow.gw} row is provisional and evaluates started/finished fixtures only ({liveAuditRow.activePlayers} active player-fixtures) using pre-GW{liveAuditRow.gw} finalized models. It is excluded from training, calibration, and overall KPIs until finalized.
+          </div>
+        )}
       </section>
 
       {/* 4. 2-Column Analytics Grid */}
@@ -380,15 +401,24 @@ export function PredictionEngineView({
                 </>
               )}
 
-              {chartSeries.map((r, i) => (
-                <g key={r.gw}>
-                  <circle cx={xAt(i)} cy={yPct(r.preWithin2Pct)} r={3} fill="#059669" />
-                  <circle cx={xAt(i)} cy={yErr(r.preMedAE)} r={3} fill="#37003C" />
-                  <text x={xAt(i)} y={190} textAnchor="middle" fontSize={10} fill="#64748b" fontFamily="monospace">
-                    GW{r.gw}
-                  </text>
-                </g>
-              ))}
+              {chartSeries.map((r, i) => {
+                const isLivePt = r.status === 'live';
+                return (
+                  <g key={r.gw}>
+                    {isLivePt && (
+                      <>
+                        <circle cx={xAt(i)} cy={yPct(r.preWithin2Pct)} r={6} fill="none" stroke="#D97706" strokeWidth={1.2} strokeDasharray="2 2" />
+                        <circle cx={xAt(i)} cy={yErr(r.preMedAE)} r={6} fill="none" stroke="#D97706" strokeWidth={1.2} strokeDasharray="2 2" />
+                      </>
+                    )}
+                    <circle cx={xAt(i)} cy={yPct(r.preWithin2Pct)} r={3} fill={isLivePt ? '#D97706' : '#059669'} />
+                    <circle cx={xAt(i)} cy={yErr(r.preMedAE)} r={3} fill={isLivePt ? '#D97706' : '#37003C'} />
+                    <text x={xAt(i)} y={190} textAnchor="middle" fontSize={10} fill={isLivePt ? '#B45309' : '#64748b'} fontFamily="monospace" fontWeight={isLivePt ? 600 : 400}>
+                      GW{r.gw}{isLivePt ? '*' : ''}
+                    </text>
+                  </g>
+                );
+              })}
             </svg>
           </div>
         </section>

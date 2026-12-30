@@ -2952,11 +2952,13 @@ export function runWalkForwardBacktest(params: {
   priorSeasonTeamStrengths?: Map<number, TeamStrengths>;
   /** Offline evaluation only: return every out-of-sample row (prediction, features, outcome). */
   collectEvalRows?: boolean;
+  /** Ongoing live GW to audit provisionally (started/finished fixtures only) without contaminating finalized fit or summary KPIs. */
+  liveAuditGW?: number | null;
 }): WalkForwardResult {
   const {
     allMatches, fixtures, playerNames, teamIds, latestGW, isLiveGWInProgress, window,
     multiSeasonPriorsByPlayerId, defConDispersions = DEFAULT_DEFCON_DISPERSION,
-    priorSeasonTeamStrengths, collectEvalRows = false,
+    priorSeasonTeamStrengths, collectEvalRows = false, liveAuditGW = null,
   } = params;
   const evalRowsOut: WalkForwardEvalRow[] = [];
   const cfg = windowConfig(window);
@@ -3382,6 +3384,145 @@ export function runWalkForwardBacktest(params: {
 
   // Primary production model: v5-physics-logistic-dc
   const finalModels = fitV5PhysicsModel(latestGW + 1);
+
+  // Provisional ongoing-GW walk-forward audit (e.g. GW18 while matches are in play):
+  // Uses strictly finalized pre-GW models/scales/strengths (event <= latestGW) and evaluates ONLY
+  // started/finished fixtures. Never pushes into allPredsV5, calibration, Brier, or model fitting.
+  if (liveAuditGW !== null && liveAuditGW > latestGW) {
+    const liveFixtures = fixturesByEvent.get(liveAuditGW) ?? [];
+    const liveFixturesFinished = liveFixtures.filter((f) => isFixtureComplete(f)).length;
+    const liveFixturesInPlay = liveFixtures.filter((f) => f.started && !isFixtureComplete(f)).length;
+    const livePostponedCount = liveFixtures.filter((f) => f.kickoffTime === null).length;
+    const liveActiveKeys = new Set<string>();
+    for (const f of liveFixtures) {
+      if (f.started || isFixtureComplete(f)) {
+        liveActiveKeys.add(`${f.teamH}:${f.teamA}:1`);
+        liveActiveKeys.add(`${f.teamA}:${f.teamH}:0`);
+      }
+    }
+
+    if (liveActiveKeys.size > 0) {
+      const liveMatches = allMatches.filter(
+        (m) => m.event === liveAuditGW && liveActiveKeys.has(`${m.teamId}:${m.opponentId}:${m.wasHome ? 1 : 0}`),
+      );
+      const liveTeammatesAheadMap = computeTeammatesAheadPosMap(
+        allMatches.filter((m) => m.event < liveAuditGW),
+        liveAuditGW,
+      );
+      const liveStrengths = computeTeamStrengthsPreDeadline(
+        fixtures, liveAuditGW, teamIds, cfg.fitDecay, priorSeasonTeamStrengths, matchXGIndex, 0.65, hasOfficialFixtures,
+      );
+      const liveBuilt: EvalRow[] = [];
+
+      for (const m of liveMatches) {
+        const pHist = byPlayer.get(m.playerId) ?? [];
+        const prior = pHist.filter((h) => h.event < liveAuditGW);
+        if (prior.length === 0) continue;
+        if (!prior.some((h) => h.event >= liveAuditGW - 4 && h.minutes > 0)) continue;
+
+        const msPrior = multiSeasonPriorsByPlayerId?.get(m.playerId) ?? null;
+        const fv5 = extractPlayerFixtureFeatures({
+          playerId: m.playerId,
+          teamId: m.teamId,
+          position: m.position,
+          opponentId: m.opponentId,
+          wasHome: m.wasHome,
+          cutoffEvent: liveAuditGW,
+          targetKickoffTime: m.kickoffTime,
+          priorMatches: prior,
+          teamStrengths: liveStrengths,
+          fixtures,
+          window,
+          multiSeasonPrior: msPrior,
+          defConDispersions,
+          physicsScales: finalScalesV5,
+          minutesModel: finalMinutesModel,
+          teamRestCache,
+          horizon: 1,
+          teammatesAheadPosMins: liveTeammatesAheadMap.get(m.playerId) ?? 0,
+        });
+        const priorDesc = [...prior].sort((a, b) => b.event - a.event);
+        const recent5 = priorDesc.slice(0, 5);
+        const baselineLast5 = recent5.reduce((s, h) => s + h.totalPoints, 0) / recent5.length;
+        liveBuilt.push({
+          event: m.event,
+          playerId: m.playerId,
+          position: m.position,
+          fv5,
+          y: m.totalPoints,
+          baselineLast5,
+          match: m,
+        });
+      }
+
+      if (liveBuilt.length >= 5) {
+        const byClubFx = new Map<string, Array<{ position: Position; fv: FeatureVector }>>();
+        for (const r of liveBuilt) {
+          const key = `${r.match.teamId}:${r.match.opponentId}:${r.match.wasHome ? 1 : 0}`;
+          const arr = byClubFx.get(key);
+          if (arr) arr.push({ position: r.position, fv: r.fv5 });
+          else byClubFx.set(key, [{ position: r.position, fv: r.fv5 }]);
+        }
+        for (const clubEntries of byClubFx.values()) {
+          normalizeClubStartProbs(clubEntries, rules, 1);
+        }
+
+        const gPredV5: number[] = [];
+        const gAct: number[] = [];
+        const sqV5: number[] = [];
+        const sqBase: number[] = [];
+        const scoredV5: Array<{ id: number; name: string; proj: number; nextGwXPts: number; pPlay: number; actual: number; mins: number }> = [];
+
+        for (const r of liveBuilt) {
+          const p5Phys = predictFromModel(finalModels[r.position], r.fv5).expectedPoints;
+          gPredV5.push(p5Phys);
+          gAct.push(r.y);
+          sqV5.push((p5Phys - r.y) ** 2);
+          sqBase.push((r.baselineLast5 - r.y) ** 2);
+          scoredV5.push({
+            id: r.playerId,
+            name: playerNames.get(r.playerId) ?? `#${r.playerId}`,
+            proj: p5Phys,
+            nextGwXPts: p5Phys,
+            pPlay: r.fv5.pPlay,
+            actual: r.y,
+            mins: r.match.minutes,
+          });
+        }
+
+        const byProj = [...scoredV5].sort((a, b) => b.proj - a.proj);
+        const byActual = [...scoredV5].sort((a, b) => b.actual - a.actual);
+        const actualTop15 = new Set(byActual.slice(0, 15).map((p) => p.name));
+        const top5Hits = byProj.slice(0, 5).filter((p) => actualTop15.has(p.name)).length;
+        const absErr = gPredV5.map((p, i) => Math.abs(p - gAct[i]));
+
+        auditRows.push({
+          gw: liveAuditGW,
+          isLive: true,
+          postponedCount: livePostponedCount,
+          fixturesPlayed: liveFixturesFinished,
+          fixturesTotal: liveFixtures.length,
+          activePlayers: liveBuilt.length,
+          totalSquadPlayers: liveMatches.length,
+          preWithin2Pct: round1((absErr.filter((e) => e <= 2).length / liveBuilt.length) * 100),
+          preMedAE: round2(median(absErr)),
+          rmse: round2(Math.sqrt(sqV5.reduce((s, v) => s + v, 0) / liveBuilt.length)),
+          baselineRmse: round2(Math.sqrt(sqBase.reduce((s, v) => s + v, 0) / liveBuilt.length)),
+          mae: round2(absErr.reduce((s, v) => s + v, 0) / liveBuilt.length),
+          spearman: spearmanCorrelation(gPredV5, gAct),
+          bias: round2(gPredV5.reduce((s, p, i) => s + (p - gAct[i]), 0) / liveBuilt.length),
+          topPickName: byProj[0]?.name ?? '—',
+          topPickProj: round2(byProj[0]?.proj ?? 0),
+          topPickActual: byProj[0]?.actual ?? 0,
+          actualTopName: byActual[0]?.name ?? '—',
+          actualTopPts: byActual[0]?.actual ?? 0,
+          top5CapturePct: round1((top5Hits / 5) * 100),
+          notes: `Provisional live (${liveFixturesFinished}/${liveFixtures.length} FT${liveFixturesInPlay > 0 ? `, ${liveFixturesInPlay} live` : ''}) — started/finished fixtures only; excluded from fit & finalized KPIs`,
+          status: 'live',
+        });
+      }
+    }
+  }
 
   const rmseOf = (ps: number[]) => (ps.length > 0 ? Math.sqrt(ps.reduce((s, p, i) => s + (p - allActuals[i]) ** 2, 0) / ps.length) : 0);
   const v5Rmse = rmseOf(allPredsV5);
