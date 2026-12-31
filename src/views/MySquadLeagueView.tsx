@@ -28,7 +28,7 @@ import type {
 } from '../types/fpl';
 import { FdrBadge } from '../components/FdrBadge';
 import { CaptainView } from './CaptainView';
-import { validatePendingTransferCandidate } from '../utils/pendingTransfers';
+import { buildPendingTransfersFromPackage, validatePendingTransferCandidate } from '../utils/pendingTransfers';
 
 interface MySquadLeagueViewProps {
   data: DashboardPayload;
@@ -82,6 +82,28 @@ export function MySquadLeagueView({
   const [scenarioCaptainsSquad, setScenarioCaptainsSquad] = useState<CaptainRecommendationBundle | null>(null);
   const [loadingScenario, setLoadingScenario] = useState(false);
 
+  // Manual optimizer money/state overrides (labeled "manual" when set)
+  const [moneyOverrideOpen, setMoneyOverrideOpen] = useState(false);
+  const [bankOverride, setBankOverride] = useState<string>('');
+  const [ftOverride, setFtOverride] = useState<string>('');
+  const [sellPriceOverrides, setSellPriceOverrides] = useState<Record<number, string>>({});
+  const [planApplyMsg, setPlanApplyMsg] = useState<string | null>(null);
+
+  const parsedBankOverride = bankOverride.trim() !== '' && Number.isFinite(Number(bankOverride)) && Number(bankOverride) >= 0 ? Number(bankOverride) : null;
+  const parsedFtOverride = ftOverride.trim() !== '' && Number.isFinite(Number(ftOverride)) && Number(ftOverride) >= 0 ? Math.min(5, Math.round(Number(ftOverride))) : null;
+  const parsedSellOverrides = useMemo(() => {
+    const out: Record<number, number> = {};
+    for (const [k, v] of Object.entries(sellPriceOverrides)) {
+      const id = Number(k);
+      const val = Number(v);
+      if (Number.isFinite(id) && v.trim() !== '' && Number.isFinite(val) && val > 0) {
+        out[id] = Math.round(val * 10) / 10;
+      }
+    }
+    return out;
+  }, [sellPriceOverrides]);
+  const hasMoneyOverrides = parsedBankOverride !== null || parsedFtOverride !== null || Object.keys(parsedSellOverrides).length > 0;
+
   // Mini-league state
   const [leagueIdInput, setLeagueIdInput] = useState('314');
   const [leagueData, setLeagueData] = useState<LeagueStandingsResponse | null>(null);
@@ -93,7 +115,7 @@ export function MySquadLeagueView({
 
   const whatIfCount = Object.keys(whatIfSchedule).length;
   const overrideCount = Object.keys(manualOverrides).length;
-  const hasScenario = whatIfCount > 0 || overrideCount > 0;
+  const hasScenario = whatIfCount > 0 || overrideCount > 0 || hasMoneyOverrides;
   const activeRecs = hasScenario && scenarioRecs ? scenarioRecs : managerData ? managerData.recommendation : customRecs;
   const activeCaptainsSquad =
     hasScenario && scenarioCaptainsSquad
@@ -112,20 +134,23 @@ export function MySquadLeagueView({
     }
     let cancelled = false;
     setLoadingScenario(true);
-    const sellingPrices = managerData
+    const baseSellingPrices = managerData
       ? Object.fromEntries(managerData.picks.filter((pk) => pk.sellingPrice > 0).map((pk) => [pk.element, pk.sellingPrice]))
-      : undefined;
+      : {};
+    const mergedSellingPrices = { ...baseSellingPrices, ...parsedSellOverrides };
+    const effectiveBank = parsedBankOverride ?? (managerData ? managerData.bank : customBank);
+    const effectiveFt = parsedFtOverride ?? (managerData ? managerData.freeTransfers : 1);
     fetch('/api/fpl/squad-analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         playerIds: ids,
-        bank: managerData ? managerData.bank : customBank,
+        bank: effectiveBank,
         window: data.window,
         whatIfSchedule,
         manualOverrides,
-        freeTransfers: managerData ? managerData.freeTransfers : 1,
-        sellingPrices,
+        freeTransfers: effectiveFt,
+        sellingPrices: Object.keys(mergedSellingPrices).length > 0 ? mergedSellingPrices : undefined,
       }),
     })
       .then(async (res) => {
@@ -149,7 +174,7 @@ export function MySquadLeagueView({
     return () => {
       cancelled = true;
     };
-  }, [managerData, customIds, customBank, data.window, whatIfSchedule, manualOverrides, hasScenario]);
+  }, [managerData, customIds, customBank, data.window, whatIfSchedule, manualOverrides, hasScenario, parsedBankOverride, parsedFtOverride, parsedSellOverrides]);
 
   const loadLeague = async (idStr: string) => {
     const id = Number(idStr.trim());
@@ -1012,54 +1037,317 @@ export function MySquadLeagueView({
             )}
 
             <div className="liquid-glass rounded-3xl overflow-hidden">
-            <div className="px-6 py-4 border-b border-slate-200/60 flex items-center justify-between gap-4">
+            <div className="px-6 py-4 border-b border-slate-200/60 flex flex-wrap items-start justify-between gap-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  Multi-GW Transfer &amp; Chip Plans (Next 5–6 GWs)
+                  Multi-GW Transfer Packages ({activeRecs.horizonGWs ?? 6}-GW Horizon)
+                  {activeRecs.solverEngine === 'milp' && (
+                    <span className="ml-2 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-[#37003C]/10 text-[#37003C]">
+                      HiGHS MILP{(activeRecs.solverGap ?? 0) > 1e-4 ? ` · gap ${((activeRecs.solverGap ?? 0) * 100).toFixed(1)}%` : ''}
+                    </span>
+                  )}
+                  {activeRecs.solverEngine === 'heuristic_fallback' && (
+                    <span className="ml-2 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                      Heuristic fallback
+                    </span>
+                  )}
                   {hasScenario && (
                     <span className="ml-2 text-xs font-mono font-medium text-[#37003C]">
-                      · What-If Preview
+                      · Preview
                     </span>
                   )}
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Legal plans respecting selling prices, bank, max 3/club, banked FTs ({activeRecs.freeTransfers}, max 5), −4 hits, and auto-sub EV (+{activeRecs.autoSubExpectedPts.toFixed(2)} xPts).
+                <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span>
+                    Bank: £{(parsedBankOverride ?? activeRecs.bank).toFixed(1)}m{' '}
+                    <span className="font-mono text-[10px] px-1 rounded bg-slate-100 text-slate-600">
+                      {parsedBankOverride !== null ? 'manual' : managerData?.bankSource ?? 'reconstructed'}
+                    </span>
+                  </span>
+                  <span>
+                    FTs: {parsedFtOverride ?? activeRecs.freeTransfers}/5{' '}
+                    <span className="font-mono text-[10px] px-1 rounded bg-slate-100 text-slate-600">
+                      {parsedFtOverride !== null ? 'manual' : managerData?.ftSource ?? 'reconstructed'}
+                    </span>
+                  </span>
+                  <span>· Auto-sub EV +{activeRecs.autoSubExpectedPts.toFixed(2)}</span>
+                  {activeRecs.shadowBankPlusHalfM !== null && activeRecs.shadowBankPlusHalfM !== undefined && (
+                    <span className="font-mono text-[10px] text-slate-600">
+                      · +£0.5m ITB ≈ +{activeRecs.shadowBankPlusHalfM.toFixed(1)} xPts
+                    </span>
+                  )}
                 </p>
               </div>
-              <div className="text-right font-mono tabular-nums shrink-0">
-                <div className={`text-base font-semibold ${activeRecs.netGain5GW > 0 ? 'text-emerald-700' : 'text-slate-600'}`}>
-                  {activeRecs.netGain5GW > 0 ? `+${activeRecs.netGain5GW.toFixed(1)}` : '0.0'} xPts
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setMoneyOverrideOpen((v) => !v)}
+                  className="px-2.5 py-1 rounded-lg bg-white/80 border border-slate-200 text-[11px] font-medium text-slate-700 hover:text-[#37003C]"
+                >
+                  {moneyOverrideOpen ? 'Hide Overrides' : 'Edit Bank / FT / Sell'}
+                </button>
+                <div className="text-right font-mono tabular-nums">
+                  <div className={`text-base font-semibold ${activeRecs.netGain5GW > 0 ? 'text-emerald-700' : 'text-slate-600'}`}>
+                    {activeRecs.netGain5GW > 0 ? `+${activeRecs.netGain5GW.toFixed(1)}` : '0.0'} xPts
+                  </div>
+                  <div className="text-[10px] text-slate-500">best {activeRecs.horizonGWs ?? 6}-GW net</div>
                 </div>
-                <div className="text-[10px] text-slate-500">best net gain</div>
               </div>
             </div>
 
-            {activeRecs.multiGwPlans && activeRecs.multiGwPlans.length > 0 && (
-              <div className="px-6 py-4 border-b border-slate-200/60 bg-white/35 grid grid-cols-1 md:grid-cols-3 gap-3">
-                {activeRecs.multiGwPlans.map((plan) => (
-                  <div
-                    key={plan.rank}
-                    className={`rounded-2xl p-3.5 border text-xs space-y-1.5 ${
-                      plan.rank === 1
-                        ? 'bg-[#37003C]/[0.05] border-[#37003C]/25'
-                        : 'bg-white/70 border-slate-200/70'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${plan.rank === 1 ? 'bg-[#37003C] text-[#00FF87]' : 'bg-slate-200 text-slate-700'}`}>
-                        {plan.rank === 1 ? 'Best' : `Alt #${plan.rank}`}
-                      </span>
-                      <span className={`font-mono font-semibold tabular-nums ${plan.netGain5GW > 0 ? 'text-emerald-700' : 'text-slate-600'}`}>
-                        {plan.netGain5GW > 0 ? `+${plan.netGain5GW.toFixed(1)}` : plan.netGain5GW.toFixed(1)} net
-                      </span>
-                    </div>
-                    <div className="font-semibold text-slate-900 leading-snug">{plan.label}</div>
-                    <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                      FT: {plan.freeTransfersUsed} · Hits: {plan.hitsTaken > 0 ? `-${plan.hitCost}` : '0'} · Bank: £{plan.bankRemaining.toFixed(1)}m · Risk: {Math.round(plan.minutesRiskAvg * 100)}%
-                    </div>
+            {moneyOverrideOpen && (
+              <div className="px-6 py-4 border-b border-slate-200/60 bg-slate-50/70 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="flex items-center gap-1.5 text-slate-700">
+                    <span>Bank (£m)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={bankOverride}
+                      onChange={(e) => setBankOverride(e.target.value)}
+                      placeholder={String(managerData ? managerData.bank : customBank)}
+                      className="w-20 px-2 py-1 rounded-lg bg-white border border-slate-200 font-mono text-xs tabular-nums"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1.5 text-slate-700">
+                    <span>Free Transfers</span>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="5"
+                      value={ftOverride}
+                      onChange={(e) => setFtOverride(e.target.value)}
+                      placeholder={String(activeRecs.freeTransfers)}
+                      className="w-16 px-2 py-1 rounded-lg bg-white border border-slate-200 font-mono text-xs tabular-nums"
+                    />
+                  </label>
+                  {hasMoneyOverrides && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBankOverride('');
+                        setFtOverride('');
+                        setSellPriceOverrides({});
+                      }}
+                      className="text-[11px] font-medium text-rose-700 hover:underline"
+                    >
+                      Reset overrides
+                    </button>
+                  )}
+                </div>
+                {managerData && (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+                    {managerData.picks.map((pk) => {
+                      const pl = data.players.find((x) => x.id === pk.element);
+                      if (!pl) return null;
+                      const src = sellPriceOverrides[pk.element]?.trim()
+                        ? 'manual'
+                        : pk.priceSource ?? 'reconstructed';
+                      return (
+                        <label
+                          key={pk.element}
+                          className="rounded-lg bg-white border border-slate-200/80 px-2 py-1.5 flex flex-col gap-1"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[11px] font-medium text-slate-800 truncate">{pl.webName}</span>
+                            <span className="font-mono text-[9px] text-slate-500">{src}</span>
+                          </div>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="3.5"
+                            placeholder={pk.sellingPrice.toFixed(1)}
+                            value={sellPriceOverrides[pk.element] ?? ''}
+                            onChange={(e) =>
+                              setSellPriceOverrides((prev) => ({ ...prev, [pk.element]: e.target.value }))
+                            }
+                            aria-label={`Selling price for ${pl.webName}`}
+                            className="w-full px-1.5 py-0.5 rounded bg-slate-50 border border-slate-200 font-mono text-[11px] tabular-nums"
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
-                ))}
+                )}
               </div>
+            )}
+
+            {managerData?.restoredFromFreeHit && (
+              <div className="px-6 py-2.5 border-b border-amber-200 bg-amber-50/70 text-[11px] text-amber-900">
+                Restored your permanent squad and bank from the gameweek before your GW{managerData.lastFreeHitGw} Free Hit.
+              </div>
+            )}
+
+            {planApplyMsg && (
+              <div className="px-6 py-2 border-b border-emerald-200 bg-emerald-50 text-[11px] text-emerald-800 flex items-center justify-between">
+                <span>{planApplyMsg}</span>
+                <button type="button" onClick={() => setPlanApplyMsg(null)} aria-label="Dismiss notice">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {activeRecs.transferPackages && activeRecs.transferPackages.length > 0 ? (
+              <div className="px-6 py-4 border-b border-slate-200/60 bg-white/35 grid grid-cols-1 md:grid-cols-2 gap-3">
+                {activeRecs.transferPackages.slice(0, 4).map((pkg, idx) => {
+                  const isTop = idx === 0;
+                  const sellById = new Map(pkg.sells.map((s) => [s.playerId, s]));
+                  const buyById = new Map(pkg.buys.map((b) => [b.playerId, b]));
+                  const canApply = Boolean(managerData && onAddPendingTransfer && pkg.buys.length > 0);
+                  const gapTag =
+                    pkg.solverStatus === 'optimal' && pkg.solverGap <= 1e-4
+                      ? 'optimal'
+                      : pkg.solverStatus === 'heuristic'
+                        ? 'heuristic'
+                        : `gap ${(pkg.solverGap * 100).toFixed(1)}%`;
+
+                  return (
+                    <div
+                      key={`${pkg.gw}-${idx}-${pkg.buys.map((b) => b.playerId).join(',')}`}
+                      className={`rounded-2xl p-3.5 border text-xs space-y-2 ${
+                        isTop
+                          ? 'bg-[#37003C]/[0.05] border-[#37003C]/25'
+                          : 'bg-white/75 border-slate-200/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                              isTop ? 'bg-[#37003C] text-[#00FF87]' : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {isTop ? 'Recommended' : `Option ${idx + 1}`}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-500">{gapTag}</span>
+                        </div>
+                        <span
+                          className={`font-mono font-semibold tabular-nums ${
+                            pkg.gainVsRoll > 0 ? 'text-emerald-700' : 'text-slate-600'
+                          }`}
+                        >
+                          {pkg.gainVsRoll > 0 ? '+' : ''}
+                          {pkg.gainVsRoll.toFixed(1)} net
+                        </span>
+                      </div>
+
+                      <div className="font-semibold text-slate-900 leading-snug">{pkg.label}</div>
+
+                      {pkg.moveRoles.length > 0 && (
+                        <div className="space-y-1">
+                          {pkg.moveRoles.map((mr) => {
+                            const outP = data.players.find((p) => p.id === mr.outPlayerId);
+                            const inP = data.players.find((p) => p.id === mr.inPlayerId);
+                            const s = sellById.get(mr.outPlayerId);
+                            const b = buyById.get(mr.inPlayerId);
+                            if (!outP || !inP || !s || !b) return null;
+                            return (
+                              <div
+                                key={`${mr.outPlayerId}-${mr.inPlayerId}`}
+                                className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-white/90 border border-slate-200/60 px-2 py-1"
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`font-mono text-[9px] font-semibold uppercase px-1 py-0.5 rounded ${
+                                      mr.role === 'funder'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : mr.role === 'upgrade'
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : 'bg-slate-100 text-slate-700'
+                                    }`}
+                                  >
+                                    {mr.role}
+                                  </span>
+                                  <span className="truncate font-medium text-slate-800">
+                                    {outP.webName} → {inP.webName}
+                                  </span>
+                                </div>
+                                <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                                  £{s.sellPrice.toFixed(1)}m ({s.source}) → £{b.price.toFixed(1)}m
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                        FT: {pkg.freeUsed} · Hits: {pkg.hits > 0 ? `-${pkg.hits * 4}` : '0'} · Bank: £{pkg.bankBefore.toFixed(1)}m → £{pkg.bankAfter.toFixed(1)}m · Win: {Math.round(pkg.winRate * 100)}%
+                      </div>
+
+                      <p className="text-[11px] text-slate-600 leading-snug">{pkg.explanation}</p>
+
+                      {pkg.provisionalWeeks && pkg.provisionalWeeks.length > 0 && (
+                        <div className="text-[10px] font-mono text-slate-500">
+                          Provisional later GWs:{' '}
+                          {pkg.provisionalWeeks
+                            .map((pw) => `GW${pw.gw} (${pw.buys.length} move${pw.buys.length === 1 ? '' : 's'})`)
+                            .join(' · ')}
+                        </div>
+                      )}
+
+                      {pkg.priceRiskWarnings.length > 0 && (
+                        <div className="text-[10px] text-amber-800 bg-amber-50 border border-amber-200/70 rounded-lg px-2 py-1">
+                          {pkg.priceRiskWarnings[0]}
+                        </div>
+                      )}
+
+                      {canApply && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!managerData || !onAddPendingTransfer) return;
+                            const staged = buildPendingTransfersFromPackage({
+                              entryId: managerData.entryId,
+                              targetGW: pkg.gw,
+                              sells: pkg.sells,
+                              buys: pkg.buys,
+                              moveRoles: pkg.moveRoles,
+                            });
+                            for (const tr of staged) onAddPendingTransfer(tr);
+                            setPlanApplyMsg(
+                              `Staged ${staged.length} week-0 transfer${staged.length === 1 ? '' : 's'} for GW${pkg.gw}.`,
+                            );
+                          }}
+                          className="liquid-btn w-full py-1.5 rounded-lg bg-[#37003C] text-[#00FF87] text-[11px] font-semibold hover:opacity-95"
+                        >
+                          Apply plan ({pkg.buys.length} move{pkg.buys.length === 1 ? '' : 's'})
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              activeRecs.multiGwPlans && activeRecs.multiGwPlans.length > 0 && (
+                <div className="px-6 py-4 border-b border-slate-200/60 bg-white/35 grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {activeRecs.multiGwPlans.map((plan) => (
+                    <div
+                      key={plan.rank}
+                      className={`rounded-2xl p-3.5 border text-xs space-y-1.5 ${
+                        plan.rank === 1
+                          ? 'bg-[#37003C]/[0.05] border-[#37003C]/25'
+                          : 'bg-white/70 border-slate-200/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${plan.rank === 1 ? 'bg-[#37003C] text-[#00FF87]' : 'bg-slate-200 text-slate-700'}`}>
+                          {plan.rank === 1 ? 'Best' : `Alt #${plan.rank}`}
+                        </span>
+                        <span className={`font-mono font-semibold tabular-nums ${plan.netGain5GW > 0 ? 'text-emerald-700' : 'text-slate-600'}`}>
+                          {plan.netGain5GW > 0 ? `+${plan.netGain5GW.toFixed(1)}` : plan.netGain5GW.toFixed(1)} net
+                        </span>
+                      </div>
+                      <div className="font-semibold text-slate-900 leading-snug">{plan.label}</div>
+                      <div className="font-mono text-[10px] text-slate-500 tabular-nums">
+                        FT: {plan.freeTransfersUsed} · Hits: {plan.hitsTaken > 0 ? `-${plan.hitCost}` : '0'} · Bank: £{plan.bankRemaining.toFixed(1)}m · Risk: {Math.round(plan.minutesRiskAvg * 100)}%
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
             )}
 
             {activeRecs.transferSuggestions.length === 0 ? (

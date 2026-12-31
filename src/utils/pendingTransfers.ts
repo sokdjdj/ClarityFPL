@@ -2,8 +2,10 @@ import type { ManagerProfileResponse, PendingTransfer, PlayerPrediction, Positio
 
 const PENDING_TRANSFERS_KEY = 'pitchmetric_pending_transfers_v1';
 
+const toTenths = (v: number): number => (Number.isFinite(v) ? Math.round(v * 10) : 0);
+const fromTenths = (t: number): number => (Number.isFinite(t) ? Math.round(t) / 10 : 0);
 function round1(v: number): number {
-  return Math.round(v * 10) / 10;
+  return fromTenths(toTenths(v));
 }
 
 export function loadAllPendingTransfers(): PendingTransfer[] {
@@ -81,7 +83,8 @@ export function validatePendingTransferCandidate(params: {
   outSellPrice: number;
 }): { valid: boolean; reason?: string; resultingBank: number } {
   const { currentSquadPlayers, outPlayer, inPlayer, currentBank, outSellPrice } = params;
-  const resultingBank = round1(currentBank + outSellPrice - inPlayer.price);
+  const resultingBankTenths = toTenths(currentBank) + toTenths(outSellPrice) - toTenths(inPlayer.price);
+  const resultingBank = fromTenths(resultingBankTenths);
 
   if (outPlayer.id === inPlayer.id) {
     return { valid: false, reason: 'Select a different incoming player.', resultingBank };
@@ -158,22 +161,26 @@ export function applyPendingTransfersToManager(
     if (!outPlayer || !inPlayer) continue;
     if (outPlayer.position !== inPlayer.position) continue;
 
-    const outSell =
+    const outSellTenths =
       sellingPrices[tr.outPlayerId] > 0
-        ? sellingPrices[tr.outPlayerId]
+        ? toTenths(sellingPrices[tr.outPlayerId])
         : tr.outPrice > 0
-          ? tr.outPrice
-          : outPlayer.price;
-    const inBuy = inPlayer.price;
+          ? toTenths(tr.outPrice)
+          : toTenths(outPlayer.price);
+    const inBuyTenths = toTenths(inPlayer.price);
+    const outSell = fromTenths(outSellTenths);
+    const inBuy = fromTenths(inBuyTenths);
 
     picks[outIdx] = {
       ...picks[outIdx],
       element: tr.inPlayerId,
       sellingPrice: inBuy,
+      purchasePrice: inBuy,
+      priceSource: 'manual',
     };
     delete sellingPrices[tr.outPlayerId];
     sellingPrices[tr.inPlayerId] = inBuy;
-    bank = round1(Math.max(0, bank + outSell - inBuy));
+    bank = fromTenths(Math.max(0, toTenths(bank) + outSellTenths - inBuyTenths));
     freeTransfers = Math.max(0, freeTransfers - 1);
 
     appliedTransfers.push(tr);
@@ -284,4 +291,58 @@ export function buildInstantPendingLineup(
     freeTransfers,
     flaggedPlayers,
   };
+}
+
+/**
+ * Stages every move in a TransferPackage's week-0 instruction together as PendingTransfer items
+ * using exact integer-tenths prices.
+ */
+export function buildPendingTransfersFromPackage(params: {
+  entryId: number;
+  targetGW: number;
+  sells: Array<{ playerId: number; sellPrice: number }>;
+  buys: Array<{ playerId: number; price: number }>;
+  moveRoles?: Array<{ outPlayerId: number; inPlayerId: number }>;
+}): PendingTransfer[] {
+  const { entryId, targetGW, sells, buys, moveRoles } = params;
+  const now = new Date().toISOString();
+  const pairs: Array<{ outId: number; outPrice: number; inId: number; inPrice: number }> = [];
+
+  if (moveRoles && moveRoles.length === sells.length && moveRoles.length === buys.length) {
+    const sellById = new Map(sells.map((s) => [s.playerId, s.sellPrice]));
+    const buyById = new Map(buys.map((b) => [b.playerId, b.price]));
+    for (const mr of moveRoles) {
+      const outPrice = sellById.get(mr.outPlayerId);
+      const inPrice = buyById.get(mr.inPlayerId);
+      if (outPrice !== undefined && inPrice !== undefined) {
+        pairs.push({
+          outId: mr.outPlayerId,
+          outPrice: fromTenths(toTenths(outPrice)),
+          inId: mr.inPlayerId,
+          inPrice: fromTenths(toTenths(inPrice)),
+        });
+      }
+    }
+  } else {
+    const n = Math.min(sells.length, buys.length);
+    for (let i = 0; i < n; i++) {
+      pairs.push({
+        outId: sells[i].playerId,
+        outPrice: fromTenths(toTenths(sells[i].sellPrice)),
+        inId: buys[i].playerId,
+        inPrice: fromTenths(toTenths(buys[i].price)),
+      });
+    }
+  }
+
+  return pairs.map((pr, idx) => ({
+    id: `pkg-${entryId}-${targetGW}-${pr.outId}-${pr.inId}-${Date.now()}-${idx}`,
+    entryId,
+    targetGW,
+    outPlayerId: pr.outId,
+    inPlayerId: pr.inId,
+    outPrice: pr.outPrice,
+    inPrice: pr.inPrice,
+    createdAt: now,
+  }));
 }

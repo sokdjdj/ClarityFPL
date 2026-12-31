@@ -374,14 +374,13 @@ export function paretoPruneCandidates(
   const byPosTeam = new Map<string, PlayerPrediction[]>();
   for (const p of allPlayers) {
     if (ownedIds.has(p.id)) continue;
-    // Dominance-safe filtering (Stage 5): only skip zero-EV players; keep doubtful/low-min players
-    // so Pareto dominance strictly governs pruning without discarding valid EV optima.
+    // Keep zero-xPts cheap bench fodder (<= £4.5m) so the optimizer can always free cash (fixes Defect 3).
     let maxW = 0;
     for (let w = fromWeek; w < horizonGWs; w++) {
       const vw = getWeekXPts(p, w, horizonGWs);
       if (vw > maxW) maxW = vw;
     }
-    if (maxW <= 0.01) continue;
+    if (maxW <= 0.01 && p.price > 4.5 + 1e-4) continue;
     const key = `${p.position}:${p.teamId}`;
     const arr = byPosTeam.get(key);
     if (arr) arr.push(p);
@@ -446,6 +445,7 @@ export function buildHeuristicChipSquad(
   targetWeek: number,
   horizonGWs: number,
   singleWeekOnly: boolean,
+  ownedSellPrices?: Map<number, number>,
 ): { squad: PlayerPrediction[]; bank: number; score: number } | null {
   const rules = FPL_2026_27_RULES.squadLimits;
   const evalFn = (p: PlayerPrediction) => {
@@ -454,10 +454,13 @@ export function buildHeuristicChipSquad(
     for (let w = targetWeek; w < horizonGWs; w++) s += getWeekXPts(p, w, horizonGWs);
     return s;
   };
+  // Keeping an already-owned player costs their selling price; buying an unowned player costs market price.
+  const costOf = (p: PlayerPrediction) =>
+    ownedSellPrices?.has(p.id) ? (ownedSellPrices.get(p.id) ?? p.price) : p.price;
 
-  // Dominance-safe filtering (Stage 5): only exclude strictly zero-EV players
+  // Dominance-safe filtering (Stage 5): only exclude strictly zero-EV non-fodder players
   const candidates = allPlayers
-    .filter((p) => evalFn(p) > 0.01 || p.price <= 4.5)
+    .filter((p) => evalFn(p) > 0.01 || costOf(p) <= 4.5 || ownedSellPrices?.has(p.id))
     .sort((a, b) => evalFn(b) - evalFn(a));
 
   const picked: PlayerPrediction[] = [];
@@ -466,12 +469,12 @@ export function buildHeuristicChipSquad(
   const pickedIds = new Set<number>();
   let spent = 0;
 
-  // Seed with cheapest legal 15 first, then iteratively upgrade toward max horizon/week value
+  // Seed with cheapest legal 15 first (using costOf so retaining owned players is always affordable)
   for (const pos of ['GKP', 'DEF', 'MID', 'FWD'] as Position[]) {
     const need = rules.counts[pos];
     const cheapPool = candidates
       .filter((p) => p.position === pos)
-      .sort((a, b) => a.price - b.price || evalFn(b) - evalFn(a));
+      .sort((a, b) => costOf(a) - costOf(b) || evalFn(b) - evalFn(a));
     for (const p of cheapPool) {
       if (counts[pos] >= need) break;
       const cCnt = clubs.get(p.teamId) ?? 0;
@@ -480,7 +483,7 @@ export function buildHeuristicChipSquad(
       pickedIds.add(p.id);
       counts[pos]++;
       clubs.set(p.teamId, cCnt + 1);
-      spent += p.price;
+      spent += costOf(p);
     }
   }
   if (picked.length < 15 || spent > totalBudget + 1e-4) return null;
@@ -494,9 +497,9 @@ export function buildHeuristicChipSquad(
     for (let oi = 0; oi < picked.length; oi++) {
       const outP = picked[oi];
       const outVal = evalFn(outP);
-      const maxInPrice = outP.price + bank + 1e-4;
+      const maxInPrice = costOf(outP) + bank + 1e-4;
       for (const inP of candidates) {
-        if (inP.position !== outP.position || pickedIds.has(inP.id) || inP.price > maxInPrice) continue;
+        if (inP.position !== outP.position || pickedIds.has(inP.id) || costOf(inP) > maxInPrice) continue;
         const cCnt = clubs.get(inP.teamId) ?? 0;
         const effCnt = inP.teamId === outP.teamId ? cCnt - 1 : cCnt;
         if (effCnt >= rules.maxPerClub) continue;
@@ -515,7 +518,7 @@ export function buildHeuristicChipSquad(
     pickedIds.add(bestIn.id);
     clubs.set(old.teamId, (clubs.get(old.teamId) ?? 1) - 1);
     clubs.set(bestIn.teamId, (clubs.get(bestIn.teamId) ?? 0) + 1);
-    bank += old.price - bestIn.price;
+    bank += costOf(old) - costOf(bestIn);
   }
 
   // Pass 2: Bounded 2-opt budget-redistribution swaps with price-bucketed candidate coverage
@@ -528,13 +531,13 @@ export function buildHeuristicChipSquad(
     for (const cap of chipBuckets) {
       let added = 0;
       for (const p of posPool) {
-        if (p.price <= cap + 1e-4) {
+        if (costOf(p) <= cap + 1e-4) {
           merged.set(p.id, p);
           if (++added >= 5) break;
         }
       }
     }
-    const topCheap = [...posPool].sort((a, b) => a.price - b.price || evalFn(b) - evalFn(a)).slice(0, 10);
+    const topCheap = [...posPool].sort((a, b) => costOf(a) - costOf(b) || evalFn(b) - evalFn(a)).slice(0, 10);
     for (const p of topCheap) merged.set(p.id, p);
     shortByPos[pos] = Array.from(merged.values());
   }
@@ -547,13 +550,13 @@ export function buildHeuristicChipSquad(
       const valI = evalFn(outI);
       for (let j = i + 1; j < picked.length; j++) {
         const outJ = picked[j];
-        const pairBudget = outI.price + outJ.price + bank + 1e-4;
+        const pairBudget = costOf(outI) + costOf(outJ) + bank + 1e-4;
         const outSum = valI + evalFn(outJ);
         for (const inI of shortByPos[outI.position]) {
-          if (pickedIds.has(inI.id) || inI.price > pairBudget - 3.8) continue;
+          if (pickedIds.has(inI.id) || costOf(inI) > pairBudget - 3.8) continue;
           for (const inJ of shortByPos[outJ.position]) {
             if (inJ.id === inI.id || pickedIds.has(inJ.id)) continue;
-            if (inI.price + inJ.price > pairBudget) continue;
+            if (costOf(inI) + costOf(inJ) > pairBudget) continue;
             const gain = evalFn(inI) + evalFn(inJ) - outSum;
             if (gain <= bestGain) continue;
             // Verify <=3/club after both replacements
@@ -589,7 +592,7 @@ export function buildHeuristicChipSquad(
     clubs.set(oldJ.teamId, (clubs.get(oldJ.teamId) ?? 1) - 1);
     clubs.set(bestSwap.inI.teamId, (clubs.get(bestSwap.inI.teamId) ?? 0) + 1);
     clubs.set(bestSwap.inJ.teamId, (clubs.get(bestSwap.inJ.teamId) ?? 0) + 1);
-    bank += oldI.price + oldJ.price - bestSwap.inI.price - bestSwap.inJ.price;
+    bank += costOf(oldI) + costOf(oldJ) - costOf(bestSwap.inI) - costOf(bestSwap.inJ);
   }
 
   const leg = validateSquadLegality(picked, bank);
@@ -1208,7 +1211,8 @@ export function solveMultiGwTransferPlans(params: {
         if (targetGw > halfEndGw) break;
         // Official rule: no back-to-back Free Hit (including GW19 -> GW20)
         if (lastFreeHitGw !== null && targetGw === lastFreeHitGw + 1) continue;
-        const fh = buildHeuristicChipSquad(allPlayers, totalSellBudget, w, H, true);
+        const ownedSellMap = new Map<number, number>(squadPlayers.map((p) => [p.id, getSellPrice(p, initialIds)]));
+        const fh = buildHeuristicChipSquad(allPlayers, totalSellBudget, w, H, true, ownedSellMap);
         if (!fh) continue;
         // Free Hit reverts to original squad for weeks > w, so net horizon gain is strictly week w delta
         const g = fh.score - holdWeeklyScores[w];
@@ -1235,7 +1239,8 @@ export function solveMultiGwTransferPlans(params: {
       for (let w = 0; w < H; w++) {
         const targetGw = nextGwNumber + w;
         if (targetGw > halfEndGw) break;
-        const wc = buildHeuristicChipSquad(allPlayers, totalSellBudget, w, H, false);
+        const ownedSellMap = new Map<number, number>(squadPlayers.map((p) => [p.id, getSellPrice(p, initialIds)]));
+        const wc = buildHeuristicChipSquad(allPlayers, totalSellBudget, w, H, false, ownedSellMap);
         if (!wc) continue;
         let holdFromW = 0;
         for (let ww = w; ww < H; ww++) holdFromW += holdWeeklyScores[ww];

@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/scoringConfig.test.ts server/predictionEngine.test.ts src/utils/squadOptimizer.test.ts",
+    "test": "tsx --test server/scoringConfig.test.ts server/predictionEngine.test.ts src/utils/squadOptimizer.test.ts server/optimizer/state.test.ts server/optimizer/milpSolver.test.ts server/optimizer/decisionLayer.test.ts",
     "verify:all": "npm test && npm run lint",
     "snapshot:gw": "tsx scripts/snapshot-gw.ts",
     "monitor:6gw": "tsx scripts/monitor-6gw.ts"
@@ -21,6 +21,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "highs": "1.16.1",
     "lucide-react": "^0.546.0",
     "motion": "^15.0.3",
     "react": "^19.0.1",

@@ -3836,6 +3836,7 @@ export function analyzeSquad(params: {
   availableChips?: FplChipName[];
   horizonGWs?: number;
   jointDraws?: Map<number, JointCaptainDrawSet>;
+  lastFreeHitGw?: number | null;
 }): SquadRecommendation {
   const {
     squadPlayers,
@@ -3846,6 +3847,7 @@ export function analyzeSquad(params: {
     availableChips = [],
     horizonGWs = 6,
     jointDraws,
+    lastFreeHitGw = null,
   } = params;
   const rules = FPL_2026_27_RULES;
 
@@ -3897,6 +3899,7 @@ export function analyzeSquad(params: {
     sellingPrices,
     horizonGWs,
     availableChips,
+    lastFreeHitGw,
   });
 
   const netGain5GW = solved.plans[0]?.netGain5GW ?? 0;

@@ -263,6 +263,8 @@ export interface ModelSummary {
   auditNotes: string[];
 }
 
+export type ValueSource = 'official' | 'reconstructed' | 'manual';
+
 export interface TransferMove {
   gw: number;
   outPlayer: PlayerPrediction;
@@ -299,6 +301,53 @@ export interface TransferSuggestion {
   rationale: string;
 }
 
+export interface TransferPackageSell {
+  playerId: number;
+  purchasePrice: number;
+  marketPrice: number;
+  sellPrice: number;
+  source: ValueSource;
+}
+
+export interface TransferPackageBuy {
+  playerId: number;
+  price: number;
+}
+
+export interface TransferMoveRole {
+  outPlayerId: number;
+  inPlayerId: number;
+  role: 'funder' | 'upgrade' | 'even';
+  cashFreed: number;
+  xPtsDelta: number;
+}
+
+export interface TransferPackage {
+  gw: number;
+  sells: TransferPackageSell[];
+  buys: TransferPackageBuy[];
+  bankBefore: number;
+  bankAfter: number;
+  freeUsed: number;
+  hits: number;
+  gainVsRollByGw: number[];
+  gainVsRoll: number;
+  winRate: number;
+  solverGap: number;
+  moveRoles: TransferMoveRole[];
+  provisionalWeeks?: Array<{
+    gw: number;
+    sells: TransferPackageSell[];
+    buys: TransferPackageBuy[];
+    hits: number;
+  }>;
+  horizonGWs: number;
+  solverStatus: 'optimal' | 'gap' | 'timeout' | 'infeasible' | 'error' | 'heuristic';
+  priceRiskWarnings: string[];
+  explanation: string;
+  label: string;
+}
+
 export interface SquadRecommendation {
   formation: string;
   startingXI: PlayerPrediction[];
@@ -316,6 +365,13 @@ export interface SquadRecommendation {
   multiGwPlans: MultiGwPlanOption[];
   netGain5GW: number;
   recommendRoll: boolean;
+  /** Exact multi-GW MILP output contract (optional for backward compatibility). */
+  transferPackages?: TransferPackage[];
+  shadowBankPlusHalfM?: number | null;
+  priceRiskNotes?: string[];
+  solverEngine?: 'milp' | 'heuristic_fallback';
+  solverGap?: number;
+  horizonGWs?: number;
 }
 
 export interface CaptainCandidate {
@@ -447,9 +503,13 @@ export interface ManagerProfileResponse {
   overallRank: number | null;
   eventPoints: number;
   bank: number;
+  bankSource?: ValueSource;
   teamValue: number;
   freeTransfers: number;
+  ftSource?: ValueSource;
   activeChip: string | null;
+  lastFreeHitGw?: number | null;
+  restoredFromFreeHit?: boolean;
   classicLeagues: Array<{
     id: number;
     name: string;
@@ -463,6 +523,8 @@ export interface ManagerProfileResponse {
     isCaptain: boolean;
     isViceCaptain: boolean;
     sellingPrice: number;
+    purchasePrice?: number;
+    priceSource?: ValueSource;
   }>;
   picksGW: number;
   recentGWs: Array<{

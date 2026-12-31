@@ -13,8 +13,16 @@ import type {
   TeamStanding,
   TimeWindow,
   UpcomingFixture,
+  ValueSource,
   WhatIfScheduleMap,
 } from '../src/types/fpl';
+import { fromTenths, sellingPriceMillions, sellingPriceTenths, toTenths } from './optimizer/money';
+import {
+  computeFreeTransfers,
+  resolveEffectiveBasePicks,
+  resolvePickPrices,
+} from './optimizer/state';
+import { enhanceRecommendationWithMilp } from './optimizer/index';
 import {
   aggregatePlayerDraws,
   analyzeSquad,
@@ -831,11 +839,7 @@ export function deriveHorizonAvailabilityFactor(
  * if current price > purchase price, keep half the rise floored to the nearest £0.1m.
  */
 export function reconstructSellingPrice(nowPrice: number, purchasePrice: number): number {
-  const nowTenths = Math.round(nowPrice * 10);
-  const buyTenths = Math.round(purchasePrice * 10);
-  if (nowTenths <= buyTenths) return round1(nowTenths / 10);
-  const profitTenths = nowTenths - buyTenths;
-  return round1((buyTenths + Math.floor(profitTenths / 2)) / 10);
+  return sellingPriceMillions(nowPrice, purchasePrice);
 }
 
 /**
@@ -1694,6 +1698,8 @@ export interface ReconciledPick {
   isViceCaptain: boolean;
   multiplier: number;
   sellingPrice: number;
+  purchasePrice?: number;
+  priceSource?: ValueSource;
 }
 
 export function reconcilePostPicksTransfers(params: {
@@ -1710,11 +1716,11 @@ export function reconcilePostPicksTransfers(params: {
 } {
   const { picksGW, transfersRaw, playerById, sellingPrices } = params;
   const picks = params.picks.map((pk) => ({ ...pk }));
-  let bank = round1(params.bank);
+  let bankTenths = toTenths(params.bank);
   let appliedTransfersCount = 0;
 
   if (!Array.isArray(transfersRaw) || transfersRaw.length === 0) {
-    return { picks, bank, appliedTransfersCount };
+    return { picks, bank: fromTenths(bankTenths), appliedTransfersCount };
   }
 
   const futureTransfers = transfersRaw
@@ -1734,26 +1740,29 @@ export function reconcilePostPicksTransfers(params: {
     if (!inPlayer) continue;
     const outPlayer = playerById.get(outId);
 
-    const outCost =
+    const outCostTenths =
       Number(tr?.element_out_cost) > 0
-        ? round1(Number(tr.element_out_cost) / 10)
-        : (sellingPrices.get(outId) ?? outPlayer?.price ?? 0);
-    const inCost =
-      Number(tr?.element_in_cost) > 0 ? round1(Number(tr.element_in_cost) / 10) : inPlayer.price;
+        ? Math.round(Number(tr.element_out_cost))
+        : toTenths(sellingPrices.get(outId) ?? outPlayer?.price ?? 0);
+    const inCostTenths =
+      Number(tr?.element_in_cost) > 0 ? Math.round(Number(tr.element_in_cost)) : toTenths(inPlayer.price);
 
-    const nextSellingPrice = reconstructSellingPrice(inPlayer.price, inCost);
+    const nextSellingTenths = sellingPriceTenths(toTenths(inPlayer.price), inCostTenths);
+    const nextSellingPrice = fromTenths(nextSellingTenths);
     picks[outIdx] = {
       ...picks[outIdx],
       element: inId,
       sellingPrice: nextSellingPrice,
+      purchasePrice: fromTenths(inCostTenths),
+      priceSource: 'reconstructed',
     };
     sellingPrices.delete(outId);
     sellingPrices.set(inId, nextSellingPrice);
-    bank = round1(Math.max(0, bank + outCost - inCost));
+    bankTenths = Math.max(0, bankTenths + outCostTenths - inCostTenths);
     appliedTransfersCount++;
   }
 
-  return { picks, bank, appliedTransfersCount };
+  return { picks, bank: fromTenths(bankTenths), appliedTransfersCount };
 }
 
 export async function getManagerProfile(
@@ -1771,51 +1780,106 @@ export async function getManagerProfile(
   const targetPicksGW = resolveLatestPicksGW(dash, entry?.current_event);
 
   let resolvedPicksGW = targetPicksGW;
-  const [picksRaw, historyRaw, transfersRaw] = await Promise.all([
+  const [picksRaw, historyRaw, transfersRaw, bootstrapRaw] = await Promise.all([
     fetchFplJson<any>(`/entry/${entryId}/event/${targetPicksGW}/picks/`, true).catch(() => {
       resolvedPicksGW = Math.max(1, targetPicksGW - 1);
       return fetchFplJson<any>(`/entry/${entryId}/event/${resolvedPicksGW}/picks/`, true);
     }),
     fetchFplJson<any>(`/entry/${entryId}/history/`, true),
     fetchFplJson<any[]>(`/entry/${entryId}/transfers/`, true).catch(() => []),
+    fetchFplJson<any>('/bootstrap-static/', false).catch(() => null),
   ]);
 
-  const picksList: any[] = Array.isArray(picksRaw?.picks) ? picksRaw.picks : [];
+  // If latest picks represent a Free Hit squad, fetch previous GW picks to restore permanent squad & bank
+  let prevPicksRaw: any = null;
+  let prevPicksGW: number | null = null;
+  if (String(picksRaw?.active_chip ?? '').toLowerCase() === 'freehit' && resolvedPicksGW > 1) {
+    prevPicksGW = resolvedPicksGW - 1;
+    prevPicksRaw = await fetchFplJson<any>(`/entry/${entryId}/event/${prevPicksGW}/picks/`, true).catch(() => null);
+  }
+
+  const effective = resolveEffectiveBasePicks({
+    latestPicksRaw: picksRaw,
+    latestPicksGW: resolvedPicksGW,
+    prevPicksRaw,
+    prevPicksGW,
+  });
+
+  const effectivePicksRaw = effective.picksPayload;
+  const effectivePicksGW = effective.picksGW;
+  const picksList: any[] = Array.isArray(effectivePicksRaw?.picks) ? effectivePicksRaw.picks : [];
   const playerById = new Map<number, PlayerPrediction>(dash.players.map((p) => [p.id, p]));
   const sellingPrices = new Map<number, number>();
 
   const histCurrent: any[] = Array.isArray(historyRaw?.current) ? historyRaw.current : [];
   const chipsUsed: any[] = Array.isArray(historyRaw?.chips) ? historyRaw.chips : [];
-  const latestWildcardEvent = chipsUsed
-    .filter((c: any) => c?.name === 'wildcard')
-    .reduce((maxEv: number, c: any) => Math.max(maxEv, Number(c?.event ?? 0)), 0);
+  const startedEvent = Math.max(1, Math.round(Number(entry?.started_event ?? 1) || 1));
 
-  // Reconstruct exact FPL selling prices from confirmed transfer history whenever public picks omit selling_price
-  const latestPurchaseTenths = new Map<number, number>();
-  const sortedTransfers = Array.isArray(transfersRaw)
-    ? [...transfersRaw].sort((a: any, b: any) => Date.parse(String(a?.time ?? '')) - Date.parse(String(b?.time ?? '')))
-    : [];
-  for (const tr of sortedTransfers) {
-    const trEv = Number(tr?.event ?? 0);
-    if (trEv < latestWildcardEvent) continue;
-    const inId = Number(tr?.element_in);
-    const inCost = Number(tr?.element_in_cost);
-    if (Number.isFinite(inId) && Number.isFinite(inCost) && inCost > 0) {
-      latestPurchaseTenths.set(inId, inCost);
+  // Build integer-tenths market price & GW1 start price maps (now_cost - cost_change_start)
+  const marketPriceTenthsById = new Map<number, number>();
+  const gw1StartPriceTenthsById = new Map<number, number>();
+  for (const p of dash.players) {
+    marketPriceTenthsById.set(p.id, toTenths(p.price));
+  }
+  for (const el of bootstrapRaw?.elements ?? []) {
+    const id = Number(el?.id);
+    const nowCost = Number(el?.now_cost);
+    const changeStart = Number(el?.cost_change_start ?? 0);
+    if (Number.isFinite(id) && Number.isFinite(nowCost) && nowCost > 0) {
+      marketPriceTenthsById.set(id, Math.round(nowCost));
+      gw1StartPriceTenthsById.set(id, Math.round(nowCost - (Number.isFinite(changeStart) ? changeStart : 0)));
     }
   }
+
+  // For late entrants (started_event > 1), fetch element-summary history value at started_event
+  // only for original players that lack a non-FH transfer in.
+  const lateEntrantStartPriceTenthsById = new Map<number, number>();
+  if (startedEvent > 1) {
+    const fhEvents = new Set<number>(
+      chipsUsed.filter((c: any) => String(c?.name ?? '').toLowerCase() === 'freehit').map((c: any) => Number(c?.event ?? 0)),
+    );
+    const boughtIds = new Set<number>(
+      (Array.isArray(transfersRaw) ? transfersRaw : [])
+        .filter((tr: any) => !fhEvents.has(Number(tr?.event ?? 0)) && Number(tr?.element_in_cost ?? 0) > 0)
+        .map((tr: any) => Number(tr?.element_in)),
+    );
+    const needLookup = picksList
+      .filter((pk: any) => !pk?.selling_price && !boughtIds.has(Number(pk?.element)))
+      .map((pk: any) => Number(pk?.element))
+      .filter((id: number) => Number.isFinite(id) && id > 0);
+    await Promise.all(
+      needLookup.map(async (id: number) => {
+        try {
+          const summary = await fetchFplJson<any>(`/element-summary/${id}/`, false);
+          const hist: any[] = Array.isArray(summary?.history) ? summary.history : [];
+          const atStart = hist.find((h: any) => Number(h?.round) === startedEvent)
+            ?? hist.filter((h: any) => Number(h?.round) <= startedEvent).slice(-1)[0];
+          const val = Number(atStart?.value ?? 0);
+          if (Number.isFinite(val) && val > 0) lateEntrantStartPriceTenthsById.set(id, Math.round(val));
+        } catch {
+          // Leave absent; resolvePickPrices will fall back to market price labeled reconstructed
+        }
+      }),
+    );
+  }
+
+  const priceMap = resolvePickPrices({
+    picks: picksList,
+    marketPriceTenthsById,
+    gw1StartPriceTenthsById,
+    lateEntrantStartPriceTenthsById,
+    startedEvent,
+    transfersRaw: Array.isArray(transfersRaw) ? transfersRaw : [],
+    chipsUsed,
+  });
 
   const basePicks: ReconciledPick[] = [];
   for (const pk of picksList) {
     const id = Number(pk.element);
     const p = playerById.get(id);
     if (!p) continue;
-    let sellPrice = p.price;
-    if (pk.selling_price) {
-      sellPrice = round1(Number(pk.selling_price) / 10);
-    } else if (latestPurchaseTenths.has(p.id)) {
-      sellPrice = reconstructSellingPrice(p.price, latestPurchaseTenths.get(p.id)! / 10);
-    }
+    const pm = priceMap.get(id);
+    const sellPrice = pm ? fromTenths(pm.sellPriceTenths) : p.price;
     sellingPrices.set(p.id, sellPrice);
     basePicks.push({
       element: id,
@@ -1824,13 +1888,21 @@ export async function getManagerProfile(
       isViceCaptain: Boolean(pk.is_vice_captain),
       multiplier: Number(pk.multiplier ?? 1),
       sellingPrice: sellPrice,
+      purchasePrice: pm ? fromTenths(pm.purchasePriceTenths) : p.price,
+      priceSource: pm?.source ?? 'reconstructed',
     });
   }
 
-  const baseBank = round1(Number(picksRaw?.entry_history?.bank ?? entry.last_deadline_bank ?? 0) / 10);
+  const rawBankTenths = effectivePicksRaw?.entry_history?.bank ?? entry.last_deadline_bank ?? 0;
+  const bankSource: ValueSource =
+    effectivePicksRaw?.entry_history?.bank !== undefined && effectivePicksRaw?.entry_history?.bank !== null
+      ? (effective.restoredFromFreeHit ? 'reconstructed' : 'official')
+      : 'reconstructed';
+  const baseBank = fromTenths(Math.round(Number(rawBankTenths)));
+
   const reconciled = reconcilePostPicksTransfers({
     picks: basePicks,
-    picksGW: resolvedPicksGW,
+    picksGW: effective.restoredFromFreeHit ? resolvedPicksGW : effectivePicksGW,
     bank: baseBank,
     transfersRaw,
     playerById,
@@ -1843,34 +1915,24 @@ export async function getManagerProfile(
     .filter((p): p is PlayerPrediction => Boolean(p));
 
   const bank = reconciled.bank;
-  const teamValue = round1(Number(picksRaw?.entry_history?.value ?? entry.last_deadline_value ?? 1000) / 10);
-
-  // Estimate banked free transfers honestly from public history (capped at 5 per 2024+ FPL rules)
-  const resetEvents = new Set<number>(
-    chipsUsed
-      .filter((c: any) => c?.name === 'wildcard' || c?.name === 'freehit')
-      .map((c: any) => Number(c.event)),
+  const teamValue = fromTenths(
+    Math.round(Number(effectivePicksRaw?.entry_history?.value ?? entry.last_deadline_value ?? 1000)),
   );
-  let freeTransfers = 1;
-  for (const row of histCurrent) {
-    const ev = Number(row.event);
-    const used = Number(row.event_transfers ?? 0);
-    if (resetEvents.has(ev)) {
-      // Modern FPL preserves banked FTs across Wildcard/Free Hit
-      freeTransfers = clamp(freeTransfers, 1, FPL_2026_27_RULES.maxBankedFreeTransfers);
-    } else {
-      freeTransfers = clamp(freeTransfers - used + 1, 1, FPL_2026_27_RULES.maxBankedFreeTransfers);
-    }
-  }
-  if (reconciled.appliedTransfersCount > 0) {
-    freeTransfers = Math.max(0, freeTransfers - reconciled.appliedTransfersCount);
-  }
+
+  // Exact banked free transfers under 2026/27 FPL rules (skips entry GW, unchanged on WC/FH, capped at 5)
+  const freeTransfers = computeFreeTransfers({
+    histCurrent,
+    chipsUsed,
+    startedEvent,
+    appliedFutureTransfersCount: reconciled.appliedTransfersCount,
+  });
+  const ftSource: ValueSource = 'reconstructed';
 
   // Derive remaining unused chips for the manager in the current half-season (GW1-19 vs GW20-38)
   const availableChips = deriveAvailableChips(chipsUsed, dash.nextGW);
 
   const jointDraws = jointDrawsCache.get(window);
-  const recommendation = analyzeSquad({
+  const baseRecommendation = analyzeSquad({
     squadPlayers,
     allPlayers: dash.players,
     bank,
@@ -1879,6 +1941,32 @@ export async function getManagerProfile(
     availableChips,
     horizonGWs: 6,
     jointDraws,
+    lastFreeHitGw: effective.lastFreeHitGw,
+  });
+
+  const purchasePrices = new Map<number, number>(
+    finalPicks.map((pk) => [pk.element, pk.purchasePrice ?? pk.sellingPrice]),
+  );
+  const priceSources = new Map<number, ValueSource>(
+    finalPicks.map((pk) => [pk.element, pk.priceSource ?? 'reconstructed']),
+  );
+
+  const recommendation = await enhanceRecommendationWithMilp(baseRecommendation, {
+    squadPlayers,
+    allPlayers: dash.players,
+    bank,
+    freeTransfers,
+    sellingPrices,
+    purchasePrices,
+    priceSources,
+    nextGwNumber: dash.nextGW,
+    horizonGWs: 6,
+    availableChips,
+    lastFreeHitGw: effective.lastFreeHitGw,
+    dataTimestamp: dash.lastSyncedAt,
+    useWorker: true,
+    timeLimitSec: 10,
+    includeShadowCash: true,
   });
 
   const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35, jointDraws);
@@ -1920,9 +2008,13 @@ export async function getManagerProfile(
     overallRank: entry.summary_overall_rank !== null && entry.summary_overall_rank !== undefined ? Number(entry.summary_overall_rank) : null,
     eventPoints: Number(picksRaw?.entry_history?.points ?? entry.summary_event_points ?? 0),
     bank,
+    bankSource,
     teamValue,
     freeTransfers,
-    activeChip: picksRaw?.active_chip ?? null,
+    ftSource,
+    activeChip: effective.activeChip,
+    lastFreeHitGw: effective.lastFreeHitGw,
+    restoredFromFreeHit: effective.restoredFromFreeHit,
     classicLeagues,
     picksGW: resolvedPicksGW,
     picks: finalPicks,
@@ -1932,8 +2024,8 @@ export async function getManagerProfile(
       event: Number(tr.event),
       elementIn: Number(tr.element_in),
       elementOut: Number(tr.element_out),
-      elementInCost: round1(Number(tr.element_in_cost ?? 0) / 10),
-      elementOutCost: round1(Number(tr.element_out_cost ?? 0) / 10),
+      elementInCost: fromTenths(Math.round(Number(tr.element_in_cost ?? 0))),
+      elementOutCost: fromTenths(Math.round(Number(tr.element_out_cost ?? 0))),
       time: String(tr.time ?? ''),
     })),
     syncedAt: new Date().toISOString(),
@@ -2221,14 +2313,31 @@ export async function analyzeCustomSquad(
     }
   }
 
-  const recommendations = analyzeSquad({
+  const freeTransfersVal = options?.freeTransfers !== undefined ? clamp(Math.round(options.freeTransfers), 0, 5) : 1;
+  const bankVal = Math.max(0, Number.isFinite(bank) ? bank : 0);
+  const baseRecommendations = analyzeSquad({
     squadPlayers,
     allPlayers: workingPlayers,
-    bank: Math.max(0, Number.isFinite(bank) ? bank : 0),
-    freeTransfers: options?.freeTransfers !== undefined ? clamp(Math.round(options.freeTransfers), 0, 5) : 1,
+    bank: bankVal,
+    freeTransfers: freeTransfersVal,
     sellingPrices: sellingPricesMap.size > 0 ? sellingPricesMap : undefined,
     availableChips: options?.availableChips,
     horizonGWs: 6,
+  });
+
+  const recommendations = await enhanceRecommendationWithMilp(baseRecommendations, {
+    squadPlayers,
+    allPlayers: workingPlayers,
+    bank: bankVal,
+    freeTransfers: freeTransfersVal,
+    sellingPrices: sellingPricesMap.size > 0 ? sellingPricesMap : undefined,
+    nextGwNumber: dash.nextGW,
+    horizonGWs: 6,
+    availableChips: options?.availableChips,
+    dataTimestamp: dash.lastSyncedAt,
+    useWorker: true,
+    timeLimitSec: 8,
+    includeShadowCash: false,
   });
 
   const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35);
