@@ -314,6 +314,7 @@ export function scoreSquadForWeek(
   } else {
     const sorted = [...squadPlayers].sort(byValDesc);
     bestXI = sorted.slice(0, 11);
+    bestScore = bestXI.reduce((s, p) => s + val(p), 0);
     benchGk = [];
     benchOut = [];
     for (let i = 11; i < sorted.length; i++) {
@@ -1147,6 +1148,7 @@ export function solveMultiGwTransferPlans(params: {
   const totalSellBudget = squadPlayers.reduce((s, p) => s + getSellPrice(p, initialIds), 0) + bank;
   const halfEndGw = nextGwNumber <= 19 ? 19 : 38;
   let bestChipPlan: MultiGwPlanOption | null = null;
+  let bestChipSurplus = -Infinity;
 
   for (const chip of availableChips) {
     if (chip === 'tcaptain') {
@@ -1160,7 +1162,8 @@ export function solveMultiGwTransferPlans(params: {
         const surplus = g - computeChipOpportunityReserve('tcaptain', targetGw);
         if (surplus > bestSurplus) { bestSurplus = surplus; bestGain = g; bestW = w; }
       }
-      if (bestW >= 0 && bestSurplus > 0 && (!bestChipPlan || bestGain > bestChipPlan.netGain5GW)) {
+      if (bestW >= 0 && bestSurplus > 0 && bestSurplus > bestChipSurplus) {
+        bestChipSurplus = bestSurplus;
         bestChipPlan = {
           rank: 0,
           label: `Chip: Triple Captain in GW${nextGwNumber + bestW}`,
@@ -1188,7 +1191,8 @@ export function solveMultiGwTransferPlans(params: {
         const surplus = g - computeChipOpportunityReserve('bboost', targetGw);
         if (surplus > bestSurplus) { bestSurplus = surplus; bestGain = g; bestW = w; }
       }
-      if (bestW >= 0 && bestSurplus > 0 && (!bestChipPlan || bestGain > bestChipPlan.netGain5GW)) {
+      if (bestW >= 0 && bestSurplus > 0 && bestSurplus > bestChipSurplus) {
+        bestChipSurplus = bestSurplus;
         bestChipPlan = {
           rank: 0,
           label: `Chip: Bench Boost in GW${nextGwNumber + bestW}`,
@@ -1217,7 +1221,8 @@ export function solveMultiGwTransferPlans(params: {
         // Free Hit reverts to original squad for weeks > w, so net horizon gain is strictly week w delta
         const g = fh.score - holdWeeklyScores[w];
         const surplus = g - computeChipOpportunityReserve('freehit', targetGw);
-        if (surplus > 0 && (!bestChipPlan || g > bestChipPlan.netGain5GW)) {
+        if (surplus > 0 && surplus > bestChipSurplus) {
+          bestChipSurplus = surplus;
           bestChipPlan = {
             rank: 0,
             label: `Chip (Heuristic): Free Hit GW${targetGw} (+${g.toFixed(1)} net)`,
@@ -1246,7 +1251,8 @@ export function solveMultiGwTransferPlans(params: {
         for (let ww = w; ww < H; ww++) holdFromW += holdWeeklyScores[ww];
         const g = wc.score - holdFromW;
         const surplus = g - computeChipOpportunityReserve('wildcard', targetGw);
-        if (surplus > 0 && (!bestChipPlan || g > bestChipPlan.netGain5GW)) {
+        if (surplus > 0 && surplus > bestChipSurplus) {
+          bestChipSurplus = surplus;
           const wcNewIds = new Set(wc.squad.map((p) => p.id));
           const outList = squadPlayers.filter((p) => !wcNewIds.has(p.id));
           const inList = wc.squad.filter((p) => !initialIds.has(p.id));

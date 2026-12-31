@@ -151,6 +151,7 @@ export function MySquadLeagueView({
         manualOverrides,
         freeTransfers: effectiveFt,
         sellingPrices: Object.keys(mergedSellingPrices).length > 0 ? mergedSellingPrices : undefined,
+        availableChips: managerData?.availableChips,
       }),
     })
       .then(async (res) => {
@@ -1365,7 +1366,9 @@ export function MySquadLeagueView({
                 {activeRecs.recommendRoll && (
                   <div className="px-6 py-3 bg-emerald-50/60 text-xs text-emerald-800 flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>Top upgrade gain is within model uncertainty (&lt;2.2 xPts over 5 GWs) — consider rolling the Free Transfer.</span>
+                    <span>
+                      No transfer package clears your {activeRecs.horizonGWs ?? 6}-GW gain bar after accounting for Free Transfer option value — consider rolling your FT.
+                    </span>
                   </div>
                 )}
                 {activeRecs.transferSuggestions.map((sg) => (
@@ -1397,7 +1400,10 @@ export function MySquadLeagueView({
                       </div>
 
                       <div className="text-right font-mono tabular-nums">
-                        <div className="text-sm font-semibold text-emerald-700">+{sg.delta5GwXPts.toFixed(1)} 5-GW</div>
+                        <div className="text-sm font-semibold text-emerald-700">
+                          {sg.delta5GwXPts >= 0 ? '+' : ''}
+                          {sg.delta5GwXPts.toFixed(1)} {activeRecs.horizonGWs ?? 6}-GW
+                        </div>
                         <div className="text-[11px] text-slate-500">
                           {sg.deltaNextGwXPts >= 0 ? '+' : ''}
                           {sg.deltaNextGwXPts.toFixed(1)} next · {sg.priceDelta >= 0 ? '+' : ''}£{sg.priceDelta.toFixed(1)}m

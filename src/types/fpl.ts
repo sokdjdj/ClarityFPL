@@ -508,6 +508,7 @@ export interface ManagerProfileResponse {
   freeTransfers: number;
   ftSource?: ValueSource;
   activeChip: string | null;
+  availableChips?: Array<'wildcard' | 'freehit' | 'bboost' | 'tcaptain'>;
   lastFreeHitGw?: number | null;
   restoredFromFreeHit?: boolean;
   classicLeagues: Array<{

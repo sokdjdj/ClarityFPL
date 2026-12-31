@@ -3620,6 +3620,8 @@ export function runWalkForwardBacktest(params: {
     };
   }
 
+  const finalizedAuditRows = auditRows.filter((r) => r.status !== 'live');
+
   return {
     evalRows: collectEvalRows ? evalRowsOut : undefined,
     models: finalModels,
@@ -3645,7 +3647,7 @@ export function runWalkForwardBacktest(params: {
       medAE: round2(median(absAll)),
       mae: round2(mae),
       spearman: spearmanCorrelation(allPredsV5, allActuals),
-      top5CapturePct: round1(auditRows.length > 0 ? auditRows.reduce((s, r) => s + r.top5CapturePct, 0) / auditRows.length : 0),
+      top5CapturePct: round1(finalizedAuditRows.length > 0 ? finalizedAuditRows.reduce((s, r) => s + r.top5CapturePct, 0) / finalizedAuditRows.length : 0),
       captainRawPtsAvg: round2(capRawAvg),
       captainBonusAvg: round2(capRawAvg),
       captainPtsAvg: round2(capRawAvg * 2),
@@ -3657,7 +3659,7 @@ export function runWalkForwardBacktest(params: {
       brierHaul10: brierDetails[4].brier,
       brierDefCon: brierDetails[3].brier,
       brierDetails,
-      updateCount: auditRows.length,
+      updateCount: finalizedAuditRows.length,
       evalRowCount: totalEval,
     },
   };
@@ -3805,8 +3807,22 @@ export function buildCaptainRecommendations(
     if (diff && !diff.labels.includes('Differential')) diff.labels.push('Differential');
   }
 
-  const closeCallDelta = candidates.length >= 2 ? round2(candidates[0].expectedPts - candidates[1].expectedPts) : 99;
-  const isCloseCall = candidates.length >= 2 && closeCallDelta <= uncertaintyThreshold;
+  // Compare best captain's optimal (C, VC) pair EV vs second-best DISTINCT captain's optimal (C, VC) pair EV
+  const topSlice = eligible.slice(0, Math.min(15, eligible.length));
+  let secondBestPairEV = -Infinity;
+  if (topSlice.length >= 2) {
+    for (const c of topSlice) {
+      if (c.id === bestC.id) continue;
+      const pZero = clamp(1 - c.pPlay, 0, 1);
+      for (const vc of topSlice) {
+        if (vc.id === c.id) continue;
+        const ev = c.nextGwXPts + pZero * vc.nextGwXPts;
+        if (ev > secondBestPairEV) secondBestPairEV = ev;
+      }
+    }
+  }
+  const closeCallDelta = secondBestPairEV > -Infinity ? round2(Math.max(0, bestPairEV - secondBestPairEV)) : 99;
+  const isCloseCall = topSlice.length >= 2 && closeCallDelta <= uncertaintyThreshold;
 
   return {
     scope,
@@ -3816,7 +3832,7 @@ export function buildCaptainRecommendations(
     isCloseCall,
     closeCallDelta,
     uncertaintyThreshold,
-    tripleCaptainGain: round2(bestC.nextGwXPts),
+    tripleCaptainGain: round2(bestPairEV),
     lastUpdated,
     candidates,
   };
@@ -3837,6 +3853,7 @@ export function analyzeSquad(params: {
   horizonGWs?: number;
   jointDraws?: Map<number, JointCaptainDrawSet>;
   lastFreeHitGw?: number | null;
+  nextGwNumber?: number;
 }): SquadRecommendation {
   const {
     squadPlayers,
@@ -3848,6 +3865,7 @@ export function analyzeSquad(params: {
     horizonGWs = 6,
     jointDraws,
     lastFreeHitGw = null,
+    nextGwNumber,
   } = params;
   const rules = FPL_2026_27_RULES;
 
@@ -3883,7 +3901,7 @@ export function analyzeSquad(params: {
   const capBundle = buildCaptainRecommendations(bestXI, 'squad', new Date().toISOString(), 0.35, jointDraws);
   const captainId = capBundle.captain?.player.id ?? bestXI[0]?.id ?? 0;
   const viceCaptainId = capBundle.viceCaptain?.player.id ?? captainId;
-  const capBonus = bestXI.find((p) => p.id === captainId)?.nextGwXPts ?? 0;
+  const capBonus = capBundle.captain ? capBundle.pairExpectedPts : (bestXI.find((p) => p.id === captainId)?.nextGwXPts ?? 0);
 
   const totalNextGwXPts = round2(bestXI.reduce((s, p) => s + p.nextGwXPts, 0) + capBonus + autoSubExpectedPts);
   const totalFiveGwXPts = round2(bestXI.reduce((s, p) => s + p.fiveGwXPts, 0) + (bestXI.find((p) => p.id === captainId)?.fiveGwXPts ?? 0));
@@ -3898,6 +3916,7 @@ export function analyzeSquad(params: {
     freeTransfers: clampedFT,
     sellingPrices,
     horizonGWs,
+    nextGwNumber,
     availableChips,
     lastFreeHitGw,
   });

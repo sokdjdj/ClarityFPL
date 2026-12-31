@@ -86,6 +86,7 @@ export const FPL_2026_27_RULES: SeasonScoringRules = {
       { def: 4, mid: 3, fwd: 3 },
       { def: 4, mid: 4, fwd: 2 },
       { def: 4, mid: 5, fwd: 1 },
+      { def: 5, mid: 2, fwd: 3 },
       { def: 5, mid: 3, fwd: 2 },
       { def: 5, mid: 4, fwd: 1 },
     ],

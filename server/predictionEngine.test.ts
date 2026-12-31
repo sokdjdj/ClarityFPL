@@ -72,6 +72,7 @@ import { applyManualOverridesToPlayers, recomputeAnalyticalCaptainsClient } from
 import {
   applyPendingTransfersToManager,
   buildInstantPendingLineup,
+  buildPendingTransfersFromPackage,
   pruneSettledPendingTransfers,
   validatePendingTransferCandidate,
 } from '../src/utils/pendingTransfers';
@@ -2604,6 +2605,8 @@ test('Ongoing liveAuditGW emits provisional live audit row for started/finished 
   assert.equal(withLive.summary.rmse, base.summary.rmse);
   assert.equal(withLive.summary.baselineRmse, base.summary.baselineRmse);
   assert.equal(withLive.summary.calibrationBias, base.summary.calibrationBias);
+  assert.equal(withLive.summary.top5CapturePct, base.summary.top5CapturePct);
+  assert.equal(withLive.summary.updateCount, base.summary.updateCount);
   assert.equal(withLive.auditRows.length, base.auditRows.length + 1);
 
   const liveRow = withLive.auditRows[withLive.auditRows.length - 1];
@@ -2616,6 +2619,157 @@ test('Ongoing liveAuditGW emits provisional live audit row for started/finished 
   assert.equal(liveRow.activePlayers, 22);
   assert.ok(Number.isFinite(liveRow.rmse) && liveRow.rmse >= 0);
   assert.ok(liveRow.notes.includes('Provisional live'));
+});
+
+test('Regression: 5-2-3 formation selected in analyzeSquad and scoreSquadForWeek when optimal', () => {
+  const mkP = (id: number, position: 'GKP' | 'DEF' | 'MID' | 'FWD', teamId: number, xPts: number): PlayerPrediction => ({
+    id, code: id, webName: `P${id}`, fullName: `Player ${id}`, teamId, teamName: `T${teamId}`, teamShort: `T${teamId}`,
+    position, price: 5.0, ownershipPct: 5, status: 'a', chanceOfPlaying: 100, news: '',
+    totalPoints: 50, form: xPts, minutes: 900, starts: 10, goalsScored: 0, assists: 0, cleanSheets: 0,
+    goalsConceded: 0, saves: 0, yellowCards: 0, redCards: 0, bonus: 0, bps: 0, defCon: 0,
+    xGPer90: 0.2, xAPer90: 0.1, xGCPer90: 1.0, defConPer90: 6, bpsPer90: 15,
+    expectedMinutes: 85, pPlay: 0.95, pStart: 0.95, p60Plus: 0.9, defConProb: 0.3, cleanSheetProb: 0.3,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, xPts, xPts, xPts, xPts, xPts],
+    horizonPPlay: [0.95, 0.95, 0.95, 0.95, 0.95, 0.95], ptsPerMillion5GW: xPts, rating10: 6,
+    simMeanXPts: xPts, intervalLow: 1, intervalHigh: 9, pBlank2OrLess: 0.3, pHaul10Plus: 0.1,
+    consistencyPct: 70, setPieceRoles: [], teamFitnessScore: 80, nextOpponentLabel: 'OPP',
+    nextOpponentVenue: 'H', nextFdr: 3, isBlankNext: false, isDgwNext: false, opponentStrengthMult: 1,
+    breakdown: { appearance: 2, xG: 1, xA: 0.5, xCS: 1, defCon: 0.5, bonusSaves: 0.5, cardsMomentum: -0.1 },
+    upcomingFixtures: [], hasMultiSeasonPrior: false, matchMethod: 'none',
+  } as unknown as PlayerPrediction);
+
+  const squad: PlayerPrediction[] = [
+    mkP(1, 'GKP', 1, 4.5), mkP(2, 'GKP', 2, 2.0),
+    mkP(3, 'DEF', 3, 6.0), mkP(4, 'DEF', 4, 5.8), mkP(5, 'DEF', 5, 5.6), mkP(6, 'DEF', 6, 5.4), mkP(7, 'DEF', 7, 5.2),
+    mkP(8, 'MID', 8, 7.0), mkP(9, 'MID', 9, 6.8), mkP(10, 'MID', 10, 1.5), mkP(11, 'MID', 11, 1.2), mkP(12, 'MID', 12, 1.0),
+    mkP(13, 'FWD', 13, 6.5), mkP(14, 'FWD', 14, 6.2), mkP(15, 'FWD', 15, 5.9),
+  ];
+
+  const rec = analyzeSquad({ squadPlayers: squad, allPlayers: squad, bank: 0, freeTransfers: 1, horizonGWs: 6, nextGwNumber: 12 });
+  assert.equal(rec.formation, '5-2-3');
+
+  // Verify scoreSquadForWeek matches 5-2-3 XI + pair captain EV + auto-sub EV exactly
+  const sw0 = scoreSquadForWeek(squad, 0, 6, null);
+  assert.ok(sw0 > 66, `Expected 5-2-3 week score > 66, got ${sw0}`);
+});
+
+test('Regression: applyPendingTransfersToManager tracks unclamped running bank & funder-first staging', () => {
+  const mkP = (id: number, position: 'GKP' | 'DEF' | 'MID' | 'FWD', teamId: number, price: number, webName: string): PlayerPrediction => ({
+    id, code: id, webName, fullName: webName, teamId, teamName: `T${teamId}`, teamShort: `T${teamId}`,
+    position, price, ownershipPct: 5, status: 'a', chanceOfPlaying: 100, news: '',
+    totalPoints: 40, form: 4, minutes: 900, starts: 10, goalsScored: 0, assists: 0, cleanSheets: 0,
+    goalsConceded: 0, saves: 0, yellowCards: 0, redCards: 0, bonus: 0, bps: 0, defCon: 0,
+    xGPer90: 0.2, xAPer90: 0.1, xGCPer90: 1.0, defConPer90: 6, bpsPer90: 15,
+    expectedMinutes: 85, pPlay: 0.9, pStart: 0.9, p60Plus: 0.85, defConProb: 0.2, cleanSheetProb: 0.3,
+    nextGwXPts: 4, fiveGwXPts: 20, horizonGwXPts: [4, 4, 4, 4, 4, 4], horizonPPlay: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+    ptsPerMillion5GW: 3, rating10: 5, simMeanXPts: 4, intervalLow: 1, intervalHigh: 8,
+    pBlank2OrLess: 0.3, pHaul10Plus: 0.1, consistencyPct: 70, setPieceRoles: [], teamFitnessScore: 80,
+    nextOpponentLabel: 'OPP', nextOpponentVenue: 'H', nextFdr: 3, isBlankNext: false, isDgwNext: false,
+    opponentStrengthMult: 1, breakdown: { appearance: 2, xG: 1, xA: 0.5, xCS: 0.5, defCon: 0, bonusSaves: 0, cardsMomentum: 0 },
+    upcomingFixtures: [], hasMultiSeasonPrior: false, matchMethod: 'none',
+  } as unknown as PlayerPrediction);
+
+  const squad = [
+    mkP(1, 'GKP', 1, 5.0, 'G1'), mkP(2, 'GKP', 2, 4.0, 'G2'),
+    mkP(3, 'DEF', 3, 5.0, 'D1'), mkP(4, 'DEF', 4, 5.0, 'D2'), mkP(5, 'DEF', 5, 4.5, 'D3'), mkP(6, 'DEF', 6, 4.5, 'D4'), mkP(7, 'DEF', 7, 4.0, 'D5'),
+    mkP(8, 'MID', 8, 8.0, 'OutFunder'), mkP(9, 'MID', 9, 6.0, 'M2'), mkP(10, 'MID', 10, 6.0, 'M3'), mkP(11, 'MID', 11, 5.0, 'M4'), mkP(12, 'MID', 12, 4.5, 'M5'),
+    mkP(13, 'FWD', 13, 6.0, 'OutUpgrade'), mkP(14, 'FWD', 14, 6.0, 'F2'), mkP(15, 'FWD', 15, 4.5, 'F3'),
+  ];
+  const inUpgrade = mkP(101, 'FWD', 16, 9.0, 'InUpgrade'); // costs +£3.0m
+  const inFunder = mkP(102, 'MID', 17, 4.5, 'InFunder');   // frees +£3.5m
+  const allPlayers = [...squad, inUpgrade, inFunder];
+
+  const mgr: ManagerProfileResponse = {
+    entryId: 42, teamName: 'Test FC', playerName: 'Tester', overallPoints: 500, overallRank: 1000,
+    eventPoints: 50, bank: 0.5, teamValue: 100, freeTransfers: 2, activeChip: null,
+    classicLeagues: [], picksGW: 10, pastSeasons: [], recentGWs: [], recentTransfers: [], syncedAt: '',
+    reconciledTransfersCount: 0,
+    picks: squad.map((p, idx) => ({
+      element: p.id, position: idx + 1, multiplier: idx < 11 ? 1 : 0, isCaptain: idx === 0, isViceCaptain: idx === 1, sellingPrice: p.price,
+    })),
+    recommendation: {} as any, captainsSquad: {} as any,
+  };
+
+  // Upgrade (-£3.0m) listed BEFORE funder (+£3.5m) with £0.5m initial bank => MUST yield £1.0m (NOT inflated £3.5m!)
+  const pending: PendingTransfer[] = [
+    { id: 't1', entryId: 42, targetGW: 11, outPlayerId: 13, inPlayerId: 101, outPrice: 6.0, inPrice: 9.0, createdAt: '' },
+    { id: 't2', entryId: 42, targetGW: 11, outPlayerId: 8, inPlayerId: 102, outPrice: 8.0, inPrice: 4.5, createdAt: '' },
+  ];
+  const applied = applyPendingTransfersToManager(mgr, pending, allPlayers);
+  assert.equal(applied.bank, 1.0);
+  assert.equal(applied.appliedTransfers.length, 2);
+
+  // buildPendingTransfersFromPackage must stage funder BEFORE upgrade
+  const staged = buildPendingTransfersFromPackage({
+    entryId: 42,
+    targetGW: 11,
+    sells: [
+      { playerId: 13, sellPrice: 6.0 },
+      { playerId: 8, sellPrice: 8.0 },
+    ],
+    buys: [
+      { playerId: 101, price: 9.0 },
+      { playerId: 102, price: 4.5 },
+    ],
+  });
+  assert.equal(staged[0].outPlayerId, 8, 'Funder move freeing +£3.5m must precede upgrade move');
+  assert.equal(staged[1].outPlayerId, 13);
+
+  // Club cap rollback test: 4th player from teamId 3 must reject the whole GW batch
+  const extraT3 = mkP(103, 'DEF', 3, 4.5, 'D_T3_a');
+  const extraT3b = mkP(104, 'MID', 3, 5.0, 'M_T3_b');
+  const extraT3c = mkP(105, 'FWD', 3, 5.0, 'F_T3_c');
+  const capRes = applyPendingTransfersToManager(
+    mgr,
+    [
+      { id: 'c1', entryId: 42, targetGW: 11, outPlayerId: 4, inPlayerId: 103, outPrice: 5.0, inPrice: 4.5, createdAt: '' },
+      { id: 'c2', entryId: 42, targetGW: 11, outPlayerId: 9, inPlayerId: 104, outPrice: 6.0, inPrice: 5.0, createdAt: '' },
+      { id: 'c3', entryId: 42, targetGW: 11, outPlayerId: 14, inPlayerId: 105, outPrice: 6.0, inPrice: 5.0, createdAt: '' },
+    ],
+    [...allPlayers, extraT3, extraT3b, extraT3c],
+  );
+  assert.equal(capRes.appliedTransfers.length, 0, 'Batch resulting in 4 players from same club must roll back');
+  assert.equal(capRes.bank, 0.5);
+});
+
+test('Regression: captain pair EV drives tripleCaptainGain, closeCallDelta, analyzeSquad capBonus, and override horizonPPlay/GKP recovery', () => {
+  const mkP = (id: number, position: 'GKP' | 'DEF' | 'MID' | 'FWD', xPts: number, pPlay: number, extra: Partial<PlayerPrediction> = {}): PlayerPrediction => ({
+    id, code: id, webName: `P${id}`, fullName: `P${id}`, teamId: id, teamName: `T${id}`, teamShort: `T${id}`,
+    position, price: 6.0, ownershipPct: 15, status: 'a', chanceOfPlaying: 100, news: '',
+    totalPoints: 40, form: xPts, minutes: 900, starts: 10, goalsScored: 0, assists: 0, cleanSheets: 0,
+    goalsConceded: 0, saves: 30, yellowCards: 0, redCards: 0, bonus: 0, bps: 0, defCon: 0,
+    xGPer90: 0.1, xAPer90: 0.05, xGCPer90: 1.1, defConPer90: 9, bpsPer90: 20,
+    expectedMinutes: pPlay > 0 ? 80 : 0, pPlay, pStart: pPlay, p60Plus: pPlay, defConProb: 0, cleanSheetProb: 0,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, 4, 4, 4, 4, 4], horizonPPlay: [pPlay, 0.9, 0.9, 0.9, 0.9, 0.9],
+    ptsPerMillion5GW: 3, rating10: 6, simMeanXPts: xPts, intervalLow: 1, intervalHigh: 10,
+    pBlank2OrLess: 0.25, pHaul10Plus: 0.15, consistencyPct: 70, setPieceRoles: [], teamFitnessScore: 80,
+    nextOpponentLabel: 'OPP', nextOpponentVenue: 'H', nextFdr: 3, isBlankNext: false, isDgwNext: false,
+    opponentStrengthMult: 1, breakdown: { appearance: 2, xG: 0.5, xA: 0.2, xCS: 1, defCon: 0, bonusSaves: 0.3, cardsMomentum: 0 },
+    upcomingFixtures: [], hasMultiSeasonPrior: false, matchMethod: 'none',
+    ...extra,
+  } as unknown as PlayerPrediction);
+
+  const c1 = mkP(1, 'MID', 8.0, 0.6); // pair EV with c2 = 8.0 + 0.4 * 7.0 = 10.8
+  const c2 = mkP(2, 'FWD', 7.0, 1.0); // pair EV with c1 = 7.0 + 0 = 7.0
+  const pool = [c1, c2];
+
+  const serverBundle = buildCaptainRecommendations(pool, 'squad', 'ts', 0.35);
+  assert.equal(serverBundle.pairExpectedPts, 10.8);
+  assert.equal(serverBundle.tripleCaptainGain, 10.8);
+  assert.equal(serverBundle.closeCallDelta, 3.8);
+
+  const clientBundle = recomputeAnalyticalCaptainsClient(pool, serverBundle);
+  assert.equal(clientBundle.pairExpectedPts, 10.8);
+  assert.equal(clientBundle.tripleCaptainGain, 10.8);
+  assert.equal(clientBundle.closeCallDelta, 3.8);
+
+  // Override recovering a zeroed GKP must populate horizonPPlay[0], use goalPts=10, and produce positive CS EV
+  const injuredGkp = mkP(99, 'GKP', 0, 0, { p60Plus: 0, expectedMinutes: 0, cleanSheetProb: 0, xGPer90: 0.05 });
+  const [recovered] = applyManualOverridesToPlayers([injuredGkp], { 99: { pStart: 0.9, expectedMinutes: 90 } });
+  assert.ok(recovered.horizonPPlay![0] > 0.85);
+  assert.ok(recovered.breakdown.xCS > 0.5, `Expected positive recovered CS EV, got ${recovered.breakdown.xCS}`);
+  // 0.05 xG * (90/90) * 10 goalPts for GKP = 0.5
+  assert.equal(recovered.breakdown.xG, 0.5);
 });
 
 

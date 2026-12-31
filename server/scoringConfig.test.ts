@@ -106,3 +106,24 @@ test('2026/27 goal, clean sheet, saves, goals conceded, and cards match official
   assert.equal(FPL_2026_27_RULES.goalPoints.MID, 5);
   assert.equal(FPL_2026_27_RULES.goalPoints.FWD, 4);
 });
+
+test('squadLimits.legalFormations contains all 8 official FPL formations including 5-2-3', () => {
+  const formations = FPL_2026_27_RULES.squadLimits.legalFormations;
+  const labels = formations.map((f) => `${f.def}-${f.mid}-${f.fwd}`).sort();
+  assert.deepEqual(labels, [
+    '3-4-3',
+    '3-5-2',
+    '4-3-3',
+    '4-4-2',
+    '4-5-1',
+    '5-2-3',
+    '5-3-2',
+    '5-4-1',
+  ]);
+  for (const f of formations) {
+    assert.ok(f.def >= 3 && f.def <= 5, `def out of range: ${f.def}`);
+    assert.ok(f.mid >= 2 && f.mid <= 5, `mid out of range: ${f.mid}`);
+    assert.ok(f.fwd >= 1 && f.fwd <= 3, `fwd out of range: ${f.fwd}`);
+    assert.equal(f.def + f.mid + f.fwd, 10);
+  }
+});

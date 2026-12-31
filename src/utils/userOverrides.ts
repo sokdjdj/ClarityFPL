@@ -131,7 +131,9 @@ export function applySingleOverrideToPlayer(
       cardsMomentum: 0,
     };
     const origHorizon = p.horizonGwXPts ? [...p.horizonGwXPts] : [p.nextGwXPts];
+    const origHorizonPPlay = p.horizonPPlay ? [...p.horizonPPlay] : [p.pPlay];
     const newHorizon = origHorizon.map((v, idx) => (idx === 0 ? 0 : v));
+    const newHorizonPPlay = origHorizonPPlay.map((v, idx) => (idx === 0 ? 0 : v));
     const newFive = round2(Math.max(0, p.fiveGwXPts - p.nextGwXPts));
     return {
       ...p,
@@ -142,6 +144,7 @@ export function applySingleOverrideToPlayer(
       nextGwXPts: 0,
       fiveGwXPts: newFive,
       horizonGwXPts: newHorizon,
+      horizonPPlay: newHorizonPPlay,
       simMeanXPts: 0,
       intervalLow: 0,
       intervalHigh: 0,
@@ -176,14 +179,28 @@ export function applySingleOverrideToPlayer(
 
   if (isRecoveringFromZero && !p.isBlankNext) {
     const minsFrac = targetMins / 90;
-    const goalPts = p.position === 'FWD' ? 4 : p.position === 'MID' ? 5 : 6;
+    const goalPts = p.position === 'FWD' ? 4 : p.position === 'MID' ? 5 : p.position === 'GKP' ? 10 : 6;
     const csPts = p.position === 'GKP' || p.position === 'DEF' ? 4 : p.position === 'MID' ? 1 : 0;
     const app = round2(targetPPlay * 1 + targetP60 * 1);
     const xg = round2(p.xGPer90 * minsFrac * goalPts);
     const xa = round2(p.xAPer90 * minsFrac * 3);
-    const xcs = round2(targetP60 * p.cleanSheetProb * csPts);
-    const dc = p.position === 'GKP' ? 0 : round2(targetP60 * p.defConProb * 2);
-    const bon = round2(clamp((p.bpsPer90 / 28) * targetPPlay * 0.65, 0, 1.5));
+    // Recover conditional CS and Def-Con probabilities rather than multiplying already-zeroed unconditional probs
+    const condCsProb =
+      p.p60Plus > 0.05
+        ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
+        : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
+    const defConThresh = p.position === 'DEF' ? 10 : 12;
+    const condDcProb =
+      p.position === 'GKP'
+        ? 0
+        : p.p60Plus > 0.05
+          ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
+          : clamp((p.defConPer90 * minsFrac) / defConThresh * 0.45, 0, 0.75);
+    const xcs = round2(targetP60 * condCsProb * csPts);
+    const dc = p.position === 'GKP' ? 0 : round2(targetP60 * condDcProb * 2);
+    const savesPer90 = p.position === 'GKP' && p.minutes > 90 ? (p.saves * 90) / p.minutes : p.position === 'GKP' ? 2.6 : 0;
+    const savePts = p.position === 'GKP' ? savesPer90 * minsFrac * (1 / 3) : 0;
+    const bon = round2(clamp((p.bpsPer90 / 28) * targetPPlay * 0.65 + savePts, 0, 2.2));
     const cards = round2(-0.12 * targetPPlay);
     newBreakdown = {
       appearance: app,
@@ -226,7 +243,9 @@ export function applySingleOverrideToPlayer(
   const deltaGw1 = newNext - p.nextGwXPts;
   const newFive = round2(Math.max(0, p.fiveGwXPts + deltaGw1));
   const origHorizon = p.horizonGwXPts ? [...p.horizonGwXPts] : [p.nextGwXPts];
+  const origHorizonPPlay = p.horizonPPlay ? [...p.horizonPPlay] : [p.pPlay];
   const newHorizon = origHorizon.map((v, idx) => (idx === 0 ? newNext : v));
+  const newHorizonPPlay = origHorizonPPlay.map((v, idx) => (idx === 0 ? round2(targetPPlay) : v));
   const ratio = p.nextGwXPts > 0.1 ? clamp(newNext / p.nextGwXPts, 0, 2.2) : 1;
 
   return {
@@ -238,6 +257,7 @@ export function applySingleOverrideToPlayer(
     nextGwXPts: newNext,
     fiveGwXPts: newFive,
     horizonGwXPts: newHorizon,
+    horizonPPlay: newHorizonPPlay,
     simMeanXPts: round2(p.simMeanXPts > 0 ? p.simMeanXPts * ratio : newNext),
     intervalLow: round1(Math.max(0, p.intervalLow * ratio)),
     intervalHigh: round1(Math.max(newNext, p.intervalHigh * ratio)),
@@ -342,7 +362,22 @@ export function recomputeAnalyticalCaptainsClient(
 
   const captain = candidates.find((c) => c.player.id === bestC.id) ?? candidates[0] ?? null;
   const viceCaptain = candidates.find((c) => c.player.id === bestVC.id) ?? candidates[1] ?? null;
-  const closeCallDelta = round2(Math.max(0, (candidates[0]?.expectedPts ?? 0) - (candidates[1]?.expectedPts ?? 0)));
+
+  // Compute second-best DISTINCT captain's optimal (C, VC) pair EV
+  let secondBestPairEV = -Infinity;
+  if (topSlice.length >= 2) {
+    for (const c of topSlice) {
+      if (c.id === bestC.id) continue;
+      const pZero = clamp(1 - c.pPlay, 0, 1);
+      for (const vc of topSlice) {
+        if (vc.id === c.id) continue;
+        const ev = c.nextGwXPts + pZero * vc.nextGwXPts;
+        if (ev > secondBestPairEV) secondBestPairEV = ev;
+      }
+    }
+  }
+  const closeCallDelta =
+    secondBestPairEV > -Infinity ? round2(Math.max(0, bestPairEV - secondBestPairEV)) : 99;
 
   return {
     ...baseBundle,
@@ -350,8 +385,8 @@ export function recomputeAnalyticalCaptainsClient(
     viceCaptain,
     pairExpectedPts: round2(bestPairEV),
     closeCallDelta,
-    isCloseCall: closeCallDelta <= baseBundle.uncertaintyThreshold,
-    tripleCaptainGain: round2(captain?.expectedPts ?? 0),
+    isCloseCall: topSlice.length >= 2 && closeCallDelta <= baseBundle.uncertaintyThreshold,
+    tripleCaptainGain: round2(bestPairEV),
     candidates,
   };
 }

@@ -20,6 +20,7 @@
  *
  * Usage: npx tsx scripts/replay-manager.ts
  */
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { buildMultiSeasonBundleFromTexts, getSeason202526WalkForwardDataset } from '../server/historyArchive';
@@ -419,14 +420,16 @@ function decideLegacy(params: {
     }
     if (chip === 'freehit' && lastFhGw !== gw - 1) {
       const fhPool = pool.filter((p) => p.chanceOfPlaying >= 75 && p.expectedMinutes >= 35);
-      const fh = buildHeuristicChipSquad(fhPool, totBudget, 0, H, true);
+      const ownedSellMap = new Map<number, number>(squad.map((p) => [p.id, sellPrices.get(p.id) ?? p.price]));
+      const fh = buildHeuristicChipSquad(fhPool, totBudget, 0, H, true, ownedSellMap);
       if (fh && fh.score - holdScores[0] > 10.0) {
         return { chip: 'freehit' as FplChipName, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: fh.squad, newBank: bank };
       }
     }
     if (chip === 'wildcard') {
       const wcPool = pool.filter((p) => p.chanceOfPlaying >= 75 && p.expectedMinutes >= 35);
-      const wc = buildHeuristicChipSquad(wcPool, totBudget, 0, H, false);
+      const ownedSellMap = new Map<number, number>(squad.map((p) => [p.id, sellPrices.get(p.id) ?? p.price]));
+      const wc = buildHeuristicChipSquad(wcPool, totBudget, 0, H, false, ownedSellMap);
       if (wc && wc.score - holdSum > 12.0) {
         return { chip: 'wildcard' as FplChipName, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: wc.squad, newBank: wc.bank };
       }
@@ -499,7 +502,8 @@ function decideUpgraded(params: {
         bestChip = { chip, surplus, gain: g, newSquad: squad, newBank: bank };
       }
     } else if (chip === 'freehit' && lastFhGw !== gw - 1 && gw <= halfEnd) {
-      const fh = buildHeuristicChipSquad(pool, totBudget, 0, H, true);
+      const ownedSellMap = new Map<number, number>(squad.map((p) => [p.id, sellPrices.get(p.id) ?? p.price]));
+      const fh = buildHeuristicChipSquad(pool, totBudget, 0, H, true, ownedSellMap);
       if (fh) {
         const g = fh.score - holdScores[0];
         const surplus = g - computeChipOpportunityReserve('freehit', gw);
@@ -508,7 +512,8 @@ function decideUpgraded(params: {
         }
       }
     } else if (chip === 'wildcard') {
-      const wc = buildHeuristicChipSquad(pool, totBudget, 0, H, false);
+      const ownedSellMap = new Map<number, number>(squad.map((p) => [p.id, sellPrices.get(p.id) ?? p.price]));
+      const wc = buildHeuristicChipSquad(pool, totBudget, 0, H, false, ownedSellMap);
       if (wc) {
         const g = wc.score - holdSum;
         const surplus = g - computeChipOpportunityReserve('wildcard', gw);
@@ -591,11 +596,12 @@ function decideShipped(params: {
     if (isThisGw) {
       const chip = topPlan.chipRecommended;
       const totBudget = squad.reduce((s, p) => s + (sellPrices.get(p.id) ?? p.price), 0) + bank;
+      const ownedSellMap = new Map<number, number>(squad.map((p) => [p.id, sellPrices.get(p.id) ?? p.price]));
       if (chip === 'freehit' && lastFhGw !== gw - 1) {
-        const fh = buildHeuristicChipSquad(pool, totBudget, 0, 5, true);
+        const fh = buildHeuristicChipSquad(pool, totBudget, 0, 5, true, ownedSellMap);
         if (fh) return { chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: fh.squad, newBank: bank };
       } else if (chip === 'wildcard') {
-        const wc = buildHeuristicChipSquad(pool, totBudget, 0, 5, false);
+        const wc = buildHeuristicChipSquad(pool, totBudget, 0, 5, false, ownedSellMap);
         if (wc) return { chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: wc.squad, newBank: wc.bank };
       } else if (chip === 'bboost' || chip === 'tcaptain') {
         return { chip, moves: [] as Array<{ outId: number; inP: PlayerPrediction }>, hits: 0, newSquad: squad, newBank: bank };
@@ -644,8 +650,14 @@ function decideMilp(params: {
   discount: number;
   beta: number;
   hitMargin: number;
+  maxAlternatives?: number;
+  maxPoolSize?: number;
+  timeLimitSec?: number;
 }) {
-  const { highs, squad, pool, bank, fts, sellPrices, gw, availableChips, lastFhGw, discount, beta, hitMargin } = params;
+  const {
+    highs, squad, pool, bank, fts, sellPrices, gw, availableChips, lastFhGw, discount, beta, hitMargin,
+    maxAlternatives = 4, maxPoolSize = 90, timeLimitSec = 3.0,
+  } = params;
   const effChips = lastFhGw === gw - 1 ? availableChips.filter((c) => c !== 'freehit') : availableChips;
   const bankTenths = Math.max(0, toTenths(bank));
   const sellingPricesTenths = new Map<number, number>(
@@ -661,9 +673,9 @@ function decideMilp(params: {
     horizonGWs: 5,
     discount,
     bankValuePerMillion: beta,
-    maxAlternatives: 4,
-    timeLimitSec: 3.0,
-    maxPoolSize: 90,
+    maxAlternatives,
+    timeLimitSec,
+    maxPoolSize,
     mode: 'normal',
   });
 
@@ -900,14 +912,15 @@ function buildSeasonFrames(params: {
         const recentMins4 = last4.length ? mean(last4.map((x: any) => x.minutes / 90)) : 0;
         const recentStarts4 = last4.length ? mean(last4.map((x: any) => (x.starts > 0 ? 1 : 0))) : 0;
         for (let w = 0; w < 5; w++) {
-          let wp = 0, wr = 0, mp = 0;
+          let wp = 0, wr = 0, pMiss = 1;
           for (const fv of weeks[w]) {
             wp += predictFromModel(models[mPos], fv).expectedPoints;
-            mp = Math.max(mp, fv.pPlay);
+            pMiss *= 1 - Math.max(0, Math.min(1, fv.pPlay));
             const rx = [1, recentPts5, recentMins4, recentStarts4, fv.xGPer90, fv.xAPer90, fv.xGCPer90, fv.bpsPer90 / 20, fv.savesPer90 / 3, 0.5, fv.expectedTeamGA, fv.attackMatchupMult, meta.position === 'GKP' ? 1 : 0, meta.position === 'DEF' ? 1 : 0, meta.position === 'FWD' ? 1 : 0];
             wr += ridgeW[w].length ? Math.max(0, dot(ridgeW[w], rx)) : recentPts5;
           }
-          mPts.push(r2(wp)); rPts.push(r2(wr)); hPlay.push(r2(mp));
+          const combinedPlay = weeks[w].length > 0 ? 1 - pMiss : 0;
+          mPts.push(r2(wp)); rPts.push(r2(wr)); hPlay.push(r2(combinedPlay));
         }
         const f0 = weeks[0]?.[0];
         poolModel.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: hPlay[0], expectedMinutes: f0?.expectedMinutes ?? 0, horizonGwXPts: mPts, horizonPPlay: hPlay }));
@@ -964,7 +977,7 @@ function runReplay(
   withChips: boolean,
   customInitSquad?: PlayerPrediction[],
   customInitBank?: number,
-  milpOpts?: { highs: Highs; discount: number; beta: number; hitMargin: number },
+  milpOpts?: { highs: Highs; discount: number; beta: number; hitMargin: number; maxAlternatives?: number; maxPoolSize?: number; timeLimitSec?: number },
 ) {
   const firstPool = useModel === 'model' ? frames[0].poolModel : frames[0].poolRidge;
   const init = customInitSquad
@@ -1005,7 +1018,12 @@ function runReplay(
           : policy === 'shipped'
             ? decideShipped({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw })
             : policy === 'milp' && milpOpts
-              ? decideMilp({ highs: milpOpts.highs, squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw, discount: milpOpts.discount, beta: milpOpts.beta, hitMargin: milpOpts.hitMargin })
+              ? decideMilp({
+                  highs: milpOpts.highs, squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw,
+                  availableChips: availChips, lastFhGw, discount: milpOpts.discount, beta: milpOpts.beta,
+                  hitMargin: milpOpts.hitMargin, maxAlternatives: milpOpts.maxAlternatives,
+                  maxPoolSize: milpOpts.maxPoolSize, timeLimitSec: milpOpts.timeLimitSec,
+                })
               : decideUpgraded({ squad: curSquad, pool, bank, fts, sellPrices, gw: fr.gw, availableChips: availChips, lastFhGw });
 
       playedChip = dec.chip;
@@ -1213,6 +1231,10 @@ async function main() {
   const milpDiscount = numArg('--discount', 0.9);
   const milpBeta = numArg('--beta', 0.1);
   const milpHitMargin = numArg('--hit-margin', 2.0);
+  const milpMaxAlts = Math.max(1, Math.round(numArg('--alts', 4)));
+  const milpMaxPool = Math.max(40, Math.round(numArg('--pool', 90)));
+  const milpTimeLimit = Math.max(0.5, numArg('--time-limit', 3.0));
+  const useCache = !args.includes('--no-cache');
   const chipModes: boolean[] = args.includes('--no-chips')
     ? [false]
     : args.includes('--with-chips')
@@ -1225,20 +1247,83 @@ async function main() {
   const want = (k: string) => !onlySet || onlySet.has(k);
   const highs = want('milp') ? await getHighsInstance() : null;
 
+  const modelHash = (() => {
+    const h = crypto.createHash('sha1');
+    h.update('replay-frames-v2');
+    for (const rel of ['server/predictionEngine.ts', 'server/scoringConfig.ts']) {
+      const fp = path.resolve(process.cwd(), rel);
+      if (fs.existsSync(fp)) h.update(fs.readFileSync(fp));
+    }
+    return h.digest('hex').slice(0, 12);
+  })();
+
+  const loadCachedFrames = (seasonLabel: string, csv: any, priorsCount: number): ReplayFrame[] | null => {
+    if (!useCache) return null;
+    const slug = seasonLabel.replace('/', '-');
+    const dataHash = crypto
+      .createHash('sha1')
+      .update(`${slug}|${csv.maxGW}|${csv.allMatches.length}|${csv.fixtures.length}|${priorsCount}|${modelHash}`)
+      .digest('hex')
+      .slice(0, 10);
+    const cacheFile = path.join(CACHE, `replay-frames-${slug}-${dataHash}.json`);
+    if (!fs.existsSync(cacheFile)) return null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      if (!Array.isArray(raw)) return null;
+      return raw.map((fr: any) => ({
+        gw: fr.gw,
+        poolModel: fr.poolModel,
+        poolRidge: fr.poolRidge,
+        priceById: new Map<number, number>(fr.priceEntries),
+        actualById: new Map<number, { pts: number; mins: number }>(fr.actualEntries),
+      }));
+    } catch {
+      return null;
+    }
+  };
+
+  const saveCachedFrames = (seasonLabel: string, csv: any, priorsCount: number, frames: ReplayFrame[]) => {
+    try {
+      const slug = seasonLabel.replace('/', '-');
+      const dataHash = crypto
+        .createHash('sha1')
+        .update(`${slug}|${csv.maxGW}|${csv.allMatches.length}|${csv.fixtures.length}|${priorsCount}|${modelHash}`)
+        .digest('hex')
+        .slice(0, 10);
+      const cacheFile = path.join(CACHE, `replay-frames-${slug}-${dataHash}.json`);
+      const payload = frames.map((fr) => ({
+        gw: fr.gw,
+        poolModel: fr.poolModel,
+        poolRidge: fr.poolRidge,
+        priceEntries: Array.from(fr.priceById.entries()),
+        actualEntries: Array.from(fr.actualById.entries()),
+      }));
+      fs.writeFileSync(cacheFile, JSON.stringify(payload));
+    } catch {
+      // non-fatal if cache write fails
+    }
+  };
+
   for (const s of seasons) {
     if (seasonFilter && !s.label.includes(seasonFilter)) continue;
     console.log(`\n## ${s.label} (GW4–${s.csv.maxGW})`);
     const tf0 = Date.now();
-    const frames = buildSeasonFrames({
-      allMatches: s.csv.allMatches,
-      fixtures: s.csv.fixtures,
-      teamIds: s.csv.teamIds,
-      maxGW: s.csv.maxGW,
-      priorsById: s.priorsById,
-      defConDispersions: DEFAULT_DEFCON_DISPERSION,
-      priorStrengths: s.priorStrengths,
-    });
-    console.log(`Built ${frames.length} frames in ${((Date.now() - tf0) / 1000).toFixed(1)}s`);
+    let frames = loadCachedFrames(s.label, s.csv, s.priorsById.size);
+    if (frames) {
+      console.log(`Loaded ${frames.length} cached frames in ${((Date.now() - tf0) / 1000).toFixed(2)}s`);
+    } else {
+      frames = buildSeasonFrames({
+        allMatches: s.csv.allMatches,
+        fixtures: s.csv.fixtures,
+        teamIds: s.csv.teamIds,
+        maxGW: s.csv.maxGW,
+        priorsById: s.priorsById,
+        defConDispersions: DEFAULT_DEFCON_DISPERSION,
+        priorStrengths: s.priorStrengths,
+      });
+      saveCachedFrames(s.label, s.csv, s.priorsById.size, frames);
+      console.log(`Built & cached ${frames.length} frames in ${((Date.now() - tf0) / 1000).toFixed(1)}s`);
+    }
     for (const withChips of chipModes) {
       console.log(`\n### ${withChips ? 'WITH CHIPS (WC/FH/BB/TC, GW19 & GW38 expiry)' : 'NO CHIPS (Pure Transfers + Captaincy)'}`);
       console.log(`| Strategy | Net Pts | Hits | Transfers | Cap Pts | Chips Used | Time |`);
@@ -1261,6 +1346,9 @@ async function main() {
           discount: milpDiscount,
           beta: milpBeta,
           hitMargin: milpHitMargin,
+          maxAlternatives: milpMaxAlts,
+          maxPoolSize: milpMaxPool,
+          timeLimitSec: milpTimeLimit,
         });
         console.log(`| **Stage 4 Model + NEW HiGHS MILP (δ=${milpDiscount}, β=${milpBeta}, hit=${milpHitMargin})** | **${mMilp.totalPts}** | ${mMilp.totalHits} | ${mMilp.totalTransfers} | ${mMilp.totalCapPts} | ${mMilp.usedChips.join(', ') || '—'} | ${((Date.now() - t0) / 1000).toFixed(1)}s |`);
       }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -1152,6 +1153,9 @@ export async function getDashboardPayload(
     fiveGwXPts: number;
     horizonGwXPts: number[];
     horizonPPlay: number[];
+    combinedPPlay: number;
+    combinedPStart: number;
+    combinedP60Plus: number;
     breakdown: PlayerPrediction['breakdown'];
     avail: { chance: number; factor: number };
     setPieces: { roles: string[]; primary: string | null };
@@ -1341,6 +1345,13 @@ export async function getDashboardPayload(
       }
     }
 
+    const combineProb = (probs: number[]): number =>
+      probs.length === 0 ? 0 : 1 - probs.reduce((acc, pr) => acc * (1 - clamp(pr, 0, 1)), 1);
+
+    const nextCombinedPPlay = isBlankNext ? 0 : combineProb(nextFxEntries.map((e) => e.fv.pPlay));
+    const nextCombinedPStart = isBlankNext ? 0 : combineProb(nextFxEntries.map((e) => e.fv.pStart));
+    const nextCombinedP60Plus = isBlankNext ? 0 : combineProb(nextFxEntries.map((e) => e.fv.p60Plus));
+
     let fiveGwXPts = 0;
     const horizonGwXPts: number[] = [];
     const horizonPPlay: number[] = [];
@@ -1349,7 +1360,7 @@ export async function getDashboardPayload(
       // Offset 0 ALWAYS matches exact nextGwXPts (including 0 when ruled out / avail === 0 / blank)
       if (offset === 0) {
         horizonGwXPts.push(round2(nextGwXPts));
-        horizonPPlay.push(isBlankNext ? 0 : round2(baseFv.pPlay));
+        horizonPPlay.push(isBlankNext ? 0 : round2(nextCombinedPPlay));
         fiveGwXPts += nextGwXPts;
         continue;
       }
@@ -1360,13 +1371,12 @@ export async function getDashboardPayload(
         continue;
       }
       let weekPts = 0;
-      let maxPlay = 0;
       for (const fv of weekFvs) {
         weekPts += predictFromModel(model, fv).expectedPoints;
-        if (fv.pPlay > maxPlay) maxPlay = fv.pPlay;
       }
+      const weekCombinedPPlay = combineProb(weekFvs.map((fv) => fv.pPlay));
       horizonGwXPts.push(round2(weekPts));
-      horizonPPlay.push(round2(maxPlay));
+      horizonPPlay.push(round2(weekCombinedPPlay));
       if (offset < 5) fiveGwXPts += weekPts;
     }
 
@@ -1375,6 +1385,9 @@ export async function getDashboardPayload(
       fiveGwXPts: round2(fiveGwXPts),
       horizonGwXPts,
       horizonPPlay,
+      combinedPPlay: round2(nextCombinedPPlay),
+      combinedPStart: round2(nextCombinedPStart),
+      combinedP60Plus: round2(nextCombinedP60Plus),
       breakdown: combinedBreakdown,
       avail,
       setPieces,
@@ -1434,7 +1447,7 @@ export async function getDashboardPayload(
     const ptsPerMillion5GW = price > 0 ? round2(fiveGwXPts / price) : 0;
     const rating10 = buildRating10(nextGwXPts, fiveGwXPts, position);
 
-    const simSummary = isBlankNext || baseFv.pPlay <= 0.001
+    const simSummary = isBlankNext || ana.combinedPPlay <= 0.001
       ? { mean: 0, p10: 0, p90: 0, pBlank2OrLess: 1, pHaul10Plus: 0 }
       : aggregatePlayerDraws(playerDrawLists.get(id) ?? []);
 
@@ -1489,9 +1502,9 @@ export async function getDashboardPayload(
       defConPer90: round1(baseFv.defConPer90),
       bpsPer90: round1(baseFv.bpsPer90),
       expectedMinutes: baseFv.expectedMinutes,
-      pPlay: round2(baseFv.pPlay),
-      pStart: round2(baseFv.pStart),
-      p60Plus: round2(baseFv.p60Plus),
+      pPlay: ana.combinedPPlay,
+      pStart: ana.combinedPStart,
+      p60Plus: ana.combinedP60Plus,
       defConProb: round2(baseFv.defConProb),
       cleanSheetProb: round2(baseFv.cleanSheetProb),
       nextGwXPts,
@@ -1942,6 +1955,7 @@ export async function getManagerProfile(
     horizonGWs: 6,
     jointDraws,
     lastFreeHitGw: effective.lastFreeHitGw,
+    nextGwNumber: dash.nextGW,
   });
 
   const purchasePrices = new Map<number, number>(
@@ -2013,6 +2027,7 @@ export async function getManagerProfile(
     freeTransfers,
     ftSource,
     activeChip: effective.activeChip,
+    availableChips,
     lastFreeHitGw: effective.lastFreeHitGw,
     restoredFromFreeHit: effective.restoredFromFreeHit,
     classicLeagues,
@@ -2236,9 +2251,17 @@ export async function analyzeCustomSquad(
   const workingPlayers: PlayerPrediction[] =
     hasWhatIf || hasOverrides
       ? dash.players.map((p) => {
+          const defaultHorizon = p.horizonGwXPts
+            ? [...p.horizonGwXPts]
+            : [p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts];
+          const defaultHorizonPPlay = p.horizonPPlay
+            ? [...p.horizonPPlay]
+            : Array.from({ length: defaultHorizon.length }, () => p.pPlay);
+
           let clone: PlayerPrediction = {
             ...p,
-            horizonGwXPts: p.horizonGwXPts ? [...p.horizonGwXPts] : [p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts],
+            horizonGwXPts: defaultHorizon,
+            horizonPPlay: defaultHorizonPPlay,
             breakdown: { ...p.breakdown },
           };
 
@@ -2253,36 +2276,106 @@ export async function analyzeCustomSquad(
               clone.expectedMinutes = 0;
               clone.nextGwXPts = 0;
               clone.horizonGwXPts![0] = 0;
+              clone.horizonPPlay![0] = 0;
+              clone.breakdown = {
+                appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0,
+              };
             } else {
-              const scale = p.expectedMinutes > 2 ? clamp(expMins / p.expectedMinutes, 0, 2.5) : 1;
-              const adjNext = round2(clamp(p.nextGwXPts * scale, 0, 14.5));
+              const targetPPlay = clamp(
+                Math.max(pStart, expMins >= 10 ? Math.min(0.98, pStart + 0.15) : expMins / 25),
+                0,
+                0.99,
+              );
+              const targetP60 = clamp(
+                pStart * (expMins >= 60 ? clamp(expMins / 84, 0.72, 0.96) : clamp(expMins / 70, 0.15, 0.7)),
+                0,
+                p.position === 'GKP' ? 0.98 : 0.96,
+              );
+              const isRecoveringFromZero = p.nextGwXPts <= 0.05 || p.expectedMinutes <= 2;
+              let adjNext = 0;
+              if (isRecoveringFromZero && !p.isBlankNext) {
+                const minsFrac = expMins / 90;
+                const goalPts = FPL_2026_27_RULES.goalPoints[p.position];
+                const csPts = FPL_2026_27_RULES.cleanSheetPoints[p.position];
+                const app = round2(targetPPlay * 1 + targetP60 * 1);
+                const xg = round2(p.xGPer90 * minsFrac * goalPts);
+                const xa = round2(p.xAPer90 * minsFrac * 3);
+                const condCsProb =
+                  p.p60Plus > 0.05
+                    ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
+                    : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
+                const defConThresh = FPL_2026_27_RULES.defConThreshold[p.position];
+                const condDcProb =
+                  p.position === 'GKP'
+                    ? 0
+                    : p.p60Plus > 0.05
+                      ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
+                      : clamp(((p.defConPer90 * minsFrac) / defConThresh) * 0.45, 0, 0.75);
+                const xcs = round2(targetP60 * condCsProb * csPts);
+                const dc = p.position === 'GKP' ? 0 : round2(targetP60 * condDcProb * FPL_2026_27_RULES.defConPoints);
+                const savesPer90 =
+                  p.position === 'GKP' && p.minutes > 90
+                    ? (p.saves * 90) / p.minutes
+                    : p.position === 'GKP'
+                      ? 2.6
+                      : 0;
+                const savePts = p.position === 'GKP' ? savesPer90 * minsFrac * (1 / 3) : 0;
+                const bon = round2(clamp((p.bpsPer90 / 28) * targetPPlay * 0.65 + savePts, 0, 2.2));
+                const cards = round2(-0.12 * targetPPlay);
+                clone.breakdown = {
+                  appearance: app, xG: xg, xA: xa, xCS: xcs, defCon: dc, bonusSaves: bon, cardsMomentum: cards,
+                };
+                adjNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 14.5));
+              } else {
+                const scale = p.expectedMinutes > 2 ? clamp(expMins / p.expectedMinutes, 0, 2.5) : 1;
+                adjNext = round2(clamp(p.nextGwXPts * scale, 0, 14.5));
+              }
               clone.pStart = round2(pStart);
-              clone.pPlay = round2(clamp(Math.max(pStart, Math.min(0.98, pStart + 0.12)), 0, 0.99));
+              clone.pPlay = round2(targetPPlay);
+              clone.p60Plus = round2(targetP60);
               clone.expectedMinutes = round1(expMins);
               clone.nextGwXPts = adjNext;
               clone.horizonGwXPts![0] = adjNext;
+              clone.horizonPPlay![0] = round2(targetPPlay);
             }
           }
 
           if (hasWhatIf && clone.horizonGwXPts) {
+            const nonZeroPts = clone.horizonGwXPts.filter((v) => v > 0.1);
             const avgNonZero =
-              clone.horizonGwXPts.filter((v) => v > 0.1).reduce((s, v) => s + v, 0) /
-              Math.max(1, clone.horizonGwXPts.filter((v) => v > 0.1).length);
+              nonZeroPts.reduce((s, v) => s + v, 0) / Math.max(1, nonZeroPts.length);
+            const nonZeroPlay = (clone.horizonPPlay ?? []).filter((v) => v > 0.05);
+            const avgNonZeroPlay =
+              nonZeroPlay.length > 0
+                ? nonZeroPlay.reduce((s, v) => s + v, 0) / nonZeroPlay.length
+                : clone.pPlay;
             for (let offset = 0; offset < clone.horizonGwXPts.length; offset++) {
               const gw = dash.nextGW + offset;
               const mode = whatIf[`${p.teamId}:${gw}`];
               if (mode === 'blank') {
                 clone.horizonGwXPts[offset] = 0;
+                if (clone.horizonPPlay) clone.horizonPPlay[offset] = 0;
                 if (offset === 0) {
                   clone.isBlankNext = true;
                   clone.isDgwNext = false;
+                  clone.pPlay = 0;
+                  clone.pStart = 0;
+                  clone.p60Plus = 0;
+                  clone.expectedMinutes = 0;
                 }
               } else if (mode === 'double') {
                 const base = clone.horizonGwXPts[offset] > 0.05 ? clone.horizonGwXPts[offset] : avgNonZero;
+                const basePPlay =
+                  clone.horizonPPlay && clone.horizonPPlay[offset] > 0.05
+                    ? clone.horizonPPlay[offset]
+                    : avgNonZeroPlay;
+                const doubledPlay = round2(1 - Math.pow(1 - clamp(basePPlay, 0, 1), 2));
                 clone.horizonGwXPts[offset] = round2(base * 1.92);
+                if (clone.horizonPPlay) clone.horizonPPlay[offset] = doubledPlay;
                 if (offset === 0) {
                   clone.isBlankNext = false;
                   clone.isDgwNext = true;
+                  clone.pPlay = doubledPlay;
                 }
               }
             }
@@ -2315,6 +2408,26 @@ export async function analyzeCustomSquad(
 
   const freeTransfersVal = options?.freeTransfers !== undefined ? clamp(Math.round(options.freeTransfers), 0, 5) : 1;
   const bankVal = Math.max(0, Number.isFinite(bank) ? bank : 0);
+  const scenarioKey =
+    hasWhatIf || hasOverrides
+      ? crypto
+          .createHash('sha1')
+          .update(
+            JSON.stringify({
+              w: Object.keys(whatIf)
+                .sort()
+                .map((k) => [k, whatIf[k]]),
+              m: Object.keys(manualOv)
+                .sort((a, b) => Number(a) - Number(b))
+                .map((k) => {
+                  const ov = manualOv[Number(k)];
+                  return [Number(k), ov?.pStart ?? null, ov?.expectedMinutes ?? null];
+                }),
+            }),
+          )
+          .digest('hex')
+      : undefined;
+
   const baseRecommendations = analyzeSquad({
     squadPlayers,
     allPlayers: workingPlayers,
@@ -2323,6 +2436,7 @@ export async function analyzeCustomSquad(
     sellingPrices: sellingPricesMap.size > 0 ? sellingPricesMap : undefined,
     availableChips: options?.availableChips,
     horizonGWs: 6,
+    nextGwNumber: dash.nextGW,
   });
 
   const recommendations = await enhanceRecommendationWithMilp(baseRecommendations, {
@@ -2338,6 +2452,7 @@ export async function analyzeCustomSquad(
     useWorker: true,
     timeLimitSec: 8,
     includeShadowCash: false,
+    scenarioKey,
   });
 
   const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35);

@@ -137,7 +137,7 @@ export function applyPendingTransfersToManager(
 ): AppliedPendingSquadState {
   const byId = new Map<number, PlayerPrediction>(allPlayers.map((p) => [p.id, p]));
   const picks = manager.picks.map((pk) => ({ ...pk }));
-  let bank = round1(manager.bank);
+  let bankTenths = toTenths(manager.bank);
   let freeTransfers = manager.freeTransfers;
 
   const sellingPrices: Record<number, number> = {};
@@ -152,47 +152,94 @@ export function applyPendingTransfersToManager(
   const appliedTransfers: PendingTransfer[] = [];
   const summaryLabels: string[] = [];
 
+  // Group by targetGW so each gameweek batch runs atomically with unclamped running bankTenths
+  const byGw = new Map<number, PendingTransfer[]>();
   for (const tr of applicable) {
-    const outIdx = picks.findIndex((pk) => pk.element === tr.outPlayerId);
-    if (outIdx < 0) continue;
-    if (picks.some((pk) => pk.element === tr.inPlayerId)) continue;
-    const outPlayer = byId.get(tr.outPlayerId);
-    const inPlayer = byId.get(tr.inPlayerId);
-    if (!outPlayer || !inPlayer) continue;
-    if (outPlayer.position !== inPlayer.position) continue;
+    const arr = byGw.get(tr.targetGW);
+    if (arr) arr.push(tr);
+    else byGw.set(tr.targetGW, [tr]);
+  }
+  const sortedGws = Array.from(byGw.keys()).sort((a, b) => a - b);
 
-    const outSellTenths =
-      sellingPrices[tr.outPlayerId] > 0
-        ? toTenths(sellingPrices[tr.outPlayerId])
-        : tr.outPrice > 0
-          ? toTenths(tr.outPrice)
-          : toTenths(outPlayer.price);
-    const inBuyTenths = toTenths(inPlayer.price);
-    const outSell = fromTenths(outSellTenths);
-    const inBuy = fromTenths(inBuyTenths);
+  for (const gw of sortedGws) {
+    const batch = byGw.get(gw) ?? [];
+    const snapPicks = picks.map((pk) => ({ ...pk }));
+    const snapSelling: Record<number, number> = { ...sellingPrices };
+    let batchBankTenths = bankTenths;
+    let batchFt = freeTransfers;
+    const batchApplied: PendingTransfer[] = [];
+    const batchLabels: string[] = [];
 
-    picks[outIdx] = {
-      ...picks[outIdx],
-      element: tr.inPlayerId,
-      sellingPrice: inBuy,
-      purchasePrice: inBuy,
-      priceSource: 'manual',
-    };
-    delete sellingPrices[tr.outPlayerId];
-    sellingPrices[tr.inPlayerId] = inBuy;
-    bank = fromTenths(Math.max(0, toTenths(bank) + outSellTenths - inBuyTenths));
-    freeTransfers = Math.max(0, freeTransfers - 1);
+    for (const tr of batch) {
+      const outIdx = picks.findIndex((pk) => pk.element === tr.outPlayerId);
+      if (outIdx < 0) continue;
+      if (picks.some((pk) => pk.element === tr.inPlayerId)) continue;
+      const outPlayer = byId.get(tr.outPlayerId);
+      const inPlayer = byId.get(tr.inPlayerId);
+      if (!outPlayer || !inPlayer) continue;
+      if (outPlayer.position !== inPlayer.position) continue;
 
-    appliedTransfers.push(tr);
-    summaryLabels.push(
-      `${outPlayer.webName} (£${outSell.toFixed(1)}m) → ${inPlayer.webName} (£${inBuy.toFixed(1)}m)`,
-    );
+      const outSellTenths =
+        sellingPrices[tr.outPlayerId] > 0
+          ? toTenths(sellingPrices[tr.outPlayerId])
+          : tr.outPrice > 0
+            ? toTenths(tr.outPrice)
+            : toTenths(outPlayer.price);
+      const inBuyTenths = toTenths(inPlayer.price);
+      const outSell = fromTenths(outSellTenths);
+      const inBuy = fromTenths(inBuyTenths);
+
+      picks[outIdx] = {
+        ...picks[outIdx],
+        element: tr.inPlayerId,
+        sellingPrice: inBuy,
+        purchasePrice: inBuy,
+        priceSource: 'manual',
+      };
+      delete sellingPrices[tr.outPlayerId];
+      sellingPrices[tr.inPlayerId] = inBuy;
+      // Track running integer tenths WITHOUT clamping mid-batch so upgrades followed by funders cancel accurately
+      batchBankTenths += outSellTenths - inBuyTenths;
+      batchFt = Math.max(0, batchFt - 1);
+
+      batchApplied.push(tr);
+      batchLabels.push(
+        `${outPlayer.webName} (£${outSell.toFixed(1)}m) → ${inPlayer.webName} (£${inBuy.toFixed(1)}m)`,
+      );
+    }
+
+    // Validate club cap (<= 3 per club) and non-negative final bank across the resulting squad for this GW
+    const clubCounts = new Map<number, number>();
+    let clubCapOk = true;
+    for (const pk of picks) {
+      const pl = byId.get(pk.element);
+      if (!pl) continue;
+      const nextCount = (clubCounts.get(pl.teamId) ?? 0) + 1;
+      clubCounts.set(pl.teamId, nextCount);
+      if (nextCount > 3) {
+        clubCapOk = false;
+        break;
+      }
+    }
+
+    if (batchApplied.length > 0 && clubCapOk && batchBankTenths >= 0) {
+      bankTenths = batchBankTenths;
+      freeTransfers = batchFt;
+      appliedTransfers.push(...batchApplied);
+      summaryLabels.push(...batchLabels);
+    } else if (batchApplied.length > 0) {
+      // Roll back invalid GW batch cleanly rather than inflating bank or exceeding club cap
+      picks.length = 0;
+      picks.push(...snapPicks);
+      for (const k of Object.keys(sellingPrices)) delete sellingPrices[Number(k)];
+      Object.assign(sellingPrices, snapSelling);
+    }
   }
 
   return {
     picks,
     playerIds: picks.map((pk) => pk.element),
-    bank,
+    bank: fromTenths(Math.max(0, bankTenths)),
     freeTransfers,
     sellingPrices,
     appliedTransfers,
@@ -270,8 +317,30 @@ export function buildInstantPendingLineup(
   }
 
   const xiSum = bestXI.reduce((s, p) => s + p.nextGwXPts, 0);
-  const capBonus = captain?.nextGwXPts ?? 0;
+  const capBonus = bestPair > -Infinity ? bestPair : (captain?.nextGwXPts ?? 0);
   const round2 = (v: number) => Math.round(v * 100) / 100;
+
+  // Approximate auto-sub EV for the recomputed XI and bench order
+  let autoSubEv = 0;
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const xiGkp = bestXI.find((p) => p.position === 'GKP');
+  if (xiGkp && benchGk[0]) {
+    autoSubEv += (1 - clamp01(xiGkp.pPlay)) * clamp01(benchGk[0].pPlay) * benchGk[0].nextGwXPts;
+  }
+  const xiOut = bestXI.filter((p) => p.position !== 'GKP');
+  const expectedMissingOut = xiOut.reduce((s, p) => s + (1 - clamp01(p.pPlay)), 0);
+  if (expectedMissingOut > 1e-4 && benchOut.length > 0) {
+    let remSlots = expectedMissingOut;
+    for (const bp of benchOut) {
+      if (remSlots <= 1e-4) break;
+      const playProb = clamp01(bp.pPlay);
+      const useProb = Math.min(1, remSlots);
+      autoSubEv += useProb * playProb * bp.nextGwXPts;
+      remSlots -= useProb * playProb;
+    }
+  }
+  autoSubEv = round2(autoSubEv);
+
   const squadValue = round1(squadPlayers.reduce((s, p) => s + p.price, 0));
   const flaggedPlayers = squadPlayers.filter(
     (p) => p.status !== 'a' || p.chanceOfPlaying < 100 || (p.news && p.news.trim().length > 0),
@@ -284,7 +353,8 @@ export function buildInstantPendingLineup(
     benchOrder,
     captainId: captain?.id ?? baseRec.captainId,
     viceCaptainId: vice?.id ?? baseRec.viceCaptainId,
-    totalNextGwXPts: round2(xiSum + capBonus + baseRec.autoSubExpectedPts),
+    autoSubExpectedPts: autoSubEv,
+    totalNextGwXPts: round2(xiSum + capBonus + autoSubEv),
     totalFiveGwXPts: round2(bestXI.reduce((s, p) => s + p.fiveGwXPts, 0) + (captain?.fiveGwXPts ?? 0)),
     squadValue,
     bank: round1(bank),
@@ -334,6 +404,13 @@ export function buildPendingTransfersFromPackage(params: {
       });
     }
   }
+
+  // Sort staged moves so funders (cashFreed = outPrice - inPrice > 0) precede upgrades
+  pairs.sort((a, b) => {
+    const freedA = toTenths(a.outPrice) - toTenths(a.inPrice);
+    const freedB = toTenths(b.outPrice) - toTenths(b.inPrice);
+    return freedB - freedA;
+  });
 
   return pairs.map((pr, idx) => ({
     id: `pkg-${entryId}-${targetGW}-${pr.outId}-${pr.inId}-${Date.now()}-${idx}`,

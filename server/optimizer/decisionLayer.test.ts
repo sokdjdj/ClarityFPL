@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildDecisionLayer, isFunderOnlyPackage } from './decisionLayer';
-import { solveFplMilp } from './milpSolver';
+import { solveFplMilp, type MilpSolutionCandidate } from './milpSolver';
+import { buildMilpCacheKey } from './worker';
 import { enhanceRecommendationWithMilp } from './index';
 import { analyzeSquad } from '../predictionEngine';
+import { scoreSquadForWeek } from '../transferSolver';
 import type { PlayerPrediction, Position } from '../../src/types/fpl';
 
 function mk(id: number, pos: Position, teamId: number, price: number, xPts: number, webName?: string): PlayerPrediction {
@@ -188,4 +190,135 @@ test('Phase 4 End-to-End: enhanceRecommendationWithMilp upgrades analyzeSquad wi
   assert.equal(enhanced.horizonGWs, 6);
   const best = enhanced.transferPackages![0];
   assert.ok(best.buys.some((b) => b.playerId === cheaperEq.id), `Expected CheaperEq to be preferred via bank value, got ${best.label}`);
+  assert.equal(enhanced.recommendRoll, best.buys.length === 0, 'recommendRoll must match recommendedPackage');
+});
+
+test('Regression: buildMilpCacheKey distinguishes scenarioKey with identical dataTimestamp', () => {
+  const baseKey = buildMilpCacheKey({
+    squadIds: [1, 2, 3],
+    bankTenths: 10,
+    freeTransfers: 1,
+    horizonGWs: 6,
+    discount: 0.9,
+    bankValuePerMillion: 0.1,
+    dataTimestamp: '2026-12-30T12:00:00Z',
+  });
+  const scA = buildMilpCacheKey({
+    squadIds: [1, 2, 3],
+    bankTenths: 10,
+    freeTransfers: 1,
+    horizonGWs: 6,
+    discount: 0.9,
+    bankValuePerMillion: 0.1,
+    dataTimestamp: '2026-12-30T12:00:00Z',
+    scenarioKey: 'whatif-team1-gw10-double',
+  });
+  const scB = buildMilpCacheKey({
+    squadIds: [1, 2, 3],
+    bankTenths: 10,
+    freeTransfers: 1,
+    horizonGWs: 6,
+    discount: 0.9,
+    bankValuePerMillion: 0.1,
+    dataTimestamp: '2026-12-30T12:00:00Z',
+    scenarioKey: 'override-p5-fit',
+  });
+  assert.notEqual(baseKey, scA);
+  assert.notEqual(scA, scB);
+});
+
+test('Regression: Decision Layer separates Roll-GW0+GW1 moves from true Hold and gates GW1 hits by hitMargin', () => {
+  const squad = baseSquad();
+  const upA = mk(401, 'MID', 16, 8.5, 4.0, 'UpA'); // +1.8 over OverpricedMid(11)
+  const upB = mk(402, 'DEF', 17, 6.5, 3.0, 'UpB'); // +0.8 over OverpricedDef(6)
+  const allPlayers = [...squad, upA, upB];
+
+  // Candidate 1: Rolls GW0, then makes 1 free move in GW1 (0 hits)
+  const rollGw0FreeGw1: MilpSolutionCandidate = {
+    weekPlans: Array.from({ length: 6 }, (_, w) => ({
+      weekIdx: w,
+      buys: w === 1 ? [upA.id] : [],
+      sells: w === 1 ? [11] : [],
+      squadIds: squad.map((p) => (w >= 1 && p.id === 11 ? upA.id : p.id)),
+      lineupIds: [],
+      captainId: 0,
+      bankAfterTenths: 0,
+      ftBefore: w === 0 ? 0 : 1,
+      hits: 0,
+      transfers: w === 1 ? 1 : 0,
+    })),
+    week0Key: 'B:|S:',
+    week0Buys: [],
+    week0Sells: [],
+    milpObjective: 100,
+    solverGap: 0,
+    status: 'optimal',
+    solveMs: 1,
+  };
+
+  // Candidate 2: Rolls GW0, then takes 2 moves in GW1 (1 hit since ftBefore=1)
+  const rollGw0HitGw1: MilpSolutionCandidate = {
+    weekPlans: Array.from({ length: 6 }, (_, w) => ({
+      weekIdx: w,
+      buys: w === 1 ? [upA.id, upB.id] : [],
+      sells: w === 1 ? [11, 6] : [],
+      squadIds: squad.map((p) => (w >= 1 ? (p.id === 11 ? upA.id : p.id === 6 ? upB.id : p.id) : p.id)),
+      lineupIds: [],
+      captainId: 0,
+      bankAfterTenths: 0,
+      ftBefore: w === 0 ? 0 : 1,
+      hits: w === 1 ? 1 : 0,
+      transfers: w === 1 ? 2 : 0,
+    })),
+    week0Key: 'B:|S:',
+    week0Buys: [],
+    week0Sells: [],
+    milpObjective: 101,
+    solverGap: 0,
+    status: 'optimal',
+    solveMs: 1,
+  };
+
+  const out = buildDecisionLayer({
+    squadPlayers: squad,
+    allPlayers,
+    bankTenths: 0,
+    freeTransfers: 0,
+    nextGwNumber: 10,
+    hitMargin: 2.0,
+    monteCarloDraws: 200,
+    milpResult: {
+      candidates: [rollGw0FreeGw1, rollGw0HitGw1],
+      bestStatus: 'optimal',
+      bestGap: 0,
+      totalSolveMs: 2,
+      poolSize: allPlayers.length,
+      horizonGWs: 6,
+      discount: 0.9,
+      bankValuePerMillion: 0.1,
+    },
+  });
+
+  // True all-weeks Hold MUST exist separately from Roll-GW0+GW1 plans (no signature collision!)
+  assert.equal(out.rollPackage.provisionalWeeks?.length ?? 0, 0);
+  assert.equal(out.rollPackage.winRate, 0.5);
+  assert.equal(out.rollPackage.gainVsRoll, 0);
+
+  const gw1FreePkg = out.packages.find(
+    (p) => p.buys.length === 0 && (p.provisionalWeeks?.length ?? 0) === 1 && p.provisionalWeeks?.[0].hits === 0,
+  );
+  assert.ok(gw1FreePkg, 'Roll GW0 + GW1 free move plan must be retained alongside true Hold');
+  assert.ok(gw1FreePkg!.explanation.includes('GW11'), `Explanation should cite GW11 planned moves: ${gw1FreePkg!.explanation}`);
+
+  // If GW1 hit does not clear free plan by >= +2.0, it must be classified in bestHitPackage and NOT recommended
+  assert.ok(out.bestHitPackage && out.bestHitPackage.provisionalWeeks?.[0]?.hits === 1);
+  if (out.bestHitPackage!.gainVsRoll < out.bestFreePackage!.gainVsRoll + 2.0) {
+    assert.notEqual(out.recommendedPackage, out.bestHitPackage);
+  }
+});
+
+test('Regression: scoreSquadForWeek handles incomplete squads without -Infinity bestScore', () => {
+  const mini = [mk(1, 'GKP', 1, 5.0, 4.0), mk(2, 'DEF', 2, 5.0, 4.5)];
+  const sc = scoreSquadForWeek(mini, 0, 5, null);
+  assert.ok(Number.isFinite(sc) && sc > 0, `Expected positive finite score, got ${sc}`);
 });

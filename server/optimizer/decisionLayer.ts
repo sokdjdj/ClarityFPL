@@ -143,6 +143,47 @@ export function isFunderOnlyPackage(pkg: TransferPackage): boolean {
  * Computes correlated 500-scenario robustness Monte Carlo winRate vs Roll (and std dev of net gain)
  * using shared club-level shock + idiosyncratic player-level shock across the horizon.
  */
+function getWeeklyRoleWeights(sq: PlayerPrediction[], w: number, H: number): Map<number, number> {
+  const weights = new Map<number, number>();
+  const val = (p: PlayerPrediction) => getWeekXPts(p, w, H);
+  const byPos = (pos: PlayerPrediction['position']) =>
+    sq.filter((p) => p.position === pos).sort((a, b) => val(b) - val(a));
+  const gkps = byPos('GKP');
+  const defs = byPos('DEF');
+  const mids = byPos('MID');
+  const fwds = byPos('FWD');
+
+  let bestXI: PlayerPrediction[] = [];
+  let bestScore = -Infinity;
+  for (const f of FPL_2026_27_RULES.squadLimits.legalFormations) {
+    if (gkps.length < 1 || defs.length < f.def || mids.length < f.mid || fwds.length < f.fwd) continue;
+    const xi = [...gkps.slice(0, 1), ...defs.slice(0, f.def), ...mids.slice(0, f.mid), ...fwds.slice(0, f.fwd)];
+    const sc = xi.reduce((s, p) => s + val(p), 0);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestXI = xi;
+    }
+  }
+  if (bestXI.length === 0) {
+    bestXI = [...sq].sort((a, b) => val(b) - val(a)).slice(0, 11);
+  }
+  let capId = bestXI[0]?.id ?? -1;
+  let capVal = -Infinity;
+  for (const p of bestXI) {
+    const v = val(p);
+    if (v > capVal) {
+      capVal = v;
+      capId = p.id;
+    }
+    weights.set(p.id, 1.0);
+  }
+  if (capId >= 0) weights.set(capId, 2.0);
+  for (const p of sq) {
+    if (!weights.has(p.id)) weights.set(p.id, 0.1);
+  }
+  return weights;
+}
+
 function runRobustnessMc(params: {
   plans: Array<{
     key: string;
@@ -178,6 +219,13 @@ function runRobustnessMc(params: {
     }
   }
 
+  // Precompute weekly role weights (captain=2x, starter=1x, bench=0.1x) for holdSquad & each plan
+  const holdRoleByWeek = Array.from({ length: H }, (_, w) => getWeeklyRoleWeights(holdSquad, w, H));
+  const planRoleByWeek = plans.map((pl) =>
+    Array.from({ length: H }, (_, w) => getWeeklyRoleWeights(pl.squadByWeek[w] ?? holdSquad, w, H)),
+  );
+  const holdById = new Map(holdSquad.map((p) => [p.id, p]));
+
   const wins = new Map<string, number>();
   const sums = new Map<string, number>();
   const sumSq = new Map<string, number>();
@@ -186,10 +234,6 @@ function runRobustnessMc(params: {
     sums.set(pl.key, 0);
     sumSq.set(pl.key, 0);
   }
-
-  // Approximate per-player weekly delta shock (club-correlated + individual variance)
-  // Notice: held players present in both plan and Roll cancel identically!
-  const holdIdSet = new Set(holdSquad.map((p) => p.id));
 
   for (let d = 0; d < draws; d++) {
     const teamShock = new Map<string, number>();
@@ -212,22 +256,32 @@ function runRobustnessMc(params: {
       return n;
     };
 
-    for (const pl of plans) {
+    for (let pIdx = 0; pIdx < plans.length; pIdx++) {
+      const pl = plans[pIdx];
       let net = pl.ftTerminalBonus + pl.bankBonus;
       for (let w = 0; w < H; w++) {
         const disc = Math.pow(delta, w);
         const sq = pl.squadByWeek[w] ?? holdSquad;
+        const planRoles = planRoleByWeek[pIdx][w];
+        const holdRoles = holdRoleByWeek[w];
         let diffNoise = 0;
-        const planIds = new Set(sq.map((p) => p.id));
-        // Only changed players contribute stochastic delta noise vs Roll
+        const visited = new Set<number>();
+
+        // Weight noise difference by actual weekly role (C=2x, XI=1x, Bench=0.1x)
         for (const p of sq) {
-          if (!holdIdSet.has(p.id)) {
-            diffNoise += getNoise(p, w) * (p.pPlay > 0.1 ? 0.85 : 0.25);
+          visited.add(p.id);
+          const wPlan = planRoles.get(p.id) ?? 0.1;
+          const wHold = holdRoles.get(p.id) ?? 0;
+          const dw = wPlan - wHold;
+          if (Math.abs(dw) > 1e-6) {
+            diffNoise += getNoise(p, w) * dw;
           }
         }
-        for (const p of holdSquad) {
-          if (!planIds.has(p.id)) {
-            diffNoise -= getNoise(p, w) * (p.pPlay > 0.1 ? 0.85 : 0.25);
+        for (const [id, hp] of holdById.entries()) {
+          if (visited.has(id)) continue;
+          const wHold = holdRoles.get(id) ?? 0;
+          if (wHold > 1e-6) {
+            diffNoise -= getNoise(hp, w) * wHold;
           }
         }
         net += disc * (pl.gainByWeekDeterministic[w] + diffNoise - pl.hitsByWeek[w] * rules.transferHitCost);
@@ -263,7 +317,16 @@ function buildPriceRiskWarnings(pkg: TransferPackage): string[] {
 }
 
 function buildExplanation(pkg: TransferPackage, H: number, isRecommended: boolean): string {
+  const hasFutureMoves = (pkg.provisionalWeeks?.length ?? 0) > 0;
   if (pkg.buys.length === 0) {
+    if (hasFutureMoves) {
+      const firstLater = pkg.provisionalWeeks![0];
+      const laterCount = pkg.provisionalWeeks!.reduce((s, pw) => s + pw.buys.length, 0);
+      const laterHits = pkg.provisionalWeeks!.reduce((s, pw) => s + pw.hits, 0);
+      const hitNote = laterHits > 0 ? ` (${laterHits > 1 ? `${laterHits} hits` : '-4 hit'} planned later)` : ' with free transfers';
+      const winNote = `${Math.round(pkg.winRate * 100)}% win rate vs Hold`;
+      return `Roll GW${pkg.gw} to execute ${laterCount} planned move${laterCount === 1 ? '' : 's'} starting GW${firstLater.gw} (${pkg.gainVsRoll >= 0 ? '+' : ''}${pkg.gainVsRoll.toFixed(1)} net xPts over ${H} GWs${hitNote}, ${winNote}).`;
+    }
     return `Roll your Free Transfer into GW${pkg.gw + 1}. No transfer package clears your horizon gain bar (${H}-GW view).`;
   }
   const gapNote =
@@ -417,6 +480,13 @@ function reScoreCandidate(params: {
   const moveRoles = buildMoveRoles(w0Sells, w0Buys, playerById, H, delta);
   const totalHitsAllWeeks = hitsByWeek.reduce((s, h) => s + h, 0);
 
+  const label =
+    w0Buys.length === 0
+      ? provisionalWeeks.length > 0
+        ? `Roll GW${nextGwNumber} → GW${provisionalWeeks[0].gw} moves${totalHitsAllWeeks > 0 ? ` (${totalHitsAllWeeks} hit${totalHitsAllWeeks > 1 ? 's' : ''} later)` : ' (free)'}`
+        : `Roll FT (bank → ${Math.min(rules.maxBankedFreeTransfers, freeTransfers + 1)} FTs)`
+      : `${w0Buys.length}-Move${w0Hits > 0 ? ` (-${w0Hits * 4} hit)` : ' (free)'}${totalHitsAllWeeks > w0Hits ? ` · +${totalHitsAllWeeks - w0Hits} later` : ''}`;
+
   const pkg: TransferPackage = {
     gw: nextGwNumber,
     sells: w0Sells,
@@ -427,7 +497,7 @@ function reScoreCandidate(params: {
     hits: w0Hits,
     gainVsRollByGw: gainByWeekDeterministic,
     gainVsRoll: totalNet,
-    winRate: w0Buys.length === 0 ? 0.5 : 0.5,
+    winRate: 0.5,
     solverGap: cand.solverGap,
     moveRoles,
     provisionalWeeks,
@@ -435,10 +505,7 @@ function reScoreCandidate(params: {
     solverStatus: cand.status,
     priceRiskWarnings: [],
     explanation: '',
-    label:
-      w0Buys.length === 0
-        ? `Roll FT (bank → ${Math.min(rules.maxBankedFreeTransfers, freeTransfers + 1)} FTs)`
-        : `${w0Buys.length}-Move${w0Hits > 0 ? ` (-${w0Hits * 4} hit)` : ' (free)'}${totalHitsAllWeeks > w0Hits ? ` · +${totalHitsAllWeeks - w0Hits} later` : ''}`,
+    label,
   };
   pkg.priceRiskWarnings = buildPriceRiskWarnings(pkg);
 
@@ -505,8 +572,9 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     solveMs: 0,
   };
 
-  const hasRollInMilp = milpResult.candidates.some((c) => c.week0Buys.length === 0);
-  const allCands = hasRollInMilp ? milpResult.candidates : [...milpResult.candidates, rollCand];
+  const isTrueHoldCand = (c: MilpSolutionCandidate) => c.weekPlans.every((wp) => wp.buys.length === 0);
+  const hasTrueHold = milpResult.candidates.some(isTrueHoldCand);
+  const allCands = hasTrueHold ? milpResult.candidates : [...milpResult.candidates, rollCand];
 
   const evaluated = allCands.map((cand) =>
     reScoreCandidate({
@@ -526,7 +594,7 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     }),
   );
 
-  // Run 500-scenario correlated robustness Monte Carlo
+  // Run 500-scenario correlated robustness Monte Carlo (role-weighted C=2x, XI=1x, Bench=0.1x)
   const mcStats = runRobustnessMc({
     plans: evaluated.map((ev, idx) => ({
       key: `${idx}:${ev.pkg.buys.map((b) => b.playerId).join(',')}`,
@@ -543,11 +611,19 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     seed,
   });
 
+  const isTrueHoldPkg = (pkg: TransferPackage) =>
+    pkg.buys.length === 0 && (pkg.provisionalWeeks?.length ?? 0) === 0;
+  const totalHitsOf = (ev: (typeof evaluated)[number]) => ev.hitsByWeek.reduce((s, h) => s + h, 0);
+
   evaluated.forEach((ev, idx) => {
     const key = `${idx}:${ev.pkg.buys.map((b) => b.playerId).join(',')}`;
     const st = mcStats.get(key);
-    if (st) {
-      ev.pkg.winRate = ev.pkg.buys.length === 0 ? 0.5 : st.winRate;
+    if (isTrueHoldPkg(ev.pkg)) {
+      ev.pkg.gainVsRoll = 0;
+      ev.pkg.winRate = 0.5;
+      ev.stdDev = 0;
+    } else if (st) {
+      ev.pkg.winRate = st.winRate;
       ev.stdDev = st.stdDev;
     }
   });
@@ -555,19 +631,25 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
   // Never allow a funder-only package to be recommended alone
   const eligibleForRec = evaluated.filter((ev) => !isFunderOnlyPackage(ev.pkg));
 
-  const rollEntry = evaluated.find((ev) => ev.pkg.buys.length === 0) ?? evaluated[evaluated.length - 1];
-  const oneMoves = eligibleForRec.filter((ev) => ev.pkg.buys.length === 1).sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
-  const freePkgs = eligibleForRec.filter((ev) => ev.pkg.buys.length >= 1 && ev.pkg.hits === 0).sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
-  const hitPkgs = eligibleForRec.filter((ev) => ev.pkg.buys.length >= 1 && ev.pkg.hits >= 1).sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
+  const rollEntry = evaluated.find((ev) => isTrueHoldPkg(ev.pkg)) ?? evaluated[evaluated.length - 1];
+  const oneMoves = eligibleForRec
+    .filter((ev) => ev.pkg.buys.length === 1)
+    .sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
+  const freePkgs = eligibleForRec
+    .filter((ev) => !isTrueHoldPkg(ev.pkg) && totalHitsOf(ev) === 0)
+    .sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
+  const hitPkgs = eligibleForRec
+    .filter((ev) => totalHitsOf(ev) >= 1)
+    .sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
 
   const bestOneMove = oneMoves[0]?.pkg ?? null;
   const bestFreePackage = freePkgs[0]?.pkg ?? null;
   const bestHitPackage = hitPkgs[0]?.pkg ?? null;
 
-  // Apply hit discipline: hit package must beat best no-hit (max of Roll, bestFreePackage) by >= hitMargin
+  // Apply hit discipline across FULL horizon hits: any plan taking hits in GW0..H-1 must beat best no-hit plan by >= hitMargin
   const bestNoHitGain = Math.max(rollEntry.pkg.gainVsRoll, bestFreePackage?.gainVsRoll ?? -Infinity);
   const candidatesForTop = eligibleForRec.filter((ev) => {
-    if (ev.pkg.hits >= 1) {
+    if (totalHitsOf(ev) >= 1) {
       return ev.pkg.gainVsRoll >= bestNoHitGain + hitMargin;
     }
     return true;
@@ -589,7 +671,10 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
   const seenSig = new Set<string>();
   const pushUnique = (pkg: TransferPackage | null) => {
     if (!pkg) return;
-    const sig = `${pkg.buys.map((b) => b.playerId).sort((x, y) => x - y).join(',')}|${pkg.sells.map((s) => s.playerId).sort((x, y) => x - y).join(',')}`;
+    const provSig = (pkg.provisionalWeeks ?? [])
+      .map((pw) => `${pw.gw}:B${pw.buys.map((b) => b.playerId).sort((x, y) => x - y).join(',')}/S${pw.sells.map((s) => s.playerId).sort((x, y) => x - y).join(',')}`)
+      .join(';');
+    const sig = `${pkg.buys.map((b) => b.playerId).sort((x, y) => x - y).join(',')}|${pkg.sells.map((s) => s.playerId).sort((x, y) => x - y).join(',')}|${provSig}`;
     if (seenSig.has(sig)) return;
     seenSig.add(sig);
     pkg.explanation = buildExplanation(pkg, H, pkg === recommended);
@@ -601,7 +686,7 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
   pushUnique(bestFreePackage);
   pushUnique(bestOneMove);
   pushUnique(bestHitPackage);
-  for (const ev of evaluated.sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll)) {
+  for (const ev of [...evaluated].sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll)) {
     pushUnique(ev.pkg);
   }
 

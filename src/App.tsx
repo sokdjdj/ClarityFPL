@@ -311,6 +311,7 @@ export default function App() {
         window: selectedTimeWindow,
         freeTransfers: snap.freeTransfers,
         sellingPrices: snap.sellingPrices,
+        availableChips: managerData?.availableChips,
       }),
     })
       .then((res) => (res.ok ? res.json() : null))
