@@ -1405,91 +1405,6 @@ export function simulateMatchFixture10k(params: {
   };
 }
 
-/**
- * Single-player fixture simulation (legacy wrapper kept compatible for isolated unit checks;
- * percentile shifts removed so quantiles come directly from the empirical draws).
- */
-export function simulateFixture10k(
-  fv: FeatureVector,
-  _targetMeanOverride?: number,
-  draws = 10_000,
-  seed = 20261227,
-  rules: SeasonScoringRules = FPL_2026_27_RULES,
-): SimulationOutcome {
-  if (fv.pPlay <= 0.001) {
-    return { mean: 0, p10: 0, p90: 0, pBlank2OrLess: 1, pHaul10Plus: 0 };
-  }
-
-  const rand = mulberry32(seed);
-  const pos = fv.position;
-  const goalPts = rules.goalPoints[pos];
-  const csPts = rules.cleanSheetPoints[pos];
-  const gcStep = rules.goalsConcededPerPenalty[pos];
-  const dcThresh = rules.defConThreshold[pos];
-
-  const p60 = clamp(fv.p60Plus, 0, fv.pPlay);
-  const pCameo = Math.max(0, fv.pPlay - p60);
-  const condGoal90 = Math.max(0, fv.xGPer90 * fv.attackMatchupMult * (fv.finishingMult ?? 1) * (fv.goalMult ?? 1));
-  const condAssist90 = Math.max(0, fv.xAPer90 * fv.attackMatchupMult * fv.assistMult);
-  const condSaves90 = computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA);
-  const condDc90 = pos === 'GKP' ? 0 : Math.max(0, fv.defConPer90 * (fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25)));
-
-  const m60Frac = clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0);
-  const mCameoFrac = 20 / 90;
-  const baseBonusRate = clamp(fv.bonusExpected / Math.max(0.05, fv.pPlay), 0, 1.35);
-
-  const ptsDraws = new Int16Array(draws);
-  for (let i = 0; i < draws; i++) {
-    const uMin = rand();
-    let pts = 0;
-
-    if (uMin < p60 + pCameo) {
-      const is60 = uMin < p60;
-      const frac = is60 ? m60Frac : mCameoFrac;
-      pts += is60 ? rules.appearance60Plus : rules.appearanceUnder60;
-
-      const goals = samplePoisson(condGoal90 * frac, rand);
-      const assists = samplePoisson(condAssist90 * frac, rand);
-      pts += goals * goalPts + assists * rules.assistPoints;
-
-      const ga = samplePoisson(fv.expectedTeamGA * frac, rand);
-      const keptCS = is60 && ga === 0;
-      if (keptCS) pts += csPts;
-      if (gcStep > 0 && ga >= gcStep) pts -= Math.floor(ga / gcStep);
-
-      let saves = 0;
-      if (pos === 'GKP') {
-        saves = samplePoisson(condSaves90 * frac, rand);
-        pts += Math.floor(saves / rules.savesPerPoint);
-      }
-
-      if (pos !== 'GKP') {
-        const dc = sampleNegBin(condDc90 * frac, fv.dcAlpha, rand);
-        if (dc >= dcThresh) pts += rules.defConPoints;
-      }
-
-      if (rand() < Math.min(0.95, fv.yellowPer90 * frac)) pts += rules.yellowCardPoints;
-      if (rand() < Math.min(0.25, fv.redPer90 * frac)) pts += rules.redCardPoints;
-
-      const bonusSignal =
-        baseBonusRate * (is60 ? 0.65 : 0.15) +
-        goals * (pos === 'DEF' ? 1.55 : pos === 'MID' ? 1.35 : 1.25) +
-        assists * 0.65 +
-        (keptCS && (pos === 'GKP' || pos === 'DEF') ? 0.35 : 0) +
-        (pos === 'GKP' ? Math.max(0, saves - 2) * 0.22 : 0);
-      let bonus = 0;
-      if (bonusSignal > 1.75) bonus = 3;
-      else if (bonusSignal > 1.05) bonus = rand() < 0.6 ? 2 : 1;
-      else if (bonusSignal > 0.42) bonus = rand() < clamp(bonusSignal * 0.52, 0.05, 0.72) ? 1 : 0;
-      pts += Math.min(3, bonus);
-    }
-
-    ptsDraws[i] = pts;
-  }
-
-  return summarizeDraws(ptsDraws);
-}
-
 export interface PrecomputedTeamMatchXG {
   teamEventXG: Map<string, number>;
   teamEventXGC: Map<string, number>;
@@ -2055,6 +1970,33 @@ export function computeTeamRestStats(
   };
 }
 
+/**
+ * Re-bases historical pre-2026/27 bpsPer90 priors to the 2026/27 BPS scoring regime:
+ *   - CBI reduced from 1 BPS per 2 actions -> 1 BPS per 3 (lowers CBI-heavy DEF priors slightly)
+ *   - -1 BPS tackled deduction removed (lifts dribblers/attackers in MID/FWD slightly)
+ *   - Saves raised from flat 2 -> 3 inside-box / 2 outside-box / +1 big-chance save (lifts GKP slightly)
+ *
+ * Explicit historical data approximation: vaastav/FPL historical CSVs do not expose
+ * inside- vs outside-box saves, big-chance saves, raw tackled counts, or isolated CBI split.
+ * Adjustments are conservative positional shifts anchored to PL aggregate rates.
+ */
+export function rebaseHistoricalBpsPer90(
+  rawBps90: number,
+  position: Position,
+  bpsRuleEra: '2026_27' | 'legacy' = '2026_27',
+): number {
+  if (bpsRuleEra === 'legacy' || !Number.isFinite(rawBps90) || rawBps90 <= 0) return rawBps90;
+  const shift =
+    position === 'DEF'
+      ? -1.1
+      : position === 'GKP'
+        ? 1.75
+        : position === 'MID'
+          ? 0.9
+          : 1.05;
+  return round2(Math.max(0, rawBps90 + shift));
+}
+
 export function extractPlayerFixtureFeatures(params: {
   playerId: number;
   teamId: number;
@@ -2079,6 +2021,8 @@ export function extractPlayerFixtureFeatures(params: {
   horizon?: number;
   /** Pre-deadline club-position competition signal [0..1] from computeTeammatesAheadPosMap. */
   teammatesAheadPosMins?: number;
+  /** BPS scoring era for re-basing pre-2026/27 historical priors ('legacy' for historical evals, '2026_27' for live serving). */
+  bpsRuleEra?: '2026_27' | 'legacy';
 }): FeatureVector {
   const {
     teamId,
@@ -2098,6 +2042,7 @@ export function extractPlayerFixtureFeatures(params: {
     physicsScales = UNIT_SCALES,
     minutesModel = null,
     v5Options,
+    bpsRuleEra = 'legacy',
     teamRestCache,
     horizon = 1,
     teammatesAheadPosMins = 0,
@@ -2276,7 +2221,9 @@ export function extractPlayerFixtureFeatures(params: {
         : multiSeasonPrior && multiSeasonPrior.defConAvailable && multiSeasonPrior.defConPer90 !== null
           ? posPrior90.defCon * (1 - msTrust) + multiSeasonPrior.defConPer90 * msTrust
           : posPrior90.defCon,
-    bps: multiSeasonPrior ? posPrior90.bps * (1 - msTrust) + multiSeasonPrior.bpsPer90 * msTrust : posPrior90.bps,
+    bps: multiSeasonPrior
+      ? posPrior90.bps * (1 - msTrust) + rebaseHistoricalBpsPer90(multiSeasonPrior.bpsPer90, position, bpsRuleEra) * msTrust
+      : posPrior90.bps,
     saves: position === 'GKP' && multiSeasonPrior ? posPrior90.saves * (1 - msTrust) + multiSeasonPrior.savesPer90 * msTrust : posPrior90.saves,
     yellow: multiSeasonPrior ? posPrior90.yellow * (1 - msTrust) + multiSeasonPrior.yellowPer90 * msTrust : posPrior90.yellow,
     red: multiSeasonPrior ? posPrior90.red * (1 - msTrust) + multiSeasonPrior.redPer90 * msTrust : posPrior90.red,
@@ -2572,7 +2519,98 @@ export interface AnalyticPointDistribution {
   mean: number;
   p10: number;
   p90: number;
+  pBlank2OrLess: number;
+  pHaul10Plus: number;
   crps: (actual: number) => number;
+}
+
+function summarizeDiscretePmf(minPt: number, rawPmf: Float64Array): AnalyticPointDistribution {
+  const len = rawPmf.length;
+  const maxPt = minPt + len - 1;
+  const pmf = new Float64Array(len);
+  let total = 0;
+  let mean = 0;
+  for (let i = 0; i < len; i++) {
+    const v = Math.max(0, rawPmf[i]);
+    pmf[i] = v;
+    total += v;
+    mean += v * (i + minPt);
+  }
+  const cdf = new Float64Array(len);
+  let run = 0;
+  let p10 = 0;
+  let p90 = 0;
+  let pBlank2OrLess = 0;
+  let pHaul10Plus = 0;
+  let found10 = false;
+  let found90 = false;
+  for (let i = 0; i < len; i++) {
+    if (total > 0) pmf[i] /= total;
+    const x = i + minPt;
+    if (x <= 2) pBlank2OrLess += pmf[i];
+    if (x >= 10) pHaul10Plus += pmf[i];
+    run += pmf[i];
+    cdf[i] = run;
+    if (!found10 && run >= 0.1) { p10 = x; found10 = true; }
+    if (!found90 && run >= 0.9) { p90 = x; found90 = true; }
+  }
+  if (!found90) p90 = maxPt;
+  mean = total > 0 ? mean / total : 0;
+
+  const crps = (actual: number): number => {
+    const actInt = Math.round(actual);
+    let score = 0;
+    for (let i = 0; i < len; i++) {
+      const x = i + minPt;
+      const diff = cdf[i] - (x >= actInt ? 1 : 0);
+      score += diff * diff;
+    }
+    return score;
+  };
+
+  return {
+    minPt,
+    pmf,
+    mean: round2(mean),
+    p10,
+    p90,
+    pBlank2OrLess: round3(clamp(pBlank2OrLess, 0, 1)),
+    pHaul10Plus: round3(clamp(pHaul10Plus, 0, 1)),
+    crps,
+  };
+}
+
+/**
+ * Exact discrete PMF convolution for single, double, or blank gameweeks.
+ */
+export function convolveAnalyticDistributions(dists: AnalyticPointDistribution[]): AnalyticPointDistribution {
+  if (dists.length === 0) {
+    const zero = new Float64Array(1);
+    zero[0] = 1;
+    return summarizeDiscretePmf(0, zero);
+  }
+  if (dists.length === 1) return dists[0];
+
+  let accMin = dists[0].minPt;
+  let accPmf = dists[0].pmf;
+  for (let d = 1; d < dists.length; d++) {
+    const next = dists[d];
+    const newMin = accMin + next.minPt;
+    const newLen = accPmf.length + next.pmf.length - 1;
+    const out = new Float64Array(newLen);
+    for (let i = 0; i < accPmf.length; i++) {
+      const pi = accPmf[i];
+      if (pi <= 1e-12) continue;
+      for (let j = 0; j < next.pmf.length; j++) {
+        const pj = next.pmf[j];
+        if (pj <= 1e-12) continue;
+        out[i + j] += pi * pj;
+      }
+    }
+    accMin = newMin;
+    accPmf = out;
+  }
+  return summarizeDiscretePmf(accMin, accPmf);
 }
 
 /**
@@ -2716,40 +2754,7 @@ export function computeAnalyticPointDistribution(
   addScenario(p60, true, clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0));
 
   // Normalize & build CDF for quantiles + exact discrete CRPS
-  let total = 0;
-  let mean = 0;
-  for (let i = 0; i < len; i++) {
-    total += pmf[i];
-    mean += pmf[i] * (i + minPt);
-  }
-  const cdf = new Float64Array(len);
-  let run = 0;
-  let p10 = 0;
-  let p90 = 0;
-  let found10 = false;
-  let found90 = false;
-  for (let i = 0; i < len; i++) {
-    if (total > 0) pmf[i] /= total;
-    run += pmf[i];
-    cdf[i] = run;
-    if (!found10 && run >= 0.1) { p10 = i + minPt; found10 = true; }
-    if (!found90 && run >= 0.9) { p90 = i + minPt; found90 = true; }
-  }
-  if (!found90) p90 = maxPt;
-  mean = total > 0 ? mean / total : 0;
-
-  const crps = (actual: number): number => {
-    const actInt = Math.round(actual);
-    let score = 0;
-    for (let i = 0; i < len; i++) {
-      const x = i + minPt;
-      const diff = cdf[i] - (x >= actInt ? 1 : 0);
-      score += diff * diff;
-    }
-    return score;
-  };
-
-  return { minPt, pmf, mean: round2(mean), p10, p90, crps };
+  return summarizeDiscretePmf(minPt, pmf);
 }
 
 /**
@@ -3014,18 +3019,25 @@ export function runWalkForwardBacktest(params: {
     5: [],
   };
   const byEventAll = new Map<number, HistoricalPlayerMatch[]>();
+  const byEventPlayerMap = new Map<number, Map<number, HistoricalPlayerMatch>>();
   for (const m of allMatches) {
     const arr = byEventAll.get(m.event);
     if (arr) arr.push(m);
     else byEventAll.set(m.event, [m]);
+    let pMap = byEventPlayerMap.get(m.event);
+    if (!pMap) {
+      pMap = new Map<number, HistoricalPlayerMatch>();
+      byEventPlayerMap.set(m.event, pMap);
+    }
+    pMap.set(m.playerId, m);
   }
 
   const allRows: EvalRow[] = [];
   const scalesByGWV5 = new Map<number, PhysicsScales>();
   const teamRestCache = new Map<string, ReturnType<typeof computeTeamRestStats>>();
+  const priorAll: HistoricalPlayerMatch[] = [...(byEventAll.get(1) ?? [])];
 
   for (let gw = 2; gw <= latestGW; gw++) {
-    const priorAll = allMatches.filter((m) => m.event < gw);
     const scalesV5 = estimatePreDeadlineScales(priorAll, bonusPredAccV5);
     scalesByGWV5.set(gw, scalesV5);
 
@@ -3044,8 +3056,8 @@ export function runWalkForwardBacktest(params: {
         : null;
 
     const gwStrengths = getStrengthsV5(gw);
-    const teammatesAheadMap = computeTeammatesAheadPosMap(allMatches, gw);
-    const gwMatches = allMatches.filter((m) => m.event === gw);
+    const teammatesAheadMap = computeTeammatesAheadPosMap(priorAll, gw);
+    const gwMatches = byEventAll.get(gw) ?? [];
     const prevGwCompleted = (fixturesByEvent.get(gw - 1) ?? []).filter((f) => isFixtureComplete(f));
     const teamsPlayedPrevGW = new Set<number>();
     for (const f of prevGwCompleted) {
@@ -3119,9 +3131,7 @@ export function runWalkForwardBacktest(params: {
       for (const h of [2, 3, 4, 5, 6]) {
         const targetGw = m.event + h - 1;
         if (targetGw > latestGW) continue;
-        const tMatches = byEventAll.get(targetGw);
-        if (!tMatches) continue;
-        const tm = tMatches.find((x) => x.playerId === m.playerId);
+        const tm = byEventPlayerMap.get(targetGw)?.get(m.playerId);
         if (!tm) continue;
         const bucket = horizonBucketOf(h);
         minLogRowsByBucket[bucket]?.push({
@@ -3153,9 +3163,10 @@ export function runWalkForwardBacktest(params: {
       bonusPredAccV5[r.position].actSum += Math.min(3, Math.max(0, r.match.bonus));
       allRows.push(r);
     }
+    for (const m of gwMatches) priorAll.push(m);
   }
 
-  const finalScalesV5 = estimatePreDeadlineScales(allMatches.filter((m) => m.event <= latestGW), bonusPredAccV5);
+  const finalScalesV5 = estimatePreDeadlineScales(priorAll, bonusPredAccV5);
   const finalMinutesModel =
     minLogRows.length >= 150
       ? fitMinutesLogisticModel(
@@ -3854,6 +3865,7 @@ export function analyzeSquad(params: {
   jointDraws?: Map<number, JointCaptainDrawSet>;
   lastFreeHitGw?: number | null;
   nextGwNumber?: number;
+  skipTransferSolver?: boolean;
 }): SquadRecommendation {
   const {
     squadPlayers,
@@ -3866,6 +3878,7 @@ export function analyzeSquad(params: {
     jointDraws,
     lastFreeHitGw = null,
     nextGwNumber,
+    skipTransferSolver = false,
   } = params;
   const rules = FPL_2026_27_RULES;
 
@@ -3909,6 +3922,27 @@ export function analyzeSquad(params: {
   const flaggedPlayers = squadPlayers.filter((p) => p.status !== 'a' || p.chanceOfPlaying < 100 || (p.news && p.news.trim().length > 0));
 
   const clampedFT = clamp(Math.round(freeTransfers), 0, rules.maxBankedFreeTransfers);
+  if (skipTransferSolver) {
+    return {
+      formation: bestFormation,
+      startingXI: bestXI,
+      benchOrder,
+      captainId,
+      viceCaptainId,
+      totalNextGwXPts,
+      totalFiveGwXPts,
+      autoSubExpectedPts,
+      squadValue,
+      bank: round1(bank),
+      freeTransfers: clampedFT,
+      flaggedPlayers,
+      transferSuggestions: [],
+      multiGwPlans: [],
+      netGain5GW: 0,
+      recommendRoll: true,
+    };
+  }
+
   const solved = solveMultiGwTransferPlans({
     squadPlayers,
     allPlayers,

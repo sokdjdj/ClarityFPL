@@ -211,7 +211,7 @@ export function applySingleOverrideToPlayer(
       bonusSaves: bon,
       cardsMomentum: cards,
     };
-    newNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 14.5));
+    newNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 25.0));
   } else {
     const minsScale = clamp(targetMins / baseMins, 0, 2.5);
     const playScale = clamp(targetPPlay / basePPlay, 0, 2.2);
@@ -235,7 +235,7 @@ export function applySingleOverrideToPlayer(
           newBreakdown.bonusSaves +
           newBreakdown.cardsMomentum,
         0,
-        14.5,
+        25.0,
       ),
     );
   }

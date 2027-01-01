@@ -10,6 +10,7 @@ import {
   buildCaptainRecommendations,
   buildDixonColesCdf,
   computeAnalyticPointDistribution,
+  convolveAnalyticDistributions,
   computeCleanSheetProb,
   computeExpectedGkpSaves90,
   computeHaul10Prob,
@@ -27,9 +28,9 @@ import {
   poissonFloorDiv,
   predictFromModel,
   predictMinutesLogistic,
+  rebaseHistoricalBpsPer90,
   runWalkForwardBacktest,
   scoreFixturePrediction,
-  simulateFixture10k,
   simulateMatchFixture10k,
   spearmanCorrelation,
   type FixtureRecord,
@@ -45,6 +46,8 @@ import {
 } from './historyArchive';
 import { FPL_2026_27_RULES } from './scoringConfig';
 import {
+  applyManualOverridesServer,
+  checkClubPStartHygiene,
   deriveAvailabilityFactor,
   deriveAvailableChips,
   deriveGameweekProgress,
@@ -458,12 +461,14 @@ test('Stage 1 captain metric reports raw points and bonus separately and identic
   );
 });
 
-test('Stage 1 removes +0.22 live penalty boost and Stage 6 exposes real 10k Monte Carlo ranges', () => {
+test('Stage 1 removes +0.22 live penalty boost and Phase 0 uses exact analytic PMF on live serving', () => {
   const fplService = fs.readFileSync('server/fplService.ts', 'utf8');
   assert.equal(fplService.includes('penBoost'), false);
   assert.equal(fplService.includes('0.22 * baseFv.pPlay'), false);
   assert.equal(fplService.includes('(nextGwXPts - 2.4) * 0.062'), false);
-  assert.equal(fplService.includes('simulateMatchFixture10k'), true);
+  assert.equal(fplService.includes('simulateMatchFixture10k'), false);
+  assert.equal(fplService.includes('computeAnalyticPointDistribution'), true);
+  assert.equal(fplService.includes('convolveAnalyticDistributions'), true);
   assert.equal(fplService.includes('simBlankProd * 0.85'), false);
 
   const engine = fs.readFileSync('server/predictionEngine.ts', 'utf8');
@@ -495,7 +500,7 @@ test('Stage 2 poissonFloorDiv & rebuildDefCon match exact 2026/27 scoring formul
   assert.equal(rebuildDefCon('GKP', 9, 9, 9), 0);
 });
 
-test('Stage 6 simulateFixture10k is deterministic, zero-gated, and produces coherent probabilities', () => {
+test('Phase 0.1 convolveAnalyticDistributions is deterministic, zero-gated, and exact for SGW/DGW', () => {
   const strengths = computeTeamStrengthsPreDeadline(sampleFixtures.slice(0, 2), 3, [1, 2]);
   const fvZero = extractPlayerFixtureFeatures({
     playerId: 10, teamId: 1, position: 'FWD', opponentId: 2, wasHome: true,
@@ -503,12 +508,12 @@ test('Stage 6 simulateFixture10k is deterministic, zero-gated, and produces cohe
     teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'recent_5',
     liveAvailabilityFactor: 0,
   });
-  const sZero = simulateFixture10k(fvZero, 0, 1000, 42);
-  assert.equal(sZero.mean, 0);
-  assert.equal(sZero.p10, 0);
-  assert.equal(sZero.p90, 0);
-  assert.equal(sZero.pBlank2OrLess, 1);
-  assert.equal(sZero.pHaul10Plus, 0);
+  const dZero = computeAnalyticPointDistribution(fvZero);
+  assert.equal(dZero.mean, 0);
+  assert.equal(dZero.p10, 0);
+  assert.equal(dZero.p90, 0);
+  assert.equal(dZero.pBlank2OrLess, 1);
+  assert.equal(dZero.pHaul10Plus, 0);
 
   const fvFit = extractPlayerFixtureFeatures({
     playerId: 10, teamId: 1, position: 'FWD', opponentId: 2, wasHome: true,
@@ -516,13 +521,20 @@ test('Stage 6 simulateFixture10k is deterministic, zero-gated, and produces cohe
     priorMatches: sampleHistory.map((m) => ({ ...m, position: 'FWD', xG: 0.9, minutes: 90, starts: 1 })),
     teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'recent_5',
   });
-  const a = simulateFixture10k(fvFit, 7.2, 5000, 999);
-  const b = simulateFixture10k(fvFit, 7.2, 5000, 999);
-  assert.deepEqual(a, b);
-  assert.ok(a.p10 >= 0 && a.p10 <= a.p90);
-  assert.ok(a.pBlank2OrLess >= 0 && a.pBlank2OrLess <= 1);
-  assert.ok(a.pHaul10Plus >= 0 && a.pHaul10Plus <= 1);
-  assert.ok(a.pHaul10Plus > 0.1);
+  const d1 = computeAnalyticPointDistribution(fvFit);
+  const d2 = computeAnalyticPointDistribution(fvFit);
+  assert.equal(d1.mean, d2.mean);
+  assert.equal(d1.p10, d2.p10);
+  assert.equal(d1.p90, d2.p90);
+  assert.ok(d1.p10 <= d1.p90);
+  assert.ok(d1.pBlank2OrLess >= 0 && d1.pBlank2OrLess <= 1);
+  assert.ok(d1.pHaul10Plus >= 0 && d1.pHaul10Plus <= 1);
+
+  const dgw = convolveAnalyticDistributions([d1, d2]);
+  assert.ok(Math.abs(dgw.mean - 2 * d1.mean) <= 0.05, `DGW mean ${dgw.mean} should match ~${2 * d1.mean}`);
+  assert.ok(dgw.pHaul10Plus > d1.pHaul10Plus, 'DGW haul probability must exceed SGW');
+  assert.ok(dgw.pBlank2OrLess < d1.pBlank2OrLess, 'DGW blank probability must drop vs SGW');
+  assert.equal(convolveAnalyticDistributions([]).mean, 0);
 });
 
 test('Stage 7 & 8: legal multi-GW transfer plans and captain recommendations exclude unavailable/blank players', () => {
@@ -1035,9 +1047,10 @@ test('Task 2 #4: captaincy pair ranking uses analytical xPts + (1 - pPlay) * VC.
 test('Task 2 #5: live serving and backtest share identical computeFixtureGoalLambdas helper', () => {
   const fplService = fs.readFileSync('server/fplService.ts', 'utf8');
   const engine = fs.readFileSync('server/predictionEngine.ts', 'utf8');
-  assert.equal(fplService.includes('computeFixtureGoalLambdas'), true, 'fplService must call shared computeFixtureGoalLambdas');
+  assert.equal(fplService.includes('extractPlayerFixtureFeatures'), true, 'fplService must use shared extractPlayerFixtureFeatures');
   assert.equal(fplService.includes('lambdaHomeTeam * 0.55'), false, 'Live-only 0.55/0.45 squad-blending divergence must be removed');
-  assert.equal(engine.includes('computeFixtureGoalLambdas'), true, 'predictionEngine must call the exact same computeFixtureGoalLambdas');
+  assert.equal(engine.includes('computeFixtureGoalLambdas'), true, 'predictionEngine must call the shared computeFixtureGoalLambdas');
+  assert.equal(engine.includes('runWalkForwardBacktest'), true, 'backtest must share the same feature extraction pipeline');
 });
 
 test('Task 2 #3 & Phase 1: heuristic 2-transfer matches brute-force exhaustive optimum on small pool & half-season chips reset at GW20', () => {
@@ -2770,6 +2783,109 @@ test('Regression: captain pair EV drives tripleCaptainGain, closeCallDelta, anal
   assert.ok(recovered.breakdown.xCS > 0.5, `Expected positive recovered CS EV, got ${recovered.breakdown.xCS}`);
   // 0.05 xG * (90/90) * 10 goalPts for GKP = 0.5
   assert.equal(recovered.breakdown.xG, 0.5);
+});
+
+test('Phase 0.2.1: in-play fixtures are excluded from historical ingestion and club pStart sum < 9 is flagged', () => {
+  const inPlayFixture = new Map<number, any>([
+    [501, { id: 501, team_h: 1, team_a: 2, started: true, finished: false, finished_provisional: false, minutes: 20, kickoff_time: '2026-12-27T16:30:00Z' }],
+  ]);
+  const liveEntry = {
+    id: 18,
+    stats: { minutes: 20, starts: 1, total_points: 1, bps: 4 },
+    explain: [{ fixture: 501, stats: [{ identifier: 'minutes', value: 20, points: 1 }] }],
+  };
+  const inPlayRows = parseLiveElementFixtureMatches(liveEntry, { teamId: 1, position: 'MID' }, 17, inPlayFixture);
+  assert.equal(inPlayRows.length, 0, 'Started/in-play fixture must NOT be ingested into player history');
+
+  const provFixture = new Map<number, any>([
+    [502, { id: 502, team_h: 1, team_a: 2, started: true, finished: false, finished_provisional: true, minutes: 90, kickoff_time: '2026-12-27T16:30:00Z' }],
+  ]);
+  const provEntry = {
+    id: 18,
+    stats: { minutes: 90, starts: 1, total_points: 2, bps: 10 },
+    explain: [{ fixture: 502, stats: [{ identifier: 'minutes', value: 90, points: 2 }] }],
+  };
+  assert.equal(parseLiveElementFixtureMatches(provEntry, { teamId: 1, position: 'MID' }, 17, provFixture).length, 1, 'finished_provisional fixture should remain admitted');
+
+  const finFixture = new Map<number, any>([
+    [503, { id: 503, team_h: 1, team_a: 2, started: true, finished: true, finished_provisional: true, minutes: 90, kickoff_time: '2026-12-27T16:30:00Z' }],
+  ]);
+  const finEntry = {
+    id: 18,
+    stats: { minutes: 90, starts: 1, total_points: 2, bps: 10 },
+    explain: [{ fixture: 503, stats: [{ identifier: 'minutes', value: 90, points: 2 }] }],
+  };
+  assert.equal(parseLiveElementFixtureMatches(finEntry, { teamId: 1, position: 'MID' }, 17, finFixture).length, 1, 'finished fixture must be admitted');
+
+  const warnings = checkClubPStartHygiene([
+    { teamId: 1, teamShort: 'MUN', position: 'GKP', pStart: 0.9 },
+    { teamId: 1, teamShort: 'MUN', position: 'MID', pStart: 0.44 },
+    { teamId: 1, teamShort: 'MUN', position: 'DEF', pStart: 3.0 },
+    { teamId: 2, teamShort: 'ARS', position: 'GKP', pStart: 0.95 },
+    { teamId: 2, teamShort: 'ARS', position: 'DEF', pStart: 4.0 },
+    { teamId: 2, teamShort: 'ARS', position: 'MID', pStart: 4.5 },
+    { teamId: 2, teamShort: 'ARS', position: 'FWD', pStart: 1.0 },
+  ]);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].teamShort, 'MUN');
+  assert.ok(warnings[0].outfieldPStartSum < 9.0);
+});
+
+test('Phase 0.2.2: rebaseHistoricalBpsPer90 adjusts pre-2026/27 priors for CBI/3 and tackled-deduction removal', () => {
+  const defOld = 20;
+  const midOld = 20;
+  const fwdOld = 20;
+  const gkpOld = 20;
+  const defNew = rebaseHistoricalBpsPer90(defOld, 'DEF', '2026_27');
+  const midNew = rebaseHistoricalBpsPer90(midOld, 'MID', '2026_27');
+  const fwdNew = rebaseHistoricalBpsPer90(fwdOld, 'FWD', '2026_27');
+  const gkpNew = rebaseHistoricalBpsPer90(gkpOld, 'GKP', '2026_27');
+  assert.ok(defNew < defOld, 'DEF bpsPer90 must drop slightly under CBI per 3');
+  assert.ok(midNew > midOld, 'MID bpsPer90 must lift slightly after tackled deduction removal');
+  assert.ok(fwdNew > fwdOld, 'FWD bpsPer90 must lift slightly after tackled deduction removal');
+  assert.ok(gkpNew > gkpOld, 'GKP bpsPer90 must lift slightly under 3-BPS inside-box saves');
+  assert.equal(rebaseHistoricalBpsPer90(20, 'DEF', 'legacy'), 20, 'Legacy era must be unchanged');
+});
+
+test('Phase 0.2.3: applyManualOverridesServer lifts 14.5 cap, recomputes non-linear components, and propagates to horizon & captaincy', () => {
+  const mkP = (id: number, position: 'GKP' | 'DEF' | 'MID' | 'FWD', xPts: number, pPlay: number, extra: Partial<PlayerPrediction> = {}): PlayerPrediction => ({
+    id, code: id, webName: `P${id}`, fullName: `P${id}`, teamId: id, teamName: `T${id}`, teamShort: `T${id}`,
+    position, price: 10.0, ownershipPct: 25, status: 'a', chanceOfPlaying: 100, news: '',
+    totalPoints: 100, form: xPts, minutes: 900, starts: 10, goalsScored: 8, assists: 2, cleanSheets: 2,
+    goalsConceded: 8, saves: 0, yellowCards: 1, redCards: 0, bonus: 10, bps: 300, defCon: 50,
+    xGPer90: 0.9, xAPer90: 0.2, xGCPer90: 1.0, defConPer90: 6, bpsPer90: 30,
+    expectedMinutes: 75, pPlay, pStart: pPlay, p60Plus: pPlay * 0.9, defConProb: 0.1, cleanSheetProb: 0.3,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, 8, 8, 8, 8, 8], horizonPPlay: [pPlay, 0.95, 0.95, 0.95, 0.95, 0.95],
+    ptsPerMillion5GW: 4, rating10: 9, simMeanXPts: xPts, intervalLow: 2, intervalHigh: 20,
+    pBlank2OrLess: 0.15, pHaul10Plus: 0.4, consistencyPct: 80, setPieceRoles: [], teamFitnessScore: 85,
+    restDaysNext: 7, opponentStrengthMult: 1, nextOpponentLabel: 'OPP (H)', nextFixtures: [],
+    isBlankNext: false, isDgwNext: true,
+    breakdown: { appearance: 1.8, xG: 7.0, xA: 1.5, xCS: 0.5, defCon: 0.2, bonusSaves: 2.0, cardsMomentum: -0.2 },
+    hasMultiSeasonPrior: true, matchMethod: 'code', transfersInEvent: 0, transfersOutEvent: 0,
+    ...extra,
+  });
+
+  // 1. DGW premium NOT capped at 14.5
+  const dgwStar = mkP(1, 'FWD', 12.8, 0.85, { expectedMinutes: 60 });
+  const [boosted] = applyManualOverridesServer([dgwStar], { 1: { pStart: 0.98, expectedMinutes: 90 } });
+  assert.ok(boosted.nextGwXPts > 14.5, `Expected overridden DGW star > 14.5, got ${boosted.nextGwXPts}`);
+  assert.ok(boosted.nextGwXPts <= 25.0);
+  // Non-linear appearance matches targetPPlay + targetP60 instead of naive linear scaling
+  const expectedApp = Number((boosted.pPlay + boosted.p60Plus).toFixed(2));
+  assert.ok(Math.abs(boosted.breakdown.appearance - expectedApp) <= 0.02, `Expected non-linear appearance ~${expectedApp}, got ${boosted.breakdown.appearance}`);
+
+  // 2. Ruled-out override zeros GW0, attenuates recovery horizon weeks, and drops player from captaincy
+  const alt = mkP(2, 'MID', 6.0, 0.95);
+  const adjusted = applyManualOverridesServer([dgwStar, alt], { 1: { pStart: 0, expectedMinutes: 0 } });
+  const ruledOut = adjusted.find((p) => p.id === 1)!;
+  assert.equal(ruledOut.nextGwXPts, 0);
+  assert.equal(ruledOut.horizonGwXPts![0], 0);
+  assert.equal(ruledOut.horizonPPlay![0], 0);
+  assert.ok(ruledOut.horizonGwXPts![1] < 8, `Expected recovery attenuation at w=1, got ${ruledOut.horizonGwXPts![1]}`);
+  assert.ok(ruledOut.horizonPPlay![1] < 0.95, `Expected attenuated pPlay at w=1, got ${ruledOut.horizonPPlay![1]}`);
+  assert.ok(ruledOut.horizonGwXPts![1] < ruledOut.horizonGwXPts![2], 'Recovery curve should ramp upward over horizon');
+  const cap = buildCaptainRecommendations(adjusted, 'squad', 'ts', 0.35);
+  assert.equal(cap.captain?.player.id, 2, 'Ruled-out star must be excluded from captaincy');
 });
 
 

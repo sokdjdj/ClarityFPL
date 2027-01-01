@@ -205,3 +205,58 @@ All experiments were evaluated one at a time on the locked Stage 2 multi-horizon
 - **TypeScript lint:** `tsc --noEmit` exits `0`.
 - **Production build:** `vite build` succeeds (`254ms`).
 - **Bug caught & fixed during Stage 5:** `scripts/replay-manager.ts` initially filtered out `'GK'` rows in `vaastav-2526-gw.csv` (already normalized in `server/historyArchive.ts:181` and `scripts/eval-harness.ts:211`); fixed and re-verified.
+
+---
+
+## Phase 0 — Data Hygiene, Compute De-Bloat, 2026/27 BPS & Joint Chip MILP (STOP FOR REVIEW)
+
+> Standing caveat: **Effective sample size for season-level effects is `n = 2` development seasons (`2024/25`, `2025/26`).** Season-level variance is unquantified until evaluated on clean future pre-deadline `2026/27` snapshots. `snapshots/gw18-predictions-predeadline.json` is explicitly flagged `contaminated: true` and excluded from holdout use.
+
+### Baseline Reproduced Before Phase 0 Changes
+- Unit tests: `82/82` passing (`npm test`).
+- TypeScript check: `tsc --noEmit` exits `0`.
+- `eval-harness.ts --window season_ewma --fast --label phase0-baseline`:
+  - `2025/26 Playable`: `h1` RMSE `2.6060` (Ridge `2.6781`, Bias `0.021`, Slope `1.071`, CRPS `1.1837`, Oracle-Mins gap `0.3495`), `cum1_5` RMSE `7.4530` (Bias `0.093`, Slope `1.068`).
+  - `2024/25 Playable`: `h1` RMSE `2.5452` (Ridge `2.5862`, Bias `0.013`, Slope `1.030`, CRPS `1.1073`, Oracle-Mins gap `0.2835`), `cum1_5` RMSE `7.0766` (Bias `-0.003`, Slope `1.106`).
+
+### Task 0.1 — Eliminate Redundant Heavy Compute
+1. **Baseline / Failure Mode:** Live serving ran the legacy heuristic `solveMultiGwTransferPlans` before HiGHS MILP on every `/api/fpl/manager` & `/api/fpl/squad-analyze` request (`1,348.3 ms` on a 350-player pool), ran dead-unused 10,000-draw live match MC (`890.1 ms` per 10 fixtures), re-ran `runWalkForwardBacktest` on dashboard cache expiry with `O(N^2)` scans, defaulted `server.ts` to `'recent_5'`, and ran an extra shadow-cash MILP solve on every manager profile load. `simulateFixture10k` had zero callers.
+2. **Change Implemented:**
+   - Added `skipTransferSolver?: boolean` to `analyzeSquad` (`server/predictionEngine.ts`); passed `skipTransferSolver: true` and `includeShadowCash: false` in `server/fplService.ts`. Heuristic solver runs only as fallback inside `enhanceRecommendationWithMilp` (`server/optimizer/index.ts`).
+   - Deleted dead `simulateFixture10k` (`server/predictionEngine.ts`). Extended `computeAnalyticPointDistribution` with `pBlank2OrLess`/`pHaul10Plus` and added `convolveAnalyticDistributions` for exact DGW discrete PMF convolution. Removed live `simulateMatchFixture10k` and `jointDrawsCache` from `server/fplService.ts` (offline simulator retained strictly for diagnostics/tests).
+   - Added `walkForwardCache` keyed by `(seasonCacheKey, evalLatestGW, liveAuditGW, window)` in `server/fplService.ts` and replaced `O(N^2)` inner loops in `runWalkForwardBacktest` with `byEventPlayerMap` + incremental `priorAll`.
+   - Changed `parseWindow` default in `server.ts` from `'recent_5'` to `'season_ewma'`.
+3. **Validation Results:**
+   - `analyzeSquad` (350 players, 4 chips): `1,348.3 ms → 0.16 ms` (**8,648× faster** before HiGHS).
+   - 10-fixture distribution quantiles/probs: `890.1 ms` (10k match MC) → `6.24 ms` (analytic PMF, **143× faster**).
+   - `eval-harness.ts --window season_ewma --fast --label phase0-post`: bit-for-bit identical (`2025/26 h1 2.6060 / cum1_5 7.4530`, `2024/25 h1 2.5452 / cum1_5 7.0766`).
+4. **Verdict:** `KEEP` (compute hygiene, zero accuracy regression).
+
+### Task 0.2 — Data Hygiene, 2026/27 BPS Rules & Manual Override Propagation
+1. **Baseline / Failure Mode:**
+   - `parseLiveElementFixtureMatches` (`server/fplService.ts:348`) admitted started/in-play fixtures into `allMatches`, collapsing starters' `pStart` mid-match (e.g., GW18 v5.0 snapshot captured during live MUN v NFO).
+   - `server/scoringConfig.ts` lacked explicit 2026/27 BPS fields (`saveInsideBox: 3`, `saveOutsideBox: 2`, `bigChanceSave: 1`, `cbiPerBps: 3`, `tackledDeduction: 0`) and used flat `save: 2` with un-rebased historical `bpsPer90` priors.
+   - `analyzeCustomSquad` inline manual overrides capped `nextGwXPts` at `14.5`, scaled components linearly, and failed to propagate overrides beyond `w = 0`.
+2. **Change Implemented:**
+   - Restricted `parseLiveElementFixtureMatches` strictly to `fx.finished || fx.finished_provisional` (keeping `liveActivePlayers` derived directly from live GW elements for UI progress). Exported `checkClubPStartHygiene` flagging any club with next-GW outfield `pStart` sum `< 9.0` into `auditNotes`. Marked `snapshots/gw18-predictions-predeadline.json` with `"contaminated": true` and reason metadata.
+   - Updated `FPL_2026_27_RULES.bpsWeights` (`saveInsideBox: 3`, `saveOutsideBox: 2`, `bigChanceSave: 1`, `save: 2.6` blended approximation, `penaltySave: 8`, `cbiPerBps: 3`, `tackledDeduction: 0`). Added `rebaseHistoricalBpsPer90` and `bpsRuleEra` (`'legacy'` for historical `2024/25–2025/26` evaluations; `'2026_27'` for live serving).
+   - Extracted `applyManualOverridesServer` (`server/fplService.ts`): lifts `14.5` cap to `25.0` (aligned in `src/utils/userOverrides.ts`), recomputes components non-linearly, and propagates overrides to `w = 1..H-1` via `0.55^w` recovery attenuation (updating `fiveGwXPts` and captaincy).
+   - *Explicit Historical Data Approximation:* `vaastav`/FPL historical CSVs do not expose inside- vs outside-box saves, big-chance saves, raw tackled counts, or isolated CBI split. `save: 2.6` assumes ~60% inside-box PL save share (`0.60*3 + 0.40*2`), and `rebaseHistoricalBpsPer90` applies conservative positional shifts (`DEF -1.1`, `GKP +1.75`, `MID +0.9`, `FWD +1.05`).
+3. **Validation Results:** Test-first unit tests failed before fix and pass after (`Phase 0.2.1`, `Phase 0.2.2`, `Phase 0.2.3`, `Phase 0.2 BPS weights`). Historical eval harness unchanged (exact `legacy` era parity).
+4. **Verdict:** `KEEP-AS-HYGIENE`.
+
+### Task 0.3 — Joint Multi-Chip MILP Scheduling
+1. **Baseline / Failure Mode:** `enhanceRecommendationWithMilp` evaluated `freehit` and `wildcard` one at a time at `w = 0` only and fell back to legacy heuristics for `bboost`/`tcaptain`, allowing unused H1 chips to expire past GW19.
+2. **Change Implemented:**
+   - Added `mode: 'joint_chips'` (`solveJointChipMilp`) to `server/optimizer/milpSolver.ts` with joint binary chip variables (`wc[w]`, `fh[w]`, `bb[w]`, `tc[w]`), `<= 1` chip per GW, at most once per available chip, no back-to-back Free Hit (including GW19→GW20), FT preservation across WC/FH, automatic FH squad reversion at `w+1`, and opportunity-cost reserves decaying to `0` at GW19 / GW38 expiry.
+   - Wired `solveJointChipMilp` into `server/optimizer/index.ts`, added `chipSchedule` to `MultiGwPlanOption` (`src/types/fpl.ts`), and added `nextGwNumber`, `availableChips`, `lastFreeHitGw` to `buildMilpCacheKey` (`server/optimizer/worker.ts`).
+3. **Validation Results:**
+   - Test `Phase 0.3` (GW17, `['freehit', 'bboost', 'tcaptain']`): scheduled all 3 chips across GW17, GW18, and GW19 (with `fh` preserving FTs and making 0 permanent transfers) in `~1.9s`.
+   - Test `Phase 0.3` (GW17, `['wildcard', 'bboost', 'tcaptain']` + `lastFreeHitGw = 19` at GW20): scheduled all 3 chips across GW17, GW18, GW19 with 0 WC hits, FT preservation, and blocked back-to-back FH at GW20 in `~0.4s`.
+4. **Verdict:** `KEEP`.
+
+### Phase 0 Gate Verification
+- **Unit tests:** `88/88` passing (`npm test`).
+- **TypeScript lint:** `tsc --noEmit` exits `0`.
+- **Production build:** verified with `npm run build` (`vite build`).
+- **Status:** **STOPPED AT PHASE 0 REVIEW GATE** — awaiting approval before Phase 1 (decision-aligned scoreboard, de-vigged bookmaker odds, Understat feature store, all-comp congestion), Phase 2 (penalty decomposition + Python LightGBM minutes & position-specific residual stackers), and Phase 3 (replay-tuned MILP & perturbed-input sensitivity solves).

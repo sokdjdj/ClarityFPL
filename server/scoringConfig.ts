@@ -22,8 +22,14 @@ export interface SeasonScoringRules {
     goal: Record<Position, number>;
     assist: number;
     cleanSheetGkpDef: number;
+    /** Blended effective save BPS when box-location split is unavailable (~60% inside-box -> 2.6). */
     save: number;
+    saveInsideBox: number;
+    saveOutsideBox: number;
+    bigChanceSave: number;
     penaltySave: number;
+    cbiPerBps: number;
+    tackledDeduction: number;
     penaltyMiss: number;
     ownGoal: number;
     yellowCard: number;
@@ -65,8 +71,15 @@ export const FPL_2026_27_RULES: SeasonScoringRules = {
     goal: { GKP: 12, DEF: 12, MID: 18, FWD: 24 },
     assist: 9,
     cleanSheetGkpDef: 12,
-    save: 2,
+    // Approximation: historical FPL/vaastav feeds lack inside- vs outside-box & big-chance save splits.
+    // Using ~60% inside-box PL save share: 0.60 * 3 + 0.40 * 2 = 2.6 BPS/save (before +1 big-chance save).
+    save: 2.6,
+    saveInsideBox: 3,
+    saveOutsideBox: 2,
+    bigChanceSave: 1,
     penaltySave: 8,
+    cbiPerBps: 3, // 2026/27 rule: 1 BPS per 3 CBI (previously 2)
+    tackledDeduction: 0, // 2026/27 rule: removed -1 BPS deduction for being tackled
     penaltyMiss: -6,
     ownGoal: -6,
     yellowCard: -3,

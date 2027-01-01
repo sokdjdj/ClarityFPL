@@ -1,5 +1,7 @@
 {
   "tag": "v5.0-verified",
+  "contaminated": true,
+  "contaminationReason": "Captured during live GW17 MUN v NFO match while parseLiveElementFixtureMatches admitted in-play fixtures (e.g., B.Fernandes expectedMinutes collapsed from 89 to 57). Do not use as clean holdout.",
   "modelName": "v5-physics-logistic-dc",
   "isPreDeadline": true,
   "capturedAt": "2026-12-27T16:50:06.218Z",

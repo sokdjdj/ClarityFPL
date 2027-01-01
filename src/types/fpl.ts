@@ -288,6 +288,7 @@ export interface MultiGwPlanOption {
   isLegal: boolean;
   horizonGWs?: number;
   chipRecommended?: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' | null;
+  chipSchedule?: Array<{ gw: number; chip: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' }>;
   scheduleSummary?: string;
 }
 

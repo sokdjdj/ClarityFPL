@@ -262,3 +262,115 @@ test('Phase 2 MILP: distinct week-0 alternatives via no-good cuts & no rebuy of 
     }
   }
 });
+
+test('Phase 0.3: joint multi-chip MILP schedules 3 unused chips at GW17 across GW17, GW18, and GW19 (FH/BB/TC)', async () => {
+  const squad = baseSquad();
+  // Realistic GW17-19 chip dilemma:
+  // - 402 is a massive GW17 TC target (12.0 xPts)
+  // - 401, 403-408 are 7 strong GW19 DGW-style targets (cannot be bought with just 4 FTs without hits)
+  //   making Free Hit strictly optimal in GW19, BB optimal in GW18, and TC optimal in GW17.
+  const extras = [
+    mk(402, 'FWD', 17, 10.0, 0, { hPts: [12.0, 4.5, 4.5, 4.5, 4.5, 4.5] }),
+    mk(401, 'MID', 16, 8.5, 0, { hPts: [3.0, 3.0, 10.5, 3.0, 3.0, 3.0] }),
+    mk(403, 'DEF', 18, 5.0, 0, { hPts: [2.5, 2.5, 9.5, 2.5, 2.5, 2.5] }),
+    mk(404, 'MID', 19, 8.0, 0, { hPts: [2.5, 2.5, 10.2, 2.5, 2.5, 2.5] }),
+    mk(405, 'DEF', 20, 4.5, 0, { hPts: [2.0, 2.0, 9.0, 2.0, 2.0, 2.0] }),
+    mk(406, 'FWD', 21, 6.0, 0, { hPts: [2.5, 2.5, 9.8, 2.5, 2.5, 2.5] }),
+    mk(407, 'GKP', 22, 4.5, 0, { hPts: [2.0, 2.0, 8.5, 2.0, 2.0, 2.0] }),
+    mk(408, 'DEF', 23, 4.5, 0, { hPts: [2.0, 2.0, 8.8, 2.0, 2.0, 2.0] }),
+  ];
+  const pool = [...squad, ...extras];
+
+  const res = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bankTenths: 5,
+    freeTransfers: 2,
+    horizonGWs: 3,
+    nextGwNumber: 17,
+    availableChips: ['freehit', 'bboost', 'tcaptain'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 10,
+  });
+
+  assert.ok(res.candidates.length >= 1, `Expected joint chip solution, got status=${res.bestStatus}`);
+  const cand = res.candidates[0] as any;
+  const sched: Array<{ gw: number; chip: string }> = cand.chipSchedule ?? [];
+  assert.equal(sched.length, 3, `Expected all 3 unused chips scheduled across GW17-19, got ${JSON.stringify(sched)}`);
+  assert.deepEqual(
+    sched.map((s) => s.gw).sort((a, b) => a - b),
+    [17, 18, 19],
+    'Each chip must be placed in a distinct gameweek (GW17, GW18, GW19)',
+  );
+  assert.deepEqual(
+    sched.map((s) => s.chip).sort(),
+    ['bboost', 'freehit', 'tcaptain'],
+    'All 3 unused chips must be used instead of expiring',
+  );
+
+  // Verify FH week preserves FTs and permanent squad reverts next week
+  const fhWp = cand.weekPlans.find((wp: any) => wp.chipPlayed === 'freehit');
+  assert.ok(fhWp, 'Expected a week plan tagged with chipPlayed === freehit');
+  assert.equal(fhWp.transfers, 0, 'Free Hit must not make permanent transfers');
+  if (fhWp.weekIdx + 1 < cand.weekPlans.length) {
+    assert.equal(cand.weekPlans[fhWp.weekIdx + 1].ftBefore, fhWp.ftBefore, 'FT count must be preserved through FH');
+  }
+});
+
+test('Phase 0.3: joint multi-chip MILP schedules WC/BB/TC across GW17-19 with 0 WC hits and blocks back-to-back FH at GW20', async () => {
+  const squad = baseSquad();
+  const extras = [
+    mk(501, 'MID', 16, 8.5, 7.0),
+    mk(502, 'FWD', 17, 6.5, 6.0),
+    mk(503, 'DEF', 18, 5.0, 5.5),
+  ];
+  const pool = [...squad, ...extras];
+
+  const wcRes = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bankTenths: 5,
+    freeTransfers: 2,
+    horizonGWs: 3,
+    nextGwNumber: 17,
+    availableChips: ['wildcard', 'bboost', 'tcaptain'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 10,
+  });
+  assert.ok(wcRes.candidates.length >= 1, `Expected WC joint chip solution, got status=${wcRes.bestStatus}`);
+  const wcCand = wcRes.candidates[0] as any;
+  const wcSched: Array<{ gw: number; chip: string }> = wcCand.chipSchedule ?? [];
+  assert.equal(wcSched.length, 3, `Expected 3 chips scheduled, got ${JSON.stringify(wcSched)}`);
+  assert.deepEqual(wcSched.map((s) => s.gw).sort((a, b) => a - b), [17, 18, 19]);
+  assert.deepEqual(wcSched.map((s) => s.chip).sort(), ['bboost', 'tcaptain', 'wildcard']);
+  const wcWp = wcCand.weekPlans.find((wp: any) => wp.chipPlayed === 'wildcard');
+  assert.ok(wcWp);
+  assert.equal(wcWp.hits, 0, 'Wildcard week must incur 0 hits');
+  if (wcWp.weekIdx + 1 < wcCand.weekPlans.length) {
+    assert.equal(wcCand.weekPlans[wcWp.weekIdx + 1].ftBefore, wcWp.ftBefore, 'FT count must be preserved through WC');
+  }
+
+  // No back-to-back FH: lastFreeHitGw=19 must block FH at GW20
+  const fhRes = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bankTenths: 5,
+    freeTransfers: 1,
+    horizonGWs: 3,
+    nextGwNumber: 20,
+    lastFreeHitGw: 19,
+    availableChips: ['freehit'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 8,
+  });
+  assert.ok(fhRes.candidates.length >= 1);
+  const fhSched: Array<{ gw: number; chip: string }> = (fhRes.candidates[0] as any).chipSchedule ?? [];
+  assert.equal(
+    fhSched.some((s) => s.chip === 'freehit' && s.gw === 20),
+    false,
+    'Free Hit must NOT be scheduled at GW20 immediately after FH at GW19',
+  );
+});

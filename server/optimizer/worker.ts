@@ -29,6 +29,9 @@ export function buildMilpCacheKey(params: {
   mode?: string;
   chipWeek?: number;
   scenarioKey?: string;
+  nextGwNumber?: number;
+  availableChips?: string[];
+  lastFreeHitGw?: number | null;
 }): string {
   const sortedSquad = [...params.squadIds].sort((a, b) => a - b);
   const sellPairs = sortedSquad.map((id) => `${id}:${params.sellingPricesTenths?.get(id) ?? -1}`).join(',');
@@ -43,6 +46,9 @@ export function buildMilpCacheKey(params: {
     m: params.mode ?? 'normal',
     cw: params.chipWeek ?? 0,
     sc: params.scenarioKey ?? '',
+    gw: params.nextGwNumber ?? 0,
+    ch: params.availableChips ? [...params.availableChips].sort().join(',') : '',
+    lfh: params.lastFreeHitGw ?? null,
   });
   return crypto.createHash('sha1').update(raw).digest('hex');
 }
@@ -103,6 +109,9 @@ export async function solveMilpCached(
     mode: params.mode,
     chipWeek: params.chipWeek,
     scenarioKey,
+    nextGwNumber: params.nextGwNumber,
+    availableChips: params.availableChips,
+    lastFreeHitGw: params.lastFreeHitGw,
   });
 
   const cached = getCached(key);
