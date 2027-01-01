@@ -13,6 +13,10 @@ import {
   type GbdtEnsembleJson,
 } from '../gbdtInference';
 import type { PlayerLagFeatures } from '../featureStore';
+import {
+  parseFplReturnDateMs,
+  type AvailabilityFeatureMap,
+} from '../availabilityArchive';
 import type { FeatureVector } from '../predictionEngine';
 import type { Position } from '../../src/types/fpl';
 
@@ -31,6 +35,25 @@ export interface GbdtResidualsBundle {
 
 const posCodeOf = (p: Position) => (p === 'GKP' ? 0 : p === 'DEF' ? 1 : p === 'MID' ? 2 : 3);
 
+export const MINUTES_BASE_FEATURES = [
+  'posCode', 'wasHome', 'logPStart', 'logP60', 'logPPlay', 'expectedMinutes',
+  'restDays', 'daysUntilNextMatch', 'teammatesAheadPosMins', 'teamManagerRotationIndex',
+  'consecutiveGwsMissed', 'minutesSinceReturn', 'laggedValue', 'matchesPlayedPrior',
+  'minsRoll1', 'minsRoll3', 'minsRoll5', 'minsRoll10', 'minsRoll38',
+  'startsRoll3', 'startsRoll5', 'startsRoll10', 'played60Roll5', 'played60Roll10',
+  'venueMinsAvg', 'ptsRoll5', 'bpsRoll5', 'bpsRoll10',
+] as const;
+
+export const MINUTES_SET_A_FEATURES = [
+  ...MINUTES_BASE_FEATURES,
+  'availChance', 'statusA', 'statusD', 'statusI', 'statusS', 'hasNews', 'isReturningRegular',
+] as const;
+
+export const MINUTES_SET_B_FEATURES = [
+  ...MINUTES_SET_A_FEATURES,
+  'selectedByPercent', 'netTransfersPerOwner', 'transfersOutPerOwner', 'penaltiesOrder', 'currentPrice',
+] as const;
+
 export function buildMinutesFeatureArray(params: {
   position: Position;
   wasHome: boolean;
@@ -41,38 +64,55 @@ export function buildMinutesFeatureArray(params: {
   restDays: number;
   teammatesAheadPosMins: number;
   lag: PlayerLagFeatures;
+  availability?: AvailabilityFeatureMap;
+  isReturningRegular?: number;
+  featureNames?: readonly string[];
 }): number[] {
-  const { lag } = params;
-  return [
-    posCodeOf(params.position),
-    params.wasHome ? 1 : 0,
-    params.logPStart,
-    params.logP60,
-    params.logPPlay,
-    params.expectedMinutes,
-    params.restDays,
-    lag.daysUntilNextMatch,
-    params.teammatesAheadPosMins,
-    lag.teamManagerRotationIndex,
-    lag.consecutiveGwsMissed,
-    lag.minutesSinceReturn,
-    lag.laggedValue,
-    lag.matchesPlayedPrior,
-    lag.minsRoll1,
-    lag.minsRoll3,
-    lag.minsRoll5,
-    lag.minsRoll10,
-    lag.minsRoll38,
-    lag.startsRoll3,
-    lag.startsRoll5,
-    lag.startsRoll10,
-    lag.played60Roll5,
-    lag.played60Roll10,
-    lag.venueMinsAvg,
-    lag.ptsRoll5,
-    lag.bpsRoll5,
-    lag.bpsRoll10,
-  ];
+  const { lag, availability } = params;
+  const fMap: Record<string, number> = {
+    posCode: posCodeOf(params.position),
+    wasHome: params.wasHome ? 1 : 0,
+    logPStart: params.logPStart,
+    logP60: params.logP60,
+    logPPlay: params.logPPlay,
+    expectedMinutes: params.expectedMinutes,
+    restDays: params.restDays,
+    daysUntilNextMatch: lag.daysUntilNextMatch,
+    teammatesAheadPosMins: params.teammatesAheadPosMins,
+    teamManagerRotationIndex: lag.teamManagerRotationIndex,
+    consecutiveGwsMissed: lag.consecutiveGwsMissed,
+    minutesSinceReturn: lag.minutesSinceReturn,
+    laggedValue: lag.laggedValue,
+    matchesPlayedPrior: lag.matchesPlayedPrior,
+    minsRoll1: lag.minsRoll1,
+    minsRoll3: lag.minsRoll3,
+    minsRoll5: lag.minsRoll5,
+    minsRoll10: lag.minsRoll10,
+    minsRoll38: lag.minsRoll38,
+    startsRoll3: lag.startsRoll3,
+    startsRoll5: lag.startsRoll5,
+    startsRoll10: lag.startsRoll10,
+    played60Roll5: lag.played60Roll5,
+    played60Roll10: lag.played60Roll10,
+    venueMinsAvg: lag.venueMinsAvg,
+    ptsRoll5: lag.ptsRoll5,
+    bpsRoll5: lag.bpsRoll5,
+    bpsRoll10: lag.bpsRoll10,
+    availChance: availability?.availChance ?? 1.0,
+    statusA: availability?.statusA ?? 1,
+    statusD: availability?.statusD ?? 0,
+    statusI: availability?.statusI ?? 0,
+    statusS: availability?.statusS ?? 0,
+    hasNews: availability?.hasNews ?? 0,
+    isReturningRegular: params.isReturningRegular ?? 0,
+    selectedByPercent: availability?.selectedByPercent ?? 0,
+    netTransfersPerOwner: availability?.netTransfersPerOwner ?? 0,
+    transfersOutPerOwner: availability?.transfersOutPerOwner ?? 0,
+    penaltiesOrder: availability?.penaltiesOrder ?? 0,
+    currentPrice: availability?.currentPrice ?? lag.laggedValue,
+  };
+  const names = params.featureNames && params.featureNames.length > 0 ? params.featureNames : MINUTES_BASE_FEATURES;
+  return names.map((n) => fMap[n] ?? 0);
 }
 
 export function buildResidualFeatureArray(params: {
@@ -151,46 +191,30 @@ export function applyGbdtMinutesBlend(
 ): { pStart: number; p60Plus: number; pPlay: number } {
   const clampProb = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   const af = Number.isFinite(availFactor) ? clampProb(availFactor, 0, 1) : 1;
+  // Task 2: Hard-gate 0% availability to exact 0. Availability-aware GBDT models consume
+  // availChance/status/hasNews directly, so do NOT divide-then-rescale or multiply twice.
   if (af <= 0) return { pStart: 0, p60Plus: 0, pPlay: 0 };
   if (!bundle) return base;
 
-  const isScaled = af < 1 - 1e-6;
-  const effFeats = isScaled ? [...feats] : feats;
   let pPlay = base.pPlay;
   let pStart = base.pStart;
   let p60Plus = base.p60Plus;
 
-  if (isScaled) {
-    // Reconstruct healthy-state probabilities & features so historical GBDT (trained without injury flags)
-    // does not overwrite FPL doubtful/availability scaling.
-    pPlay = clampProb(base.pPlay / af, 0, 0.99);
-    pStart = clampProb(base.pStart / af, 0, 0.99);
-    p60Plus = clampProb(base.p60Plus / af, 0, 0.99);
-    effFeats[2] = clampProb(effFeats[2] / af, 0, 0.99); // logPStart
-    effFeats[3] = clampProb(effFeats[3] / af, 0, 0.99); // logP60
-    effFeats[4] = clampProb(effFeats[4] / af, 0, 0.99); // logPPlay
-    effFeats[5] = Math.max(0, Math.min(90, effFeats[5] / af)); // expectedMinutes
-  }
-
   if (bundle.played) {
-    const g = predictGbdtBinary(bundle.played.model, effFeats);
+    const g = predictGbdtBinary(bundle.played.model, feats);
     pPlay = (1 - bundle.played.alpha) * pPlay + bundle.played.alpha * g;
   }
   if (bundle.started) {
-    const g = predictGbdtBinary(bundle.started.model, effFeats);
+    const g = predictGbdtBinary(bundle.started.model, feats);
     pStart = (1 - bundle.started.alpha) * pStart + bundle.started.alpha * g;
   }
   if (bundle.played60) {
-    const g = predictGbdtBinary(bundle.played60.model, effFeats);
+    const g = predictGbdtBinary(bundle.played60.model, feats);
     p60Plus = (1 - bundle.played60.alpha) * p60Plus + bundle.played60.alpha * g;
   }
   pPlay = clampProb(pPlay, 0, 0.99);
   pStart = clampProb(Math.min(pPlay, pStart), 0, Math.min(0.985, maxRate + 0.05));
   p60Plus = clampProb(Math.min(pStart, p60Plus), 0, maxRate + 0.03);
-
-  if (isScaled) {
-    return { pStart: pStart * af, p60Plus: p60Plus * af, pPlay: pPlay * af };
-  }
   return { pStart, p60Plus, pPlay };
 }
 
@@ -208,8 +232,105 @@ export function applyGbdtResidualAdjustment(
   return Math.max(0, Math.min(25.0, yPhysics + entry.weight * delta * af));
 }
 
+export interface GbdtHorizonMinutesBundle {
+  h2?: GbdtMinutesBundle;
+  h34?: GbdtMinutesBundle;
+  h56?: GbdtMinutesBundle;
+}
+
+export const HORIZON_MINUTES_FEATURES = [
+  'posCode', 'wasHome', 'horizonOffset', 'logPStart', 'logP60', 'logPPlay', 'expectedMinutes',
+  'daysUntilMatch', 'horizonAvailFactor', 'availChance', 'statusA', 'statusD', 'statusI', 'statusS',
+  'hasNews', 'hasUnknownReturn', 'hasReturnDate', 'daysAfterReturn', 'isReturningRegular',
+  'consecutiveGwsMissed', 'minutesSinceReturn', 'matchesPlayedPrior', 'teamManagerRotationIndex',
+  'minsRoll1', 'minsRoll3', 'minsRoll5', 'minsRoll10', 'minsRoll38',
+  'startsRoll3', 'startsRoll5', 'startsRoll10', 'played60Roll5', 'played60Roll10',
+  'laggedValue',
+] as const;
+
+export function horizonMinutesBucketOf(h: number): 'h2' | 'h34' | 'h56' | null {
+  if (h === 2) return 'h2';
+  if (h === 3 || h === 4) return 'h34';
+  if (h === 5 || h === 6) return 'h56';
+  return null;
+}
+
+export function buildHorizonMinutesFeatureArray(params: {
+  position: Position;
+  wasHome: boolean;
+  horizon: number;
+  logPStart: number;
+  logP60: number;
+  logPPlay: number;
+  expectedMinutes: number;
+  targetKickoffIso: string | null;
+  referenceIso: string | null;
+  horizonAvailFactor: number;
+  availability: AvailabilityFeatureMap;
+  news: string;
+  isReturningRegular: number;
+  lag: PlayerLagFeatures;
+}): number[] {
+  const { availability, lag, news, horizon } = params;
+  const hasUnknownReturn = /unknown return date/i.test(news) ? 1 : 0;
+  const koMs = params.targetKickoffIso ? Date.parse(params.targetKickoffIso) : NaN;
+  const dlMs = params.referenceIso ? Date.parse(params.referenceIso) : NaN;
+  const daysUntilMatch =
+    Number.isFinite(koMs) && Number.isFinite(dlMs)
+      ? Math.max(0, Math.min(120, (koMs - dlMs) / 86_400_000))
+      : (horizon - 1) * 7;
+  const dm = news.match(/(expected back|suspended until)\s+(\d{1,2})\s+([A-Za-z]{3,9})/i);
+  let hasReturnDate = 0;
+  let daysAfterReturn = 99;
+  if (dm && Number.isFinite(koMs) && Number.isFinite(dlMs)) {
+    const retMs = parseFplReturnDateMs(dm[2], dm[3], dlMs);
+    if (retMs !== null) {
+      hasReturnDate = 1;
+      daysAfterReturn = Math.max(-180, Math.min(180, (koMs - retMs) / 86_400_000));
+    }
+  }
+  const fMap: Record<string, number> = {
+    posCode: posCodeOf(params.position),
+    wasHome: params.wasHome ? 1 : 0,
+    horizonOffset: horizon - 1,
+    logPStart: params.logPStart,
+    logP60: params.logP60,
+    logPPlay: params.logPPlay,
+    expectedMinutes: params.expectedMinutes,
+    daysUntilMatch,
+    horizonAvailFactor: params.horizonAvailFactor,
+    availChance: availability.availChance,
+    statusA: availability.statusA,
+    statusD: availability.statusD,
+    statusI: availability.statusI,
+    statusS: availability.statusS,
+    hasNews: availability.hasNews,
+    hasUnknownReturn,
+    hasReturnDate,
+    daysAfterReturn,
+    isReturningRegular: params.isReturningRegular,
+    consecutiveGwsMissed: lag.consecutiveGwsMissed,
+    minutesSinceReturn: lag.minutesSinceReturn,
+    matchesPlayedPrior: lag.matchesPlayedPrior,
+    teamManagerRotationIndex: lag.teamManagerRotationIndex,
+    minsRoll1: lag.minsRoll1,
+    minsRoll3: lag.minsRoll3,
+    minsRoll5: lag.minsRoll5,
+    minsRoll10: lag.minsRoll10,
+    minsRoll38: lag.minsRoll38,
+    startsRoll3: lag.startsRoll3,
+    startsRoll5: lag.startsRoll5,
+    startsRoll10: lag.startsRoll10,
+    played60Roll5: lag.played60Roll5,
+    played60Roll10: lag.played60Roll10,
+    laggedValue: lag.laggedValue,
+  };
+  return HORIZON_MINUTES_FEATURES.map((f) => fMap[f] ?? 0);
+}
+
 const MODELS_DIR = path.resolve(process.cwd(), 'server', 'models');
 let cachedMinutes: GbdtMinutesBundle | null | undefined;
+let cachedHorizonMinutes: GbdtHorizonMinutesBundle | null | undefined;
 let cachedResiduals: GbdtResidualsBundle | null | undefined;
 
 export function loadGbdtMinutesModel(overridePath?: string): GbdtMinutesBundle | null {
@@ -221,6 +342,19 @@ export function loadGbdtMinutesModel(overridePath?: string): GbdtMinutesBundle |
   const p = path.join(MODELS_DIR, 'gbdt-minutes.json');
   cachedMinutes = fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, 'utf8')) as GbdtMinutesBundle) : null;
   return cachedMinutes;
+}
+
+export function loadGbdtHorizonMinutesModel(overridePath?: string): GbdtHorizonMinutesBundle | null {
+  if (overridePath) {
+    if (!fs.existsSync(overridePath)) return null;
+    return JSON.parse(fs.readFileSync(overridePath, 'utf8')) as GbdtHorizonMinutesBundle;
+  }
+  if (cachedHorizonMinutes !== undefined) return cachedHorizonMinutes;
+  const p = path.join(MODELS_DIR, 'gbdt-horizon-minutes.json');
+  cachedHorizonMinutes = fs.existsSync(p)
+    ? (JSON.parse(fs.readFileSync(p, 'utf8')) as GbdtHorizonMinutesBundle)
+    : null;
+  return cachedHorizonMinutes;
 }
 
 export function loadGbdtResidualsModel(overridePath?: string): GbdtResidualsBundle | null {

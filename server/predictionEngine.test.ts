@@ -2094,9 +2094,15 @@ test('Stage 1: centralized BPS weights, official-finality guard, CSV dedup/AM ex
   // 1. Centralized BPS weights match official rules
   assert.deepEqual(FPL_2026_27_RULES.bpsWeights.goal, { GKP: 12, DEF: 12, MID: 18, FWD: 24 });
   assert.equal(FPL_2026_27_RULES.bpsWeights.cleanSheetGkpDef, 12);
-  assert.equal(FPL_2026_27_RULES.bpsWeights.penaltySave, 8);
+  assert.equal(FPL_2026_27_RULES.bpsWeights.penaltySave, 7);
+  assert.equal(FPL_2026_27_RULES.bpsWeights.penaltySave + FPL_2026_27_RULES.bpsWeights.bigChanceSave, 8);
   const engineSrc = fs.readFileSync('server/predictionEngine.ts', 'utf8');
   assert.equal(engineSrc.includes('rules.bpsWeights'), true, 'Simulator must source BPS weights from scoringConfig.ts');
+  assert.equal(
+    engineSrc.includes('bw.penaltySave + bw.bigChanceSave'),
+    true,
+    'Simulator must add bigChanceSave when penaltySave BPS is 7',
+  );
 
   // 2. Official-finality guard excludes finished_provisional fixtures from training when official fixtures exist
   assert.equal(isFixtureOfficial({ finished: true }), true);
@@ -2971,6 +2977,118 @@ test('Audit Fix: applyManualOverridesServer recovers xCS/defCon for promoted cam
   assert.ok(recovered.horizonGwXPts![1] > 2.0, `Expected non-blank w=1 lifted above 2.0, got ${recovered.horizonGwXPts![1]}`);
   assert.equal(recovered.horizonGwXPts![2], 0, 'Blank week (0) must remain untouched during recovery lift');
   assert.ok(recovered.horizonPPlay![1] > 0.4, `Expected non-blank horizonPPlay[1] lifted above 0.4, got ${recovered.horizonPPlay![1]}`);
+});
+
+test('Task 1: isReturningRegular restores fit former regulars without lifting fringe players or backup GKPs', async () => {
+  const pe: any = await import('./predictionEngine');
+  assert.equal(typeof pe.isReturningRegularPlayer, 'function', 'Expected isReturningRegularPlayer export');
+
+  const mkHist = (event: number, pos: 'GKP' | 'MID', mins: number, starts: number): HistoricalPlayerMatch => ({
+    playerId: 77, teamId: 1, opponentId: 2, position: pos, event, wasHome: event % 2 === 0,
+    minutes: mins, starts, totalPoints: starts ? 6 : mins > 0 ? 1 : 0,
+    goalsScored: starts && pos === 'MID' ? 1 : 0, assists: 0, cleanSheets: 0, goalsConceded: 1,
+    saves: pos === 'GKP' ? 3 : 0, yellowCards: 0, redCards: 0, bonus: 0, bps: starts ? 28 : 4,
+    creativity: 20, threat: 35, influence: 25, defCon: 5, xG: starts ? 0.4 : 0.02, xA: 0.15, xGC: 1.0,
+    kickoffTime: `2026-08-${String(Math.min(28, 1 + event * 2)).padStart(2, '0')}T14:00:00Z`,
+  });
+
+  // Ever-present MID (started GW1-8, missed GW9-12)
+  const starHist = [
+    ...[1, 2, 3, 4, 5, 6, 7, 8].map((e) => mkHist(e, 'MID', 90, 1)),
+    ...[9, 10, 11, 12].map((e) => mkHist(e, 'MID', 0, 0)),
+  ];
+  assert.equal(pe.isReturningRegularPlayer(starHist, 13), true);
+
+  // Fringe outfielder (started only 2/8 in GW1-8, missed GW9-12)
+  const fringeHist = [
+    ...[1, 2].map((e) => mkHist(e, 'MID', 75, 1)),
+    ...[3, 4, 5, 6, 7, 8].map((e) => mkHist(e, 'MID', 15, 0)),
+    ...[9, 10, 11, 12].map((e) => mkHist(e, 'MID', 0, 0)),
+  ];
+  assert.equal(pe.isReturningRegularPlayer(fringeHist, 13), false);
+
+  // Backup GKP (even if previously started, must stay capped <=0.012)
+  const gkpHist = [
+    ...[1, 2, 3, 4, 5, 6, 7, 8].map((e) => mkHist(e, 'GKP', 90, 1)),
+    ...[9, 10, 11, 12].map((e) => mkHist(e, 'GKP', 0, 0)),
+  ];
+
+  const fix13: FixtureRecord[] = [
+    { id: 1, event: 1, teamH: 1, teamA: 2, teamHScore: 2, teamAScore: 1, teamHDifficulty: 3, teamADifficulty: 3, finished: true, started: true, kickoffTime: '2026-08-15T14:00:00Z' },
+    { id: 13, event: 13, teamH: 1, teamA: 2, teamHScore: null, teamAScore: null, teamHDifficulty: 3, teamADifficulty: 3, finished: false, started: false, kickoffTime: '2026-11-21T14:00:00Z' },
+  ];
+  const str = computeTeamStrengthsPreDeadline(fix13, 13, [1, 2]);
+  const starFv = extractPlayerFixtureFeatures({
+    playerId: 77, teamId: 1, position: 'MID', opponentId: 2, wasHome: true,
+    cutoffEvent: 13, targetKickoffTime: '2026-11-21T14:00:00Z', priorMatches: starHist,
+    teamStrengths: str, fixtures: fix13, window: 'season_ewma', liveAvailabilityFactor: 1.0,
+  });
+  assert.ok(Math.abs(starFv.pStart - 0.20) < 0.01, `Expected returning star pStart ~0.20, got ${starFv.pStart}`);
+  assert.ok(Math.abs(starFv.pPlay - 0.39) < 0.01, `Expected returning star pPlay ~0.39, got ${starFv.pPlay}`);
+  assert.ok(Math.abs(starFv.p60Plus - 0.17) < 0.01, `Expected returning star p60Plus ~0.17, got ${starFv.p60Plus}`);
+
+  const starDoubtFv = extractPlayerFixtureFeatures({
+    playerId: 77, teamId: 1, position: 'MID', opponentId: 2, wasHome: true,
+    cutoffEvent: 13, targetKickoffTime: '2026-11-21T14:00:00Z', priorMatches: starHist,
+    teamStrengths: str, fixtures: fix13, window: 'season_ewma', liveAvailabilityFactor: 0.5,
+  });
+  assert.ok(Math.abs(starDoubtFv.pStart - 0.10) < 0.01, `Expected 50% doubtful returning star pStart ~0.10, got ${starDoubtFv.pStart}`);
+
+  const fringeFv = extractPlayerFixtureFeatures({
+    playerId: 78, teamId: 1, position: 'MID', opponentId: 2, wasHome: true,
+    cutoffEvent: 13, targetKickoffTime: '2026-11-21T14:00:00Z', priorMatches: fringeHist,
+    teamStrengths: str, fixtures: fix13, window: 'season_ewma', liveAvailabilityFactor: 1.0,
+  });
+  assert.ok(fringeFv.pStart <= 0.035 && fringeFv.pPlay <= 0.07, `Fringe player must stay capped, got ${fringeFv.pStart}/${fringeFv.pPlay}`);
+
+  const gkpFv = extractPlayerFixtureFeatures({
+    playerId: 79, teamId: 1, position: 'GKP', opponentId: 2, wasHome: true,
+    cutoffEvent: 13, targetKickoffTime: '2026-11-21T14:00:00Z', priorMatches: gkpHist,
+    teamStrengths: str, fixtures: fix13, window: 'season_ewma', liveAvailabilityFactor: 1.0,
+  });
+  assert.ok(gkpFv.pStart <= 0.012 && gkpFv.pPlay <= 0.014, `Backup GKP must stay capped, got ${gkpFv.pStart}/${gkpFv.pPlay}`);
+});
+
+test('Task 2: recomputeFromMinutes handles zero-minute recovery and normalizeClubStartProbs never inflates flagged players', async () => {
+  const pe: any = await import('./predictionEngine');
+  assert.equal(typeof pe.recomputeFromMinutes, 'function', 'Expected recomputeFromMinutes export');
+
+  const strengths = computeTeamStrengthsPreDeadline(sampleFixtures.slice(0, 2), 3, [1, 2]);
+  const baseFv = extractPlayerFixtureFeatures({
+    playerId: 10, teamId: 1, position: 'MID', opponentId: 2, wasHome: true,
+    cutoffEvent: 3, targetKickoffTime: '2026-09-04T14:00:00Z', priorMatches: sampleHistory,
+    teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'season_ewma', liveAvailabilityFactor: 1.0,
+  });
+  // Verify recomputeFromMinutes handles oldMins=0 cleanly without NaN
+  const zeroFv = { ...baseFv, pPlay: 0, pStart: 0, p60Plus: 0, expectedMinutes: 0, xGExpected: 0, xAExpected: 0, cardsExpected: 0, otherEv: 0 };
+  pe.recomputeFromMinutes(zeroFv, { pPlay: 0.9, pStart: 0.85, p60Plus: 0.78 }, FPL_2026_27_RULES);
+  assert.ok(Number.isFinite(zeroFv.componentSum) && zeroFv.componentSum > 1.5, `Expected valid recomputed EV, got ${zeroFv.componentSum}`);
+  assert.ok(Number.isFinite(zeroFv.xGExpected) && zeroFv.xGExpected > 0);
+  assert.ok(zeroFv.cardsExpected <= 0);
+
+  // Flagged 50% doubtful player must NOT be inflated above 0.50 by normalizeClubStartProbs
+  const club = Array.from({ length: 11 }, (_, i) => ({
+    position: (i < 4 ? 'DEF' : i < 9 ? 'MID' : 'FWD') as 'DEF' | 'MID' | 'FWD',
+    fv: {
+      ...baseFv,
+      pStart: i === 0 ? 0.45 : 0.70,
+      p60Plus: i === 0 ? 0.40 : 0.62,
+      pPlay: i === 0 ? 0.48 : 0.78,
+      liveAvailabilityFactor: i === 0 ? 0.5 : 1.0,
+    },
+  }));
+  const flaggedBefore = club[0].fv.pStart;
+  normalizeClubStartProbs(club, FPL_2026_27_RULES, 1);
+  assert.equal(club[0].fv.pStart, flaggedBefore, 'Flagged player (avail < 1) must NOT be rescaled upward by club normalization');
+  assert.ok(club[1].fv.pStart > 0.70, 'Healthy teammates should absorb remaining club start share');
+});
+
+test('Task 5: snapshot-gw.ts uses season_ewma matching serving default', () => {
+  const src = fs.readFileSync('scripts/snapshot-gw.ts', 'utf8');
+  assert.ok(src.includes("'season_ewma'"), 'snapshot-gw.ts must use season_ewma');
+  assert.equal(src.includes("getDashboardPayload('recent_5'"), false, 'snapshot-gw.ts must NOT use recent_5');
+  const wf = fs.readFileSync('.github/workflows/snapshot-gw.yml', 'utf8');
+  assert.ok(wf.includes('contents: write'), 'snapshot-gw.yml must have contents: write to persist snapshots');
 });
 
 

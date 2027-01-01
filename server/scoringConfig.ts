@@ -77,7 +77,8 @@ export const FPL_2026_27_RULES: SeasonScoringRules = {
     saveInsideBox: 3,
     saveOutsideBox: 2,
     bigChanceSave: 1,
-    penaltySave: 8,
+    // 2026/27 rule: penalty save base BPS dropped 8 -> 7 because penalties now also trigger +1 bigChanceSave (7+1=8).
+    penaltySave: 7,
     cbiPerBps: 3, // 2026/27 rule: 1 BPS per 3 CBI (previously 2)
     tackledDeduction: 0, // 2026/27 rule: removed -1 BPS deduction for being tackled
     penaltyMiss: -6,
