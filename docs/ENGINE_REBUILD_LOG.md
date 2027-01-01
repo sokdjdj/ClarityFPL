@@ -392,3 +392,32 @@ Availability lookup hit rate: **`100.0%`** on both seasons (`25/26`: `14,077/14,
   3. `server/predictionEngine.ts`: `recomputeFromMinutes` handles `oldMins <= 0.5` cleanly without NaN/div-by-zero; `normalizeClubStartProbs` locks flagged players (`liveAvailabilityFactor < 0.99`) out of upward rescaling; `simulateMatchFixture10k` uses `bw.penaltySave + bw.bigChanceSave` (`7+1=8`).
   4. `server/gbdtInference.test.ts`: added contract tests asserting committed `server/models/gbdt-minutes.json` matches `MINUTES_SET_A_FEATURES` (35 feats), `server/models/gbdt-horizon-minutes.json` ships ONLY `h56` matching `HORIZON_MINUTES_FEATURES` (34 feats), and `server/models/gbdt-residuals.json` keeps `MID` (55 feats), all producing finite outputs with `avail=0` hard-zeroing.
 - **Verification:** `npm test` **`109/109` passing**; `npm run lint` (`tsc --noEmit`) exits `0`; `npm run build` (`vite build`) succeeds (`522ms`).
+
+---
+
+## ClarityFPL v6.1 — Live Pre-Deadline Odds Feed & Untouched 2026/27 Holdout Pipeline
+
+- **Canonical Team-Name Mapper (`server/oddsTeamMap.ts`):** Normalizes external bookmaker club names (25 current/recent EPL clubs) to live FPL teams & fixtures with `±48h` kickoff proximity matching to prevent DGW collisions.
+- **Sharp-Weighted Free-Tier Odds Adapter (`server/oddsService.ts`):**
+  - De-vigs **each bookmaker independently** (`devigOddsPower`) before sharp-weighted averaging (`pinnacle: 3.0`, `betfair_ex_*: 2.5`, `matchbook/smarkets: 1.5`, others `1.0`).
+  - Defaults to `ODDS_API_REGION=eu` (`2` credits/call for `h2h,totals`), `4h` in-memory + read-only-FS-safe disk cache (`.cache/live-odds-cache.json`), and tracks `x-requests-remaining`.
+  - Gracefully returns `null` (`w = 0`) when `ODDS_API_KEY` is unset or unreachable.
+- **Full-Chain Market Blending (`h = 1` ONLY, `server/predictionEngine.ts`, `server/fplService.ts`, `src/types/fpl.ts`):**
+  - Blends $\lambda_{\text{blend}} = (1 - w)\lambda_{\text{DC}} + w\lambda_{\text{market}}$ (`ODDS_BLEND_WEIGHT`, default `0.50` when live odds matched; `0` otherwise).
+  - Flows into **both** defenders/keepers (`cleanSheetProb`, `expectedGCPenalty`, `oppDcMult`, `savesExpected`, `rawBonusExpected`) **and** attackers (`xGExpected`, `xAExpected` via `marketAttackRatio = clamp(lambdaBlend / lambdaDC, 0.65, 1.45)`), leaving `horizon >= 2` untouched.
+  - Exposes honest `oddsStatus` and `oddsFixtures` on `DashboardPayload`.
+  - Keys `dashboardCache` by `${window}:w=<override|env>` so paired shadow evaluations never collide with live responses.
+- **Immutable Shadow Snapshots (`.github/workflows/snapshot-gw.yml`, `scripts/snapshot-gw.ts`):**
+  - Tightened to `cron: '15,45 * * * *'` with `--only-within-hours 1.5` (write-once T-45 to T-90 min pre-deadline capture), passes `secrets.ODDS_API_KEY`, writes paired `nextGwXPtsNoOdds` (`w = 0`) and `nextGwXPtsWithOdds` (`w = 0.50` or configured live weight), `oddsStatus`, `oddsFixtures`, `gitCommitSha`, and `snapshots/manifest.json` SHA-256 entries.
+- **Untouched Holdout Scorer (`scripts/score-holdout.ts`, `npm run score:holdout`):**
+  - Hard-rejects any snapshot where `isPreDeadline !== true` or `capturedAt >= deadline`.
+  - Scores finalized (`finished === true`) GWs only: `Playable`/`AllAvailable` `h1` RMSE, `pPlay/pStart/p60+/CS` Brier, Top-30/pos Spearman, Captain & Top-11 pts/GW, and paired GW-clustered 95% bootstrap CI comparing `with-odds` vs `no-odds`.
+- **Verification:** `npm test` **`113/113` passing** (`+4` new tests in `server/oddsModel.test.ts`); `npm run lint` exits `0`; `npm run build` succeeds (`500ms`).
+
+#### Line-by-Line Audit Fixes (v6.1)
+1. **Snapshot cron quota leak (CRITICAL, `scripts/snapshot-gw.ts`):** Moved lightweight `bootstrap-static` check + `shouldCapturePreDeadlineSnapshot` gate *before* `getDashboardPayload(SNAPSHOT_WINDOW, true)` so the 30-min cron spends **0 Odds API credits** outside the T-90m window or when a GW snapshot already exists (and eliminated the duplicate `bootstrap-static` fetch).
+2. **Odds API cooldown, timeout & empty-header guard (CRITICAL, `server/oddsService.ts`):** Added 15-min `forceRefresh` cooldown (`shouldReuseCachedOdds`), `AbortSignal.timeout(8000)`, and `parseCreditsRemainingHeader` (`"" → null` instead of `0`).
+3. **Holdout manifest SHA-256 tamper guard & code-first join (HIGH, `scripts/score-holdout.ts`):** Added `verifySnapshotManifest` against `snapshots/manifest.json`, prioritized persistent `code` over element `id` on actuals lookup, and fixed `pathToFileURL` CLI guard.
+4. **Promoted-club alias coverage (MEDIUM, `server/oddsTeamMap.ts`):** Added Championship promotion contender aliases plus ambiguity-safe unique suffix-stripped fallback (verified `"Manchester City"` vs `"Manchester United"` never collide).
+5. **Serving hygiene (`server/fplService.ts`, `server/predictionEngine.ts`):** Included `gbdtHorizonMinutesModel` in the `liveFsIdx` guard, updated `auditNotes[0]` to accurately report `v6.1-physics-gbdt-avail-odds` and live odds blend weight, and defensively clamped `cardsExpected <= 0` in `recomputeFromMinutes`.
+- **Final Verification:** `npm test` **`115/115` passing**; `npm run lint` (`tsc --noEmit`) exits `0`; `npm run build` (`vite build`) succeeds (`486ms`).

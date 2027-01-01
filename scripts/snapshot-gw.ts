@@ -1,55 +1,186 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { getDashboardPayload } from '../server/fplService';
 import { buildCaptainRecommendations } from '../server/predictionEngine';
 
 export const SNAPSHOT_WINDOW = 'season_ewma' as const;
+const SHADOW_ODDS_WEIGHT = 0.5;
+
+export interface CaptureGateResult {
+  action: 'capture' | 'skip' | 'error';
+  reason: string;
+  isPreDeadline: boolean;
+  minutesBeforeDeadline: number;
+}
+
+/**
+ * Pure pre-flight gate evaluated BEFORE calling getDashboardPayload / live odds API,
+ * preventing 30-min cron polls from burning free-tier Odds API credits outside the window
+ * or when an immutable snapshot for the upcoming GW already exists.
+ */
+export function shouldCapturePreDeadlineSnapshot(params: {
+  nextGW: number;
+  deadlineIso: string | null;
+  nowMs: number;
+  maxHoursBefore: number | null;
+  allowPost: boolean;
+  existingFiles: string[];
+}): CaptureGateResult {
+  const { nextGW, deadlineIso, nowMs, maxHoursBefore, allowPost, existingFiles } = params;
+  if (!deadlineIso) {
+    return {
+      action: 'error',
+      reason: `No deadline timestamp found for upcoming GW${nextGW}; aborting snapshot.`,
+      isPreDeadline: false,
+      minutesBeforeDeadline: 0,
+    };
+  }
+  const deadlineMs = new Date(deadlineIso).getTime();
+  if (!Number.isFinite(deadlineMs)) {
+    return {
+      action: 'error',
+      reason: `Invalid deadline timestamp "${deadlineIso}" for GW${nextGW}.`,
+      isPreDeadline: false,
+      minutesBeforeDeadline: 0,
+    };
+  }
+  const isPreDeadline = nowMs < deadlineMs;
+  const minutesBeforeDeadline = Math.round((deadlineMs - nowMs) / 60_000);
+  if (!isPreDeadline && !allowPost) {
+    return {
+      action: 'error',
+      reason: `Refusing to save pre-deadline snapshot: GW${nextGW} deadline (${deadlineIso}) has already passed at ${new Date(nowMs).toISOString()}.`,
+      isPreDeadline,
+      minutesBeforeDeadline,
+    };
+  }
+  if (
+    isPreDeadline &&
+    maxHoursBefore !== null &&
+    Number.isFinite(maxHoursBefore) &&
+    (deadlineMs - nowMs) / 60_000 > maxHoursBefore * 60
+  ) {
+    return {
+      action: 'skip',
+      reason: `Skipping snapshot: GW${nextGW} deadline is ${minutesBeforeDeadline} mins away (> ${maxHoursBefore * 60} min window).`,
+      isPreDeadline,
+      minutesBeforeDeadline,
+    };
+  }
+  if (isPreDeadline && maxHoursBefore !== null) {
+    const existing = existingFiles.find(
+      (f) => f.startsWith(`gw${nextGW}-predictions-predeadline-`) && f.endsWith('.json'),
+    );
+    if (existing) {
+      return {
+        action: 'skip',
+        reason: `Skipping snapshot: immutable pre-deadline snapshot already exists for GW${nextGW} (${existing}).`,
+        isPreDeadline,
+        minutesBeforeDeadline,
+      };
+    }
+  }
+  return {
+    action: 'capture',
+    reason: 'Ready to capture immutable snapshot.',
+    isPreDeadline,
+    minutesBeforeDeadline,
+  };
+}
+
+function resolveGitCommitSha(): string | null {
+  const envSha = process.env.GITHUB_SHA?.trim();
+  if (envSha) return envSha;
+  try {
+    return execSync('git rev-parse HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 async function main() {
-  const dash = await getDashboardPayload(SNAPSHOT_WINDOW, true);
-  const deadlineIso = dash.nextGWDeadline;
   const nowMs = Date.now();
   const allowPost = process.argv.includes('--allow-post-deadline');
   const winArgIdx = process.argv.indexOf('--only-within-hours');
   const maxHoursBefore =
     winArgIdx >= 0 && process.argv[winArgIdx + 1] ? Number(process.argv[winArgIdx + 1]) : null;
 
-  if (!deadlineIso) {
-    throw new Error(`No deadline timestamp found for upcoming GW${dash.nextGW}; aborting snapshot.`);
+  // Step 1: Lightweight bootstrap-static fetch FIRST (0 Odds API credits) to check window & reuse raw counters
+  const rawCountersById = new Map<
+    number,
+    { transfers_in: number; transfers_out: number; transfers_in_event: number; transfers_out_event: number; selected: string | number }
+  >();
+  let preNextGW = 0;
+  let preDeadlineIso: string | null = null;
+  const bsRes = await fetch('https://fantasy.premierleague.com/api/bootstrap-static/', {
+    headers: { 'User-Agent': 'PitchMetric-FPL/1.0 (+snapshot-client)', Accept: 'application/json' },
+    cache: 'no-store',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!bsRes.ok) {
+    throw new Error(`Failed to fetch FPL bootstrap-static (HTTP ${bsRes.status}).`);
   }
-  const deadlineMs = new Date(deadlineIso).getTime();
-  if (!Number.isFinite(deadlineMs)) {
-    throw new Error(`Invalid deadline timestamp "${deadlineIso}" for GW${dash.nextGW}.`);
+  const bs: any = await bsRes.json();
+  const events: any[] = Array.isArray(bs?.events) ? bs.events : [];
+  const nextEvent = events.find((e) => Boolean(e?.is_next)) ?? events.find((e) => !e?.finished);
+  if (nextEvent) {
+    preNextGW = Number(nextEvent.id ?? 0);
+    preDeadlineIso = nextEvent.deadline_time ? String(nextEvent.deadline_time) : null;
   }
-
-  const isPreDeadline = nowMs < deadlineMs;
-  if (!isPreDeadline && !allowPost) {
-    throw new Error(
-      `Refusing to save pre-deadline snapshot: GW${dash.nextGW} deadline (${deadlineIso}) has already passed at ${new Date(nowMs).toISOString()}.`,
-    );
-  }
-
-  const minsBeforeDeadline = (deadlineMs - nowMs) / 60_000;
-  if (isPreDeadline && maxHoursBefore !== null && Number.isFinite(maxHoursBefore) && minsBeforeDeadline > maxHoursBefore * 60) {
-    console.log(
-      `Skipping snapshot: GW${dash.nextGW} deadline is ${Math.round(minsBeforeDeadline)} mins away (> ${maxHoursBefore * 60} min window).`,
-    );
-    return;
+  for (const el of bs?.elements ?? []) {
+    rawCountersById.set(Number(el.id), {
+      transfers_in: Number(el.transfers_in ?? 0),
+      transfers_out: Number(el.transfers_out ?? 0),
+      transfers_in_event: Number(el.transfers_in_event ?? 0),
+      transfers_out_event: Number(el.transfers_out_event ?? 0),
+      selected: el.selected_by_percent ?? '0',
+    });
   }
 
   const snapDir = path.resolve(process.cwd(), 'snapshots');
   fs.mkdirSync(snapDir, { recursive: true });
-  if (isPreDeadline && maxHoursBefore !== null) {
-    const existing = fs
-      .readdirSync(snapDir)
-      .find((f) => f.startsWith(`gw${dash.nextGW}-predictions-predeadline-`) && f.endsWith('.json'));
-    if (existing) {
-      console.log(`Skipping snapshot: immutable pre-deadline snapshot already exists for GW${dash.nextGW} (${existing}).`);
-      return;
-    }
+  const existingFiles = fs.readdirSync(snapDir);
+
+  const preGate = shouldCapturePreDeadlineSnapshot({
+    nextGW: preNextGW,
+    deadlineIso: preDeadlineIso,
+    nowMs,
+    maxHoursBefore,
+    allowPost,
+    existingFiles,
+  });
+  if (preGate.action === 'skip') {
+    console.log(preGate.reason);
+    return;
   }
+  if (preGate.action === 'error') {
+    throw new Error(preGate.reason);
+  }
+
+  // Step 2: Only inside the capture window (and once per GW), build live dashboard + fetch live odds
+  const dash = await getDashboardPayload(SNAPSHOT_WINDOW, true);
+  const deadlineIso = dash.nextGWDeadline ?? preDeadlineIso;
+  const gate = shouldCapturePreDeadlineSnapshot({
+    nextGW: dash.nextGW,
+    deadlineIso,
+    nowMs: Date.now(),
+    maxHoursBefore,
+    allowPost,
+    existingFiles: fs.readdirSync(snapDir),
+  });
+  if (gate.action === 'skip') {
+    console.log(gate.reason);
+    return;
+  }
+  if (gate.action === 'error' || !deadlineIso) {
+    throw new Error(gate.reason);
+  }
+
   const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-');
-  const fileName = isPreDeadline
+  const fileName = gate.isPreDeadline
     ? `gw${dash.nextGW}-predictions-predeadline-${stamp}.json`
     : `gw${dash.nextGW}-predictions-postdeadline-audit-${stamp}.json`;
   const outPath = path.join(snapDir, fileName);
@@ -58,40 +189,39 @@ async function main() {
     throw new Error(`Refusing to overwrite existing immutable snapshot: ${outPath}`);
   }
 
-  // Capture raw pre-deadline transfer counters & ownership from official bootstrap-static
-  const rawCountersById = new Map<
-    number,
-    { transfers_in: number; transfers_out: number; transfers_in_event: number; transfers_out_event: number; selected: string | number }
-  >();
-  try {
-    const bsRes = await fetch('https://fantasy.premierleague.com/api/bootstrap-static/', {
-      headers: { 'User-Agent': 'PitchMetric-FPL/1.0 (+snapshot-client)', Accept: 'application/json' },
-      cache: 'no-store',
-    });
-    if (bsRes.ok) {
-      const bs: any = await bsRes.json();
-      for (const el of bs?.elements ?? []) {
-        rawCountersById.set(Number(el.id), {
-          transfers_in: Number(el.transfers_in ?? 0),
-          transfers_out: Number(el.transfers_out ?? 0),
-          transfers_in_event: Number(el.transfers_in_event ?? 0),
-          transfers_out_event: Number(el.transfers_out_event ?? 0),
-          selected: el.selected_by_percent ?? '0',
-        });
-      }
-    }
-  } catch {
-    // Recorded as null if bootstrap raw fetch fails
+  // Compute paired shadow projections (w = 0 and pre-registered w = 0.50) using cached FPL + odds data (0 extra credits)
+  const hasMatchedOdds = Boolean(dash.oddsStatus && dash.oddsStatus.matchedFixtures > 0);
+  const noOddsMap = new Map<number, number>();
+  const withOddsMap = new Map<number, number>();
+  let shadowOddsWeightUsed: number | null = null;
+  if (hasMatchedOdds && dash.oddsStatus) {
+    const dashNoOdds =
+      dash.oddsStatus.weight === 0
+        ? dash
+        : await getDashboardPayload(SNAPSHOT_WINDOW, false, { oddsWeightOverride: 0 });
+    for (const p of dashNoOdds.players) noOddsMap.set(p.id, p.nextGwXPts);
+
+    const targetWithWeight = dash.oddsStatus.weight > 0 ? dash.oddsStatus.weight : SHADOW_ODDS_WEIGHT;
+    shadowOddsWeightUsed = targetWithWeight;
+    const dashWithOdds =
+      dash.oddsStatus.weight === targetWithWeight
+        ? dash
+        : await getDashboardPayload(SNAPSHOT_WINDOW, false, { oddsWeightOverride: targetWithWeight });
+    for (const p of dashWithOdds.players) withOddsMap.set(p.id, p.nextGwXPts);
+  } else {
+    for (const p of dash.players) noOddsMap.set(p.id, p.nextGwXPts);
   }
 
   const captainBundle = buildCaptainRecommendations(dash.players, 'all', dash.lastSyncedAt);
 
   const snapshot = {
-    tag: 'v5.2-immutable',
+    tag: 'v6.1-immutable',
+    gitCommitSha: resolveGitCommitSha(),
     modelName: dash.model.modelName,
-    isPreDeadline,
+    window: SNAPSHOT_WINDOW,
+    isPreDeadline: gate.isPreDeadline,
     capturedAt: new Date(nowMs).toISOString(),
-    minutesBeforeDeadline: Math.round((deadlineMs - nowMs) / 60_000),
+    minutesBeforeDeadline: gate.minutesBeforeDeadline,
     season: dash.seasonLabel,
     scoringConfigVersion: dash.scoringConfigVersion,
     targetGW: dash.nextGW,
@@ -99,6 +229,9 @@ async function main() {
     currentCompletedGW: dash.currentCompletedGW,
     isLiveGWInProgress: dash.isLiveGWInProgress,
     playerCount: dash.players.length,
+    oddsStatus: dash.oddsStatus ?? null,
+    shadowOddsWeight: shadowOddsWeightUsed,
+    oddsFixtures: dash.oddsFixtures ?? [],
     captainRecommendation: {
       captainId: captainBundle.captain?.player.id ?? null,
       captainName: captainBundle.captain?.player.webName ?? null,
@@ -128,11 +261,15 @@ async function main() {
         nextOpponentLabel: p.nextOpponentLabel,
         isBlankNext: p.isBlankNext,
         isDgwNext: p.isDgwNext,
+        hasMultiSeasonPrior: p.hasMultiSeasonPrior,
         pPlay: p.pPlay,
         pStart: p.pStart,
         p60Plus: p.p60Plus,
+        cleanSheetProb: p.cleanSheetProb,
         expectedMinutes: p.expectedMinutes,
         nextGwXPts: p.nextGwXPts,
+        nextGwXPtsNoOdds: noOddsMap.get(p.id) ?? p.nextGwXPts,
+        nextGwXPtsWithOdds: withOddsMap.has(p.id) ? withOddsMap.get(p.id)! : null,
         fiveGwXPts: p.fiveGwXPts,
         horizonGwXPts: p.horizonGwXPts,
         simMeanXPts: p.simMeanXPts,
@@ -145,14 +282,39 @@ async function main() {
     }),
   };
 
+  const jsonStr = JSON.stringify(snapshot, null, 2);
   // Write-once flag 'wx' guarantees no existing snapshot can ever be clobbered
-  fs.writeFileSync(outPath, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', flag: 'wx' });
+  fs.writeFileSync(outPath, jsonStr, { encoding: 'utf8', flag: 'wx' });
+
+  // Append SHA-256 entry to snapshots/manifest.json for tamper detection in score-holdout.ts
+  const sha256 = crypto.createHash('sha256').update(jsonStr).digest('hex');
+  const manifestPath = path.join(snapDir, 'manifest.json');
+  let manifest: Record<string, { targetGW: number; capturedAt: string; deadline: string; sha256: string }> = {};
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch {
+      manifest = {};
+    }
+  }
+  manifest[fileName] = {
+    targetGW: dash.nextGW,
+    capturedAt: snapshot.capturedAt,
+    deadline: deadlineIso,
+    sha256,
+  };
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
   console.log(
-    `Saved IMMUTABLE ${isPreDeadline ? 'PRE-DEADLINE' : 'POST-DEADLINE'} snapshot for GW${dash.nextGW} (${dash.players.length} players, ${snapshot.minutesBeforeDeadline} mins before deadline ${deadlineIso}) -> ${outPath}`,
+    `Saved IMMUTABLE ${gate.isPreDeadline ? 'PRE-DEADLINE' : 'POST-DEADLINE'} snapshot for GW${dash.nextGW} ` +
+      `(${dash.players.length} players, odds=${dash.oddsStatus?.active ? `w=${dash.oddsStatus.weight} (${dash.oddsStatus.matchedFixtures} fx)` : 'off'}, ` +
+      `${gate.minutesBeforeDeadline} mins before deadline ${deadlineIso}) -> ${outPath}`,
   );
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

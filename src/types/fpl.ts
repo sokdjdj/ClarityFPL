@@ -447,6 +447,31 @@ export interface DashboardPayload {
   mostTransferredIn: PlayerPrediction[];
   mostTransferredOut: PlayerPrediction[];
   uncertainStarters?: UncertainStarterItem[];
+  oddsStatus?: {
+    active: boolean;
+    source: string;
+    weight: number;
+    region: string;
+    matchedFixtures: number;
+    totalNextGwFixtures: number;
+    bookmakers: string[];
+    fetchedAt: string | null;
+    creditsRemaining: number | null;
+  };
+  oddsFixtures?: Array<{
+    fixtureId: number | null;
+    homeTeamId: number;
+    awayTeamId: number;
+    homeShort: string;
+    awayShort: string;
+    modelLambdaHome: number;
+    modelLambdaAway: number;
+    marketLambdaHome: number;
+    marketLambdaAway: number;
+    blendedLambdaHome: number;
+    blendedLambdaAway: number;
+    bookmakerCount: number;
+  }>;
   model: ModelSummary;
 }
 
