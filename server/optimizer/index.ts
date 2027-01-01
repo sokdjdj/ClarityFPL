@@ -20,6 +20,7 @@ import { fromTenths, toTenths } from './money';
 import { solveMilpCached } from './worker';
 import { buildDecisionLayer } from './decisionLayer';
 import { getHighsInstance } from './milpSolver';
+import { runMilpSensitivityAnalysis } from './sensitivity';
 
 export interface OptimizeSquadOptions {
   squadPlayers: PlayerPrediction[];
@@ -40,6 +41,8 @@ export interface OptimizeSquadOptions {
   useWorker?: boolean;
   timeLimitSec?: number;
   includeShadowCash?: boolean;
+  includeSensitivity?: boolean;
+  sensitivityDraws?: number;
   scenarioKey?: string;
 }
 
@@ -132,6 +135,37 @@ export async function enhanceRecommendationWithMilp(
       monteCarloDraws: 500,
       highsForShadow: highs,
     });
+
+    // Phase 3.2: True perturbed-input MILP sensitivity analysis (replaces post-hoc noise on fixed plans)
+    if (opts.includeSensitivity !== false && milpResult.candidates.length > 0) {
+      try {
+        const sHighs = highs ?? (await getHighsInstance());
+        const sens = runMilpSensitivityAnalysis(
+          sHighs,
+          {
+            squadPlayers: opts.squadPlayers,
+            allPlayers: opts.allPlayers,
+            bankTenths,
+            freeTransfers: opts.freeTransfers,
+            sellingPricesTenths,
+            horizonGWs: Math.min(4, H),
+            discount: opts.discount ?? 0.9,
+            bankValuePerMillion: opts.bankValuePerMillion ?? 0.1,
+          },
+          { draws: opts.sensitivityDraws ?? 50, maxTotalMs: 4200, maxPoolSize: 60 },
+        );
+        for (const pkg of decision.packages) {
+          const bKey = pkg.buys.map((b) => b.playerId).sort((a, b) => a - b).join(',');
+          const sKey = pkg.sells.map((s) => s.playerId).sort((a, b) => a - b).join(',');
+          const w0Key = `B:${bKey}|S:${sKey}`;
+          const pct = sens.actionRobustnessPct.get(w0Key) ?? 0;
+          pkg.robustnessPct = pct;
+          pkg.isFragile = sens.isActionFragile(w0Key, pkg.gainVsRoll);
+        }
+      } catch {
+        // non-fatal if sensitivity times out or fails
+      }
+    }
 
     const playerById = new Map<number, PlayerPrediction>();
     for (const p of opts.allPlayers) playerById.set(p.id, p);
@@ -343,6 +377,10 @@ function packageToMultiGwPlanOption(
     );
 
   const gapLabel = pkg.solverGap > 1e-4 ? ` · gap ${(pkg.solverGap * 100).toFixed(1)}%` : '';
+  const robustLabel =
+    pkg.robustnessPct !== undefined
+      ? ` · ${Math.round(pkg.robustnessPct)}% robust${pkg.isFragile ? ' (fragile)' : ''}`
+      : '';
   const winLabel =
     pkg.buys.length > 0 || (pkg.provisionalWeeks?.length ?? 0) > 0
       ? ` · ${Math.round(pkg.winRate * 100)}% win`
@@ -365,7 +403,7 @@ function packageToMultiGwPlanOption(
 
   return {
     rank,
-    label: `${prefix}${winLabel}${gapLabel}`,
+    label: `${prefix}${winLabel}${robustLabel}${gapLabel}`,
     moves,
     hitsTaken: totalHits,
     hitCost: Number(discountedHitCost.toFixed(2)),

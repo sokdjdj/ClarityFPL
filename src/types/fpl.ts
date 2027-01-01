@@ -347,6 +347,8 @@ export interface TransferPackage {
   priceRiskWarnings: string[];
   explanation: string;
   label: string;
+  robustnessPct?: number; // True perturbed-MILP selection frequency [0..100]
+  isFragile?: boolean;
 }
 
 export interface SquadRecommendation {

@@ -47,6 +47,7 @@ import {
 import { FPL_2026_27_RULES } from './scoringConfig';
 import {
   applyManualOverridesServer,
+  buildUncertainStartersTriage,
   checkClubPStartHygiene,
   deriveAvailabilityFactor,
   deriveAvailableChips,
@@ -2886,6 +2887,47 @@ test('Phase 0.2.3: applyManualOverridesServer lifts 14.5 cap, recomputes non-lin
   assert.ok(ruledOut.horizonGwXPts![1] < ruledOut.horizonGwXPts![2], 'Recovery curve should ramp upward over horizon');
   const cap = buildCaptainRecommendations(adjusted, 'squad', 'ts', 0.35);
   assert.equal(cap.captain?.player.id, 2, 'Ruled-out star must be excluded from captaincy');
+});
+
+test('Phase 2.2: explicit penaltiesOrder boosts analytic xGExpected & uncertain starters triage ranks upside', () => {
+  const strengths = computeTeamStrengthsPreDeadline(sampleFixtures.slice(0, 2), 3, [1, 2]);
+  const baseFv = extractPlayerFixtureFeatures({
+    playerId: 10, teamId: 1, position: 'MID', opponentId: 2, wasHome: true,
+    cutoffEvent: 3, targetKickoffTime: '2026-09-04T14:00:00Z', priorMatches: sampleHistory,
+    teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'season_ewma',
+  });
+  const penFv = extractPlayerFixtureFeatures({
+    playerId: 10, teamId: 1, position: 'MID', opponentId: 2, wasHome: true,
+    cutoffEvent: 3, targetKickoffTime: '2026-09-04T14:00:00Z', priorMatches: sampleHistory,
+    teamStrengths: strengths, fixtures: sampleFixtures.slice(0, 2), window: 'season_ewma',
+    penaltiesOrder: 1,
+  });
+  assert.ok(penFv.xGExpected > baseFv.xGExpected, `Primary pen taker xGExpected (${penFv.xGExpected}) must exceed non-taker (${baseFv.xGExpected})`);
+
+  const mkP = (id: number, pStart: number, xPts: number, mins: number) => ({
+    id, code: id, webName: `P${id}`, fullName: `P${id}`, teamId: 1, teamName: 'T1', teamShort: 'T1',
+    position: 'MID' as const, price: 8.0, ownershipPct: 10, status: 'd', chanceOfPlaying: 75, news: 'Knock',
+    totalPoints: 40, form: xPts, minutes: 500, starts: 6, goalsScored: 2, assists: 1, cleanSheets: 1,
+    goalsConceded: 4, saves: 0, yellowCards: 0, redCards: 0, bonus: 2, bps: 100, defCon: 20,
+    xGPer90: 0.4, xAPer90: 0.2, xGCPer90: 1.0, defConPer90: 5, bpsPer90: 20,
+    expectedMinutes: mins, pPlay: pStart, pStart, p60Plus: pStart * 0.9, defConProb: 0.1, cleanSheetProb: 0.2,
+    nextGwXPts: xPts, fiveGwXPts: xPts * 5, horizonGwXPts: [xPts, xPts, xPts, xPts, xPts, xPts],
+    horizonPPlay: [pStart, 0.9, 0.9, 0.9, 0.9, 0.9], ptsPerMillion5GW: 2, rating10: 7,
+    simMeanXPts: xPts, intervalLow: 1, intervalHigh: 12, pBlank2OrLess: 0.3, pHaul10Plus: 0.2,
+    consistencyPct: 60, setPieceRoles: [], teamFitnessScore: 80, restDaysNext: 7, opponentStrengthMult: 1,
+    nextOpponentLabel: 'OPP (H)', nextFixtures: [], isBlankNext: false, isDgwNext: false,
+    breakdown: { appearance: 1, xG: 2, xA: 1, xCS: 0.2, defCon: 0.1, bonusSaves: 0.3, cardsMomentum: -0.1 },
+    hasMultiSeasonPrior: false, matchMethod: 'none' as const, transfersInEvent: 0, transfersOutEvent: 0,
+  });
+
+  const triage = buildUncertainStartersTriage([
+    mkP(1, 0.95, 7.0, 88), // nailed -> excluded
+    mkP(2, 0.55, 4.5, 50), // uncertain high-EV -> included
+    mkP(3, 0.10, 0.5, 5),  // unlikely -> excluded
+  ], new Set([2]));
+  assert.equal(triage.length, 1);
+  assert.equal(triage[0].playerId, 2);
+  assert.ok(triage[0].evGainIfNailed > 2.0);
 });
 
 
