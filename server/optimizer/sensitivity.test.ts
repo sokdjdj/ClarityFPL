@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getHighsInstance } from './milpSolver';
 import { runMilpSensitivityAnalysis } from './sensitivity';
+import * as workerMod from './worker';
 import type { PlayerPrediction, Position } from '../../src/types/fpl';
 
 function mk(id: number, pos: Position, teamId: number, price: number, xPts: number): PlayerPrediction {
@@ -57,4 +58,30 @@ test('Phase 3.2: perturbed-input MILP sensitivity is deterministic, finishes N=5
   assert.ok(domPct >= 70, `Dominant move should achieve >=70% robustness, got ${domPct}%`);
   assert.equal(a.isActionFragile(domKey, 7.5), false);
   assert.equal(a.isActionFragile('B:999|S:11', 0.1), true);
+});
+
+test('Audit Fix: runMilpSensitivityCached offloads sensitivity cleanly and caches repeated calls', async () => {
+  const runCached = (workerMod as any).runMilpSensitivityCached;
+  assert.equal(typeof runCached, 'function', 'Expected runMilpSensitivityCached export from server/optimizer/worker');
+  const squad = baseSquad();
+  const dominant = mk(101, 'MID', 16, 8.5, 9.5);
+  const pool = [...squad, dominant];
+  const params = { squadPlayers: squad, allPlayers: pool, bankTenths: 5, freeTransfers: 1, horizonGWs: 3 };
+  const opts = { draws: 10, seed: 999 };
+
+  const inProc = await runCached(params, opts, 'audit-ts-1', false);
+  assert.equal(inProc.drawsCompleted, 10);
+  const cachedHit = await runCached(params, opts, 'audit-ts-1', false);
+  assert.deepEqual(
+    Array.from(cachedHit.actionRobustnessPct.entries()),
+    Array.from(inProc.actionRobustnessPct.entries()),
+  );
+  assert.equal(cachedHit.isActionFragile(`B:${dominant.id}|S:11`, 7.5), false);
+
+  const workerRes = await runCached(params, opts, 'audit-ts-worker', true);
+  assert.equal(workerRes.drawsCompleted, 10);
+  assert.deepEqual(
+    Array.from(workerRes.actionRobustnessPct.entries()),
+    Array.from(inProc.actionRobustnessPct.entries()),
+  );
 });

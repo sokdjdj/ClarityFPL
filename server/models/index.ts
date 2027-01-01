@@ -147,27 +147,50 @@ export function applyGbdtMinutesBlend(
   feats: number[],
   base: { pStart: number; p60Plus: number; pPlay: number },
   maxRate: number,
+  availFactor = 1,
 ): { pStart: number; p60Plus: number; pPlay: number } {
-  if (!bundle) return base;
   const clampProb = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const af = Number.isFinite(availFactor) ? clampProb(availFactor, 0, 1) : 1;
+  if (af <= 0) return { pStart: 0, p60Plus: 0, pPlay: 0 };
+  if (!bundle) return base;
+
+  const isScaled = af < 1 - 1e-6;
+  const effFeats = isScaled ? [...feats] : feats;
   let pPlay = base.pPlay;
   let pStart = base.pStart;
   let p60Plus = base.p60Plus;
+
+  if (isScaled) {
+    // Reconstruct healthy-state probabilities & features so historical GBDT (trained without injury flags)
+    // does not overwrite FPL doubtful/availability scaling.
+    pPlay = clampProb(base.pPlay / af, 0, 0.99);
+    pStart = clampProb(base.pStart / af, 0, 0.99);
+    p60Plus = clampProb(base.p60Plus / af, 0, 0.99);
+    effFeats[2] = clampProb(effFeats[2] / af, 0, 0.99); // logPStart
+    effFeats[3] = clampProb(effFeats[3] / af, 0, 0.99); // logP60
+    effFeats[4] = clampProb(effFeats[4] / af, 0, 0.99); // logPPlay
+    effFeats[5] = Math.max(0, Math.min(90, effFeats[5] / af)); // expectedMinutes
+  }
+
   if (bundle.played) {
-    const g = predictGbdtBinary(bundle.played.model, feats);
+    const g = predictGbdtBinary(bundle.played.model, effFeats);
     pPlay = (1 - bundle.played.alpha) * pPlay + bundle.played.alpha * g;
   }
   if (bundle.started) {
-    const g = predictGbdtBinary(bundle.started.model, feats);
+    const g = predictGbdtBinary(bundle.started.model, effFeats);
     pStart = (1 - bundle.started.alpha) * pStart + bundle.started.alpha * g;
   }
   if (bundle.played60) {
-    const g = predictGbdtBinary(bundle.played60.model, feats);
+    const g = predictGbdtBinary(bundle.played60.model, effFeats);
     p60Plus = (1 - bundle.played60.alpha) * p60Plus + bundle.played60.alpha * g;
   }
   pPlay = clampProb(pPlay, 0, 0.99);
   pStart = clampProb(Math.min(pPlay, pStart), 0, Math.min(0.985, maxRate + 0.05));
   p60Plus = clampProb(Math.min(pStart, p60Plus), 0, maxRate + 0.03);
+
+  if (isScaled) {
+    return { pStart: pStart * af, p60Plus: p60Plus * af, pPlay: pPlay * af };
+  }
   return { pStart, p60Plus, pPlay };
 }
 
@@ -176,11 +199,13 @@ export function applyGbdtResidualAdjustment(
   position: Position,
   yPhysics: number,
   feats: number[],
+  availFactor = 1,
 ): number {
   const entry = bundle?.[position];
-  if (!entry || entry.weight <= 0 || yPhysics <= 0.001) return yPhysics;
+  const af = Number.isFinite(availFactor) ? Math.max(0, Math.min(1, availFactor)) : 1;
+  if (!entry || entry.weight <= 0 || yPhysics <= 0.001 || af <= 0) return yPhysics;
   const delta = predictGbdtRegression(entry.model, feats);
-  return Math.max(0, Math.min(25.0, yPhysics + entry.weight * delta));
+  return Math.max(0, Math.min(25.0, yPhysics + entry.weight * delta * af));
 }
 
 const MODELS_DIR = path.resolve(process.cwd(), 'server', 'models');

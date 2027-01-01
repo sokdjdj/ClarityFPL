@@ -1292,6 +1292,7 @@ export async function getDashboardPayload(
           wasHome: fx.isHome,
           cutoffEvent: bundle.nextGW,
           targetKickoffTime: fx.kickoffTime,
+          fallbackValue: round1(Number(item.el.now_cost ?? 40) / 10),
         });
         const mf = buildMinutesFeatureArray({
           position: item.position,
@@ -1312,14 +1313,15 @@ export async function getDashboardPayload(
           mf,
           { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay },
           item.position === 'GKP' ? 0.95 : 0.93,
+          item.avail.factor,
         );
         const newMins =
           blended.p60Plus * fv.avgMinsWhen60Plus +
           Math.max(0, blended.pStart - blended.p60Plus) * 52 +
           Math.max(0, blended.pPlay - blended.pStart) * 20;
-        const mScale = newMins / oldMins;
-        const pScale = blended.pPlay / oldPlay;
-        const cScale = blended.p60Plus / old60;
+        const mScale = clamp(newMins / oldMins, 0, 4.0);
+        const pScale = clamp(blended.pPlay / oldPlay, 0, 4.0);
+        const cScale = clamp(blended.p60Plus / old60, 0, 4.0);
         fv.pPlay = blended.pPlay;
         fv.pStart = blended.pStart;
         fv.p60Plus = blended.p60Plus;
@@ -1416,6 +1418,7 @@ export async function getDashboardPayload(
             wasHome: fx.isHome,
             cutoffEvent: bundle.nextGW,
             targetKickoffTime: fx.kickoffTime,
+            fallbackValue: round1(Number(el.now_cost ?? 40) / 10),
           });
           const rf = buildResidualFeatureArray({
             wasHome: fx.isHome,
@@ -1424,7 +1427,13 @@ export async function getDashboardPayload(
             fv,
             lag,
           });
-          adjPts = applyGbdtResidualAdjustment(gbdtResidualsModel, position, pred.expectedPoints, rf);
+          adjPts = applyGbdtResidualAdjustment(
+            gbdtResidualsModel,
+            position,
+            pred.expectedPoints,
+            rf,
+            avail.factor,
+          );
         }
         nextGwXPts += adjPts;
         combinedBreakdown.appearance += pred.breakdown.appearance;
@@ -2444,25 +2453,26 @@ export function applyManualOverridesServer(
       p.position === 'GKP' ? 0.98 : 0.96,
     );
     const isRecoveringFromZero = p.nextGwXPts <= 0.05 || p.expectedMinutes <= 2;
+    const minsFrac = expMins / 90;
+    const csPts = FPL_2026_27_RULES.cleanSheetPoints[p.position];
+    const condCsProb =
+      p.p60Plus > 0.05
+        ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
+        : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
+    const defConThresh = FPL_2026_27_RULES.defConThreshold[p.position];
+    const condDcProb =
+      p.position === 'GKP'
+        ? 0
+        : p.p60Plus > 0.05
+          ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
+          : clamp(((p.defConPer90 * minsFrac) / defConThresh) * 0.45, 0, 0.75);
+
     let adjNext = 0;
     if (isRecoveringFromZero && !p.isBlankNext) {
-      const minsFrac = expMins / 90;
       const goalPts = FPL_2026_27_RULES.goalPoints[p.position];
-      const csPts = FPL_2026_27_RULES.cleanSheetPoints[p.position];
       const app = round2(targetPPlay * 1 + targetP60 * 1);
       const xg = round2(p.xGPer90 * minsFrac * goalPts);
       const xa = round2(p.xAPer90 * minsFrac * 3);
-      const condCsProb =
-        p.p60Plus > 0.05
-          ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
-          : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
-      const defConThresh = FPL_2026_27_RULES.defConThreshold[p.position];
-      const condDcProb =
-        p.position === 'GKP'
-          ? 0
-          : p.p60Plus > 0.05
-            ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
-            : clamp(((p.defConPer90 * minsFrac) / defConThresh) * 0.45, 0, 0.75);
       const xcs = round2(targetP60 * condCsProb * csPts);
       const dc = p.position === 'GKP' ? 0 : round2(targetP60 * condDcProb * FPL_2026_27_RULES.defConPoints);
       const savesPer90 =
@@ -2482,16 +2492,24 @@ export function applyManualOverridesServer(
       const baseMins = Math.max(8, p.expectedMinutes);
       const basePPlay = Math.max(0.08, p.pPlay);
       const baseP60 = Math.max(0.08, p.p60Plus);
-      const minsScale = clamp(expMins / baseMins, 0, 2.5);
+      const minsScaleCap = baseMins < 35 ? Math.min(6.0, 90 / baseMins) : 2.5;
+      const minsScale = clamp(expMins / baseMins, 0, minsScaleCap);
       const playScale = clamp(targetPPlay / basePPlay, 0, 2.2);
       const p60Scale = clamp(targetP60 / baseP60, 0, 2.2);
+      const promotedFromCameo = p.p60Plus <= 0.05 && targetP60 > 0.15;
       const app = round2(targetPPlay * 1 + targetP60 * 1);
+      const xCS = promotedFromCameo
+        ? round2(targetP60 * condCsProb * csPts)
+        : round2(p.breakdown.xCS * p60Scale);
+      const defCon = promotedFromCameo && p.position !== 'GKP'
+        ? round2(targetP60 * condDcProb * FPL_2026_27_RULES.defConPoints)
+        : round2(p.breakdown.defCon * p60Scale);
       clone.breakdown = {
         appearance: app,
         xG: round2(p.breakdown.xG * minsScale),
         xA: round2(p.breakdown.xA * minsScale),
-        xCS: round2(p.breakdown.xCS * p60Scale),
-        defCon: round2(p.breakdown.defCon * p60Scale),
+        xCS,
+        defCon,
         bonusSaves: round2(p.breakdown.bonusSaves * minsScale),
         cardsMomentum: round2(p.breakdown.cardsMomentum * playScale),
       };
@@ -2516,7 +2534,19 @@ export function applyManualOverridesServer(
     clone.nextGwXPts = adjNext;
     clone.horizonGwXPts![0] = adjNext;
     clone.horizonPPlay![0] = round2(targetPPlay);
-    if (!isRecoveringFromZero && Math.abs(ratio - 1) > 0.02) {
+    if (isRecoveringFromZero) {
+      for (let w = 1; w < clone.horizonGwXPts!.length; w++) {
+        const hw = clone.horizonGwXPts![w];
+        if (hw > 0.05 && hw < adjNext) {
+          const decay = Math.pow(0.55, w);
+          clone.horizonGwXPts![w] = round2(clamp(hw + (adjNext - hw) * decay, 0, 25.0));
+          const hp = clone.horizonPPlay![w];
+          if (hp < targetPPlay) {
+            clone.horizonPPlay![w] = round2(clamp(hp + (targetPPlay - hp) * decay, 0, 0.99));
+          }
+        }
+      }
+    } else if (Math.abs(ratio - 1) > 0.02) {
       for (let w = 1; w < clone.horizonGwXPts!.length; w++) {
         const decay = Math.pow(0.55, w);
         const wkMult = 1 + (ratio - 1) * decay;

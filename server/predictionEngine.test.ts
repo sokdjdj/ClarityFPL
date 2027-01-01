@@ -2930,6 +2930,49 @@ test('Phase 2.2: explicit penaltiesOrder boosts analytic xGExpected & uncertain 
   assert.ok(triage[0].evGainIfNailed > 2.0);
 });
 
+test('Audit Fix: applyManualOverridesServer recovers xCS/defCon for promoted cameos and lifts non-blank horizon for recovered starters', () => {
+  const mkP = (id: number, position: 'GKP' | 'DEF' | 'MID' | 'FWD', extra: Partial<PlayerPrediction>): PlayerPrediction => ({
+    id, code: id, webName: `P${id}`, fullName: `P${id}`, teamId: 1, teamName: 'T1', teamShort: 'T1',
+    position, price: 5.5, ownershipPct: 10, status: 'a', chanceOfPlaying: 100, news: '',
+    totalPoints: 20, form: 2, minutes: 450, starts: 5, goalsScored: 0, assists: 0, cleanSheets: 1,
+    goalsConceded: 5, saves: 0, yellowCards: 0, redCards: 0, bonus: 1, bps: 90, defCon: 45,
+    xGPer90: 0.08, xAPer90: 0.06, xGCPer90: 1.0, defConPer90: 9.0, bpsPer90: 18,
+    expectedMinutes: 15, pPlay: 0.7, pStart: 0.05, p60Plus: 0, defConProb: 0, cleanSheetProb: 0,
+    nextGwXPts: 1.2, fiveGwXPts: 10, horizonGwXPts: [1.2, 2.0, 4.0, 5.0, 5.0, 5.0],
+    horizonPPlay: [0.7, 0.5, 0.8, 0.9, 0.9, 0.9], ptsPerMillion5GW: 2, rating10: 4,
+    simMeanXPts: 1.2, intervalLow: 0, intervalHigh: 6, pBlank2OrLess: 0.8, pHaul10Plus: 0.01,
+    consistencyPct: 50, setPieceRoles: [], teamFitnessScore: 80, restDaysNext: 7, opponentStrengthMult: 1,
+    nextOpponentLabel: 'OPP (H)', nextFixtures: [], isBlankNext: false, isDgwNext: false,
+    breakdown: { appearance: 0.7, xG: 0.1, xA: 0.05, xCS: 0, defCon: 0, bonusSaves: 0.35, cardsMomentum: 0 },
+    hasMultiSeasonPrior: false, matchMethod: 'none', transfersInEvent: 0, transfersOutEvent: 0,
+    ...extra,
+  });
+
+  // 1. Cameo DEF promoted to 85' starter must recover positive xCS & defCon and reach >3.5 xPts
+  const cameoDef = mkP(10, 'DEF', {});
+  const [promoted] = applyManualOverridesServer([cameoDef], { 10: { pStart: 0.95, expectedMinutes: 85 } });
+  assert.ok(promoted.breakdown.xCS > 0.5, `Expected promoted DEF xCS > 0.5, got ${promoted.breakdown.xCS}`);
+  assert.ok(promoted.breakdown.defCon > 0.2, `Expected promoted DEF defCon > 0.2, got ${promoted.breakdown.defCon}`);
+  assert.ok(promoted.nextGwXPts > 3.5, `Expected promoted DEF xPts > 3.5, got ${promoted.nextGwXPts}`);
+
+  // 2. Client helper parity for promoted cameo DEF
+  const [promotedClient] = applyManualOverridesToPlayers([cameoDef], { 10: { pStart: 0.95, expectedMinutes: 85 } });
+  assert.ok(promotedClient.breakdown.xCS > 0.5, `Expected client promoted DEF xCS > 0.5, got ${promotedClient.breakdown.xCS}`);
+  assert.ok(promotedClient.breakdown.defCon > 0.2, `Expected client promoted DEF defCon > 0.2, got ${promotedClient.breakdown.defCon}`);
+
+  // 3. Zero-minute flagged starter recovered to 85' lifts non-blank w=1 smoothly while leaving blank (0) untouched
+  const zeroStarter = mkP(11, 'DEF', {
+    expectedMinutes: 0, pPlay: 0, pStart: 0, p60Plus: 0, nextGwXPts: 0,
+    horizonGwXPts: [0, 2.0, 0, 5.0, 5.0, 5.0],
+    horizonPPlay: [0, 0.4, 0, 0.9, 0.9, 0.9],
+    breakdown: { appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0 },
+  });
+  const [recovered] = applyManualOverridesServer([zeroStarter], { 11: { pStart: 0.95, expectedMinutes: 85 } });
+  assert.ok(recovered.horizonGwXPts![1] > 2.0, `Expected non-blank w=1 lifted above 2.0, got ${recovered.horizonGwXPts![1]}`);
+  assert.equal(recovered.horizonGwXPts![2], 0, 'Blank week (0) must remain untouched during recovery lift');
+  assert.ok(recovered.horizonPPlay![1] > 0.4, `Expected non-blank horizonPPlay[1] lifted above 0.4, got ${recovered.horizonPPlay![1]}`);
+});
+
 
 
 

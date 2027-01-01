@@ -115,7 +115,7 @@ export function buildFeatureStoreIndex(
     if (!pArr) { pArr = []; byPlayerAsc.set(m.playerId, pArr); }
     pArr.push(m);
 
-    const tk = `${m.teamId}:${m.event}`;
+    const tk = `${m.teamId}:${m.event}:${m.opponentId}:${m.wasHome ? 1 : 0}`;
     let ta = teamEventAgg.get(tk);
     if (!ta) {
       ta = { teamId: m.teamId, event: m.event, xG: 0, xGA: 0, starters: new Set<number>() };
@@ -139,7 +139,7 @@ export function buildFeatureStoreIndex(
   }
   for (const [tid, list] of teamMatchStats.entries()) {
     list.sort((a, b) => a.event - b.event);
-    teamCompletedGws.set(tid, list.map((x) => x.event));
+    teamCompletedGws.set(tid, Array.from(new Set(list.map((x) => x.event))).sort((a, b) => a - b));
   }
 
   const teamFixtureTimesMs = new Map<number, number[]>();
@@ -212,9 +212,10 @@ export function extractLagFeatures(
     wasHome: boolean;
     cutoffEvent: number;
     targetKickoffTime: string | null;
+    fallbackValue?: number;
   },
 ): PlayerLagFeatures {
-  const { playerId, teamId, opponentId, wasHome, cutoffEvent, targetKickoffTime } = params;
+  const { playerId, teamId, opponentId, wasHome, cutoffEvent, targetKickoffTime, fallbackValue } = params;
   const histAll = index.byPlayerAsc.get(playerId) ?? [];
   let end = histAll.length;
   while (end > 0 && histAll[end - 1].event >= cutoffEvent) end--;
@@ -231,13 +232,16 @@ export function extractLagFeatures(
     vXA += m.xA;
   }
 
-  // Strictly lagged price (t - 1)
+  // Strictly lagged price (t - 1); fall back to current price in live serving when history omits m.value
   let laggedValue = 0;
   for (let i = end - 1; i >= 0; i--) {
     if (histAll[i].value && histAll[i].value! > 0) {
       laggedValue = histAll[i].value!;
       break;
     }
+  }
+  if (laggedValue <= 0 && fallbackValue !== undefined && Number.isFinite(fallbackValue) && fallbackValue > 0) {
+    laggedValue = fallbackValue;
   }
 
   // Injury-return ramp features: consecutiveGwsMissed & minutesSinceReturn

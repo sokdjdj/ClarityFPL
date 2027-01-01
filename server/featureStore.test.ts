@@ -49,3 +49,44 @@ test('Phase 1.3: featureStore is strictly invariant to mutated future gameweeks 
   assert.equal(fA.daysUntilNextMatch, 3);
   assert.equal(fA.venueMatchCount, 2);
 });
+
+test('Audit Fix: fallbackValue supplies live price when history omits value without overwriting historical value', () => {
+  const liveNoVal = [
+    { ...mkMatch(1, 10, 1, 2, true, 90, 6, 0.4), value: undefined },
+    { ...mkMatch(2, 10, 1, 2, false, 90, 4, 0.3), value: undefined },
+  ];
+  const withVal = [
+    mkMatch(1, 10, 1, 2, true, 90, 6, 0.4, 7.2),
+    mkMatch(2, 10, 1, 2, false, 90, 4, 0.3, 7.4),
+  ];
+  const idxLive = buildFeatureStoreIndex(liveNoVal, fixtures);
+  const idxHist = buildFeatureStoreIndex(withVal, fixtures);
+
+  const fLive = extractLagFeatures(idxLive, {
+    playerId: 10, teamId: 1, opponentId: 2, wasHome: true, cutoffEvent: 4,
+    targetKickoffTime: '2026-08-25T19:45:00Z', fallbackValue: 12.5,
+  } as any);
+  const fHist = extractLagFeatures(idxHist, {
+    playerId: 10, teamId: 1, opponentId: 2, wasHome: true, cutoffEvent: 4,
+    targetKickoffTime: '2026-08-25T19:45:00Z', fallbackValue: 12.5,
+  } as any);
+
+  assert.equal(fLive.laggedValue, 12.5, 'Live serving without m.value must fall back to current price');
+  assert.equal(fHist.laggedValue, 7.4, 'Historical m.value must never be overwritten by fallbackValue');
+});
+
+test('Audit Fix: DGW matches for same team and event stay separate in teamMatchStats (mean, not summed)', () => {
+  const dgwMatches = [
+    mkMatch(1, 10, 1, 2, true, 90, 6, 1.5, 6.0),
+    mkMatch(1, 10, 1, 3, false, 90, 5, 1.5, 6.0),
+    mkMatch(2, 10, 1, 2, false, 90, 4, 1.5, 6.0),
+  ];
+  const idx = buildFeatureStoreIndex(dgwMatches, fixtures);
+  const f = extractLagFeatures(idx, {
+    playerId: 10, teamId: 1, opponentId: 2, wasHome: true, cutoffEvent: 4,
+    targetKickoffTime: '2026-08-25T19:45:00Z',
+  });
+  assert.equal(idx.teamMatchStats.get(1)?.length, 3, 'DGW must produce 2 separate team-match entries + GW2 = 3 total');
+  assert.ok(Math.abs(f.teamXGRoll5 - 1.5) < 1e-6, `Expected per-match mean teamXGRoll5=1.5, got ${f.teamXGRoll5}`);
+  assert.deepEqual(idx.teamCompletedGws.get(1), [1, 2], 'teamCompletedGws must deduplicate DGW event numbers');
+});

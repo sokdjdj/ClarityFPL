@@ -17,10 +17,9 @@ import type {
 import { FPL_2026_27_RULES } from '../scoringConfig';
 import { solveMultiGwTransferPlans, type FplChipName } from '../transferSolver';
 import { fromTenths, toTenths } from './money';
-import { solveMilpCached } from './worker';
+import { runMilpSensitivityCached, solveMilpCached } from './worker';
 import { buildDecisionLayer } from './decisionLayer';
 import { getHighsInstance } from './milpSolver';
-import { runMilpSensitivityAnalysis } from './sensitivity';
 
 export interface OptimizeSquadOptions {
   squadPlayers: PlayerPrediction[];
@@ -136,12 +135,10 @@ export async function enhanceRecommendationWithMilp(
       highsForShadow: highs,
     });
 
-    // Phase 3.2: True perturbed-input MILP sensitivity analysis (replaces post-hoc noise on fixed plans)
+    // Phase 3.2: True perturbed-input MILP sensitivity analysis (worker-thread offloaded & cached)
     if (opts.includeSensitivity !== false && milpResult.candidates.length > 0) {
       try {
-        const sHighs = highs ?? (await getHighsInstance());
-        const sens = runMilpSensitivityAnalysis(
-          sHighs,
+        const sens = await runMilpSensitivityCached(
           {
             squadPlayers: opts.squadPlayers,
             allPlayers: opts.allPlayers,
@@ -153,6 +150,9 @@ export async function enhanceRecommendationWithMilp(
             bankValuePerMillion: opts.bankValuePerMillion ?? 0.1,
           },
           { draws: opts.sensitivityDraws ?? 50, maxTotalMs: 4200, maxPoolSize: 60 },
+          opts.dataTimestamp,
+          opts.useWorker ?? true,
+          opts.scenarioKey,
         );
         for (const pkg of decision.packages) {
           const bKey = pkg.buys.map((b) => b.playerId).sort((a, b) => a - b).join(',');
@@ -195,7 +195,7 @@ export async function enhanceRecommendationWithMilp(
             bankValuePerMillion: opts.bankValuePerMillion ?? 0.1,
             maxAlternatives: 1,
             timeLimitSec: Math.min(6, opts.timeLimitSec ?? 8),
-            maxPoolSize: 90,
+            maxPoolSize: 110,
             mode: 'joint_chips',
             nextGwNumber: opts.nextGwNumber,
             availableChips: availChips,
@@ -217,11 +217,18 @@ export async function enhanceRecommendationWithMilp(
           const w0Chip = wp0?.chipPlayed ?? sched[0].chip;
 
           const chipMoves: TransferMove[] = [];
-          if (wp0 && wp0.chipPlayed === 'wildcard') {
-            const chipIds = new Set(wp0.squadIds);
+          const chipTargetIds =
+            wp0?.chipPlayed === 'wildcard'
+              ? wp0.squadIds
+              : wp0?.chipPlayed === 'freehit'
+                ? (wp0.fhSquadIds ?? [])
+                : [];
+          if (wp0 && chipTargetIds.length > 0 && (wp0.chipPlayed === 'wildcard' || wp0.chipPlayed === 'freehit')) {
+            const rationale = wp0.chipPlayed === 'freehit' ? 'Free Hit swap' : 'Wildcard swap';
+            const chipIds = new Set(chipTargetIds);
             const ownedIds = new Set(opts.squadPlayers.map((p) => p.id));
             const outList = opts.squadPlayers.filter((p) => !chipIds.has(p.id));
-            const inList = wp0.squadIds
+            const inList = chipTargetIds
               .filter((id) => !ownedIds.has(id))
               .map((id) => playerById.get(id))
               .filter((p): p is PlayerPrediction => Boolean(p));
@@ -236,7 +243,7 @@ export async function enhanceRecommendationWithMilp(
                   inPlayer: inP,
                   priceDelta: fromTenths(toTenths(inP.price) - toTenths(sellP)),
                   delta5GwXPts: Number((inP.fiveGwXPts - outP.fiveGwXPts).toFixed(2)),
-                  rationale: `Wildcard swap`,
+                  rationale,
                 });
               }
             }

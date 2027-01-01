@@ -214,7 +214,7 @@ export function solveFplMilpWithInstance(highs: Highs, params: MilpParams): Milp
 
   // Joint multi-chip MILP optimization across distinct gameweeks (WC, FH, BB, TC)
   if (mode === 'joint_chips') {
-    const jointPoolSize = Math.min(params.maxPoolSize ?? 90, 90);
+    const jointPoolSize = Math.min(params.maxPoolSize ?? 110, 110);
     const { candidates: jPool, ownedIds: jOwnedIds } = buildMilpCandidatePool({
       squadPlayers: params.squadPlayers,
       allPlayers: params.allPlayers,
@@ -485,6 +485,11 @@ export function solveFplMilpWithInstance(highs: Highs, params: MilpParams): Milp
         [hitsIdx(w), 1],
         [trIdx(w), -1],
         [ftIdx(w), 1],
+      ]);
+      // hits[w] <= tr[w] (prevent phantom hits)
+      csc.addRow(-INF, 0, [
+        [hitsIdx(w), 1],
+        [trIdx(w), -1],
       ]);
       // ft[w+1] <= ft[w] - tr[w] + hits[w] + 1
       csc.addRow(-INF, 1, [
@@ -920,6 +925,7 @@ function solveJointChipMilp(
   const xBase: number[] = [];
   const sFhBase: number[] = [];
   const psBase: number[] = [];
+  const retainFhBase: number[] = [];
   const lBase: number[] = [];
   const cBase: number[] = [];
   const baBase: number[] = [];
@@ -933,12 +939,20 @@ function solveJointChipMilp(
   const trCol: number[] = [];
   const hitsCol: number[] = [];
 
+  // Initially-owned players with profit (market > sell) need retainFh[k, w] at w >= 1 so
+  // selling them earlier forces Free Hit to pay their market price instead of stale sell price.
+  const profitOwnedIdx: number[] = [];
+  for (let p = 0; p < P; p++) {
+    if (initOwned[p] === 1 && marketTenths[p] > saleValueTenths[p]) profitOwnedIdx.push(p);
+  }
+
   for (let w = 0; w < H; w++) {
     sBase.push(alloc(P));
     bBase.push(alloc(P));
     xBase.push(alloc(P));
     sFhBase.push(fhEligibleWeek[w] ? alloc(P) : -1);
     psBase.push(fhEligibleWeek[w] ? alloc(P) : -1);
+    retainFhBase.push(w >= 1 && fhEligibleWeek[w] && profitOwnedIdx.length > 0 ? alloc(profitOwnedIdx.length) : -1);
     lBase.push(alloc(P));
     cBase.push(alloc(P));
     baBase.push(alloc(P));
@@ -962,6 +976,7 @@ function solveJointChipMilp(
   const xIdx = (p: number, w: number) => xBase[w] + p;
   const sFhIdx = (p: number, w: number) => sFhBase[w] + p;
   const psIdx = (p: number, w: number) => (psBase[w] >= 0 ? psBase[w] + p : sBase[w] + p);
+  const retainFhIdx = (k: number, w: number) => retainFhBase[w] + k;
   const lIdx = (p: number, w: number) => lBase[w] + p;
   const cIdx = (p: number, w: number) => cBase[w] + p;
   const baIdx = (p: number, w: number) => baBase[w] + p;
@@ -991,8 +1006,8 @@ function solveJointChipMilp(
       colUpper[sIdx(p, w)] = 1;
       integrality[sIdx(p, w)] = INT_INT;
 
-      // Buy / sell binaries
-      colCost[bIdx(p, w)] = 0;
+      // Buy / sell binaries (tiny tie-breaker against pointless churn of identical players)
+      colCost[bIdx(p, w)] = -1e-4;
       colLower[bIdx(p, w)] = 0;
       colUpper[bIdx(p, w)] = 1;
       integrality[bIdx(p, w)] = INT_INT;
@@ -1056,10 +1071,21 @@ function solveJointChipMilp(
       integrality[col] = INT_INT;
     }
 
-    // Bank (integer tenths)
-    colCost[bankCol[w]] = isTerminal ? Math.pow(delta, H) * (beta / 10) : 0;
+    // Optional FH retention continuous vars for price-risen owned players at w >= 1
+    if (retainFhBase[w] >= 0) {
+      for (let k = 0; k < profitOwnedIdx.length; k++) {
+        const ri = retainFhIdx(k, w);
+        colCost[ri] = 0;
+        colLower[ri] = 0;
+        colUpper[ri] = 1;
+        integrality[ri] = INT_CONT;
+      }
+    }
+
+    // Bank (integer tenths) — exact parity with normal MILP terminal bank objective & upper bound
+    colCost[bankCol[w]] = isTerminal ? beta / 10 : 0;
     colLower[bankCol[w]] = 0;
-    colUpper[bankCol[w]] = 500;
+    colUpper[bankCol[w]] = Math.max(2000, totalBudgetTenths + 500);
     integrality[bankCol[w]] = INT_CONT;
 
     // Transfers & hits
@@ -1211,9 +1237,26 @@ function solveJointChipMilp(
           csc.addRow(-INF, 0, entries);
         }
       }
-      const fhBudgetEntries: Array<[number, number]> = Array.from({ length: P }, (_, p) => [sFhIdx(p, w), chipCostTenths[p]]);
-      fhBudgetEntries.push([fhCol[w], -totalBudgetTenths]);
-      csc.addRow(-INF, 0, fhBudgetEntries);
+      if (w === 0) {
+        const fhBudgetEntries: Array<[number, number]> = Array.from({ length: P }, (_, p) => [sFhIdx(p, w), chipCostTenths[p]]);
+        fhBudgetEntries.push([fhCol[w], -totalBudgetTenths]);
+        csc.addRow(-INF, 0, fhBudgetEntries);
+      } else {
+        // Exact Free Hit budget at w >= 1: pay marketPrice unless the price-risen player is still owned at w-1
+        const fhBudgetEntries: Array<[number, number]> = Array.from({ length: P }, (_, p) => [sFhIdx(p, w), marketTenths[p]]);
+        if (retainFhBase[w] >= 0) {
+          for (let k = 0; k < profitOwnedIdx.length; k++) {
+            const p = profitOwnedIdx[k];
+            const discount = marketTenths[p] - saleValueTenths[p];
+            const ri = retainFhIdx(k, w);
+            csc.addRow(-INF, 0, [[ri, 1], [sFhIdx(p, w), -1]]);
+            csc.addRow(-INF, 0, [[ri, 1], [sIdx(p, w - 1), -1]]);
+            fhBudgetEntries.push([ri, -discount]);
+          }
+        }
+        fhBudgetEntries.push([fhCol[w], -totalBudgetTenths]);
+        csc.addRow(-INF, 0, fhBudgetEntries);
+      }
     }
 
     // 2. Permanent squad composition & max 3 per club
@@ -1263,6 +1306,12 @@ function solveJointChipMilp(
       [trCol[w], -1],
       [ftCol[w], 1],
       [wcCol[w], 15],
+    ]);
+
+    // hits[w] <= tr[w] (prevent phantom hits)
+    csc.addRow(-INF, 0, [
+      [hitsCol[w], 1],
+      [trCol[w], -1],
     ]);
 
     // Normal FT carry-over: ft[w+1] <= ft[w] - tr[w] + hits[w] + 1 + 15 * (wc[w] + fh[w])

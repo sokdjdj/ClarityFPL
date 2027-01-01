@@ -318,3 +318,25 @@ All experiments were evaluated one at a time on the locked Stage 2 multi-horizon
 - **Unit tests:** `96/96` passing (`npm test`).
 - **TypeScript lint:** `tsc --noEmit` exits `0`.
 - **Production build:** `vite build` succeeds (`669ms`).
+
+---
+
+### Post-Phase-3 Line-by-Line Engine Audit & Fixes
+A line-by-line audit of `git diff main..HEAD` caught and fixed **8 real bugs** (7 live/solver/override bugs + 1 tie-break bug surfaced by the existing `decisionLayer.test.ts` suite), each backed by a test-first regression test:
+
+1. **Live `laggedValue = 0` (`server/featureStore.ts`, `server/fplService.ts`):** `parseLiveElementFixtureMatches` omits `m.value`, blinding both live GBDT models to player price. Added `fallbackValue` on `extractLagFeatures` (used only when historical `m.value` is absent; zero impact on historical evals).
+2. **DGW team-match aggregation (`server/featureStore.ts`):** `buildFeatureStoreIndex` keyed `teamMatchStats` by `${teamId}:${event}`, merging Double Gameweeks into a single summed row. Keyed by `${teamId}:${event}:${opponentId}:${wasHome ? 1 : 0}` and deduplicated `teamCompletedGws`.
+3. **GBDT overwriting FPL injury/doubtful flags (`server/models/index.ts`, `server/fplService.ts`):** Blending `gbdtMinutesModel` (trained without injury flags) onto pre-scaled doubtful probabilities inflated a 50% doubtful starter from `0.45 → 0.79`. Reconstructed healthy-state inputs/features before blending, then re-scaled final probabilities by `availFactor` (and scaled `applyGbdtResidualAdjustment` delta by `availFactor`, with `[0, 4.0]` denominator clamps on `mScale`/`pScale`/`cScale`).
+4. **Cameo-to-starter manual override recovery (`server/fplService.ts`, `src/utils/userOverrides.ts`):** Promoting a 15-minute cameo (`p60Plus = 0`) to an 85-minute starter kept `xCS = 0` and `defCon = 0` and capped `minsScale` at `2.5`. Recomputed `xCS`/`defCon` from conditional probabilities when `p60Plus <= 0.05 && targetP60 > 0.15`, lifted `minsScale` cap for `baseMins < 35`, and lifted non-blank future horizon weeks smoothly when recovering from zero.
+5. **Joint-chip MILP Free Hit `w >= 1` stale selling price (`server/optimizer/milpSolver.ts`):** Players owned at `w = 0` and sold at `w = 0` still paid `saleValueTenths` inside FH at `w >= 1` instead of `marketTenths`. Added `retainFh[k, w]` continuous variables (`retainFh <= sFh[p, w]` and `retainFh <= s[p, w - 1]`) for exact FH budgeting.
+6. **Joint-chip MILP parity & feasibility (`server/optimizer/milpSolver.ts`, `server/optimizer/index.ts`):** Fixed artificial £50m bank cap (`colUpper[bankCol] = 500` → `Math.max(2000, totalBudgetTenths + 500)`), matched terminal bank objective (`beta / 10`), added `bIdx` `-1e-4` tie-breaker, added `hits[w] <= tr[w]` to both normal and joint-chip MILP, raised joint-chip pool cap to `110`, and populated `chipMoves` for Free Hit (`fhSquadIds`).
+7. **Synchronous sensitivity blocking event loop (`server/optimizer/worker.ts`, `server/optimizer/index.ts`):** Added `runMilpSensitivityCached` (worker-thread offload + LRU cache + safe in-process fallback) and replaced synchronous `runMilpSensitivityAnalysis` in `enhanceRecommendationWithMilp`.
+8. **Decision-layer tie-break noise (`server/optimizer/decisionLayer.ts`):** `candidatesForTop.sort` flipped mathematically identical plans (`CostlyEq £0.0m ITB` ahead of `CheaperEq £1.5m ITB`) on noisy MC `stdDev`. Ordered `bankAfter` (`>= 0.1`) before `stdDev` within the `<= 1.0 xPt` tie band and applied `byGainThenBank` to `oneMoves`/`freePkgs`/`hitPkgs`.
+
+#### Final Post-Audit Verification
+- **Unit tests:** `102/102` passing (`npm run verify:all`, `+6` new regression tests).
+- **TypeScript lint:** `tsc --noEmit` exits `0`.
+- **Production build:** `vite build` succeeds (`222ms`).
+- **Full `eval-harness.ts --window season_ewma --gbdt-minutes --gbdt-residuals` vs. `phase1-baseline`:**
+  - `2025/26`: `Playable h1` `2.6526 → 2.6398` (`-0.0128`, 95% GW-CI `[-0.017, -0.009]`), `cum1_5` `7.5570 → 7.5241`, `pStart` Brier `0.1469 → 0.1418`, `p60+` Brier `0.1536 → 0.1482`, `CS` Brier `0.1213 → 0.1207`, `DGW` RMSE `3.7158 → 3.6692` (bias `-0.097 → -0.031`), `£7.0–9.9` bias `-0.272 → -0.179`, Captain `6.60 → 6.771`/GW (`231 → 237`), `CRPS` `1.2030 → 1.1917`.
+  - `2024/25`: `Playable h1` `2.5260 → 2.5157` (`-0.0103`, 95% GW-CI `[-0.014, -0.007]`), `cum1_5` `7.0828 → 7.0577`, `pStart` Brier `0.1485 → 0.1446`, `p60+` Brier `0.1561 → 0.1523`, `CS` Brier `0.1117 → 0.1115`, Top-30/pos `h1` RMSE `3.3994 → 3.3757` (Spearman `0.354 → 0.359`), `DGW` RMSE `4.4376 → 4.3999` (bias `-0.527 → -0.490`), `£7.0–9.9` bias `-0.197 → -0.047`, Captain `8.714 → 9.400`/GW (`305 → 329`), `CRPS` `1.1055 → 1.0971`.
