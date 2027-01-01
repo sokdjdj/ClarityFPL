@@ -49,6 +49,15 @@ import {
   type TeamStrengths,
 } from '../server/predictionEngine';
 import { FPL_2026_27_RULES } from '../server/scoringConfig';
+import { buildFeatureStoreIndex, extractLagFeatures } from '../server/featureStore';
+import {
+  applyGbdtMinutesBlend,
+  applyGbdtResidualAdjustment,
+  buildMinutesFeatureArray,
+  buildResidualFeatureArray,
+  loadGbdtMinutesModel,
+  loadGbdtResidualsModel,
+} from '../server/models/index';
 import type { Position, TimeWindow } from '../src/types/fpl';
 
 const args = process.argv.slice(2);
@@ -58,6 +67,8 @@ const argVal = (k: string, d: string) => {
   return i >= 0 && args[i + 1] ? args[i + 1] : d;
 };
 const isFast = hasFlag('--fast');
+const useGbdtMinutes = hasFlag('--gbdt-minutes');
+const useGbdtResiduals = hasFlag('--gbdt-residuals');
 const label = argVal('--label', 'eval');
 const outPath = argVal('--out', '');
 const mdPath = argVal('--md', '');
@@ -350,6 +361,10 @@ function evaluateSeason(params: {
   const { seasonLabel, allMatches, fixtures, teamIds, maxGW, priorsById, defConDispersions, priorStrengths, hasDefCon, runSimParity } = params;
   const t0 = Date.now();
   const rules = FPL_2026_27_RULES;
+  const gbdtTag = seasonLabel === '2024/25' ? 'eval2425' : 'eval2526';
+  const gbdtMin = useGbdtMinutes ? loadGbdtMinutesModel(path.join(CACHE, `ml-minutes-${gbdtTag}.json`)) : null;
+  const gbdtRes = useGbdtResiduals ? loadGbdtResidualsModel(path.join(CACHE, `ml-residuals-${gbdtTag}.json`)) : null;
+  const fsIdx = gbdtMin || gbdtRes ? buildFeatureStoreIndex(allMatches, fixtures) : null;
 
   const byPlayer = new Map<number, HistoricalPlayerMatch[]>();
   const byEvent = new Map<number, HistoricalPlayerMatch[]>();
@@ -495,9 +510,64 @@ function evaluateSeason(params: {
 
       for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules, h);
 
+      // Phase 2.4: Optional strictly out-of-season GBDT minutes blend (h=1; recomputes minutes-dependent EV chain cleanly)
+      if (gbdtMin && fsIdx && h === 1) {
+        for (const { sample } of built) {
+          if (!sample.isPlayable) continue;
+          const lag = extractLagFeatures(fsIdx, {
+            playerId: sample.playerId, teamId: sample.match.teamId, opponentId: sample.match.opponentId,
+            wasHome: sample.match.wasHome, cutoffEvent: k, targetKickoffTime: sample.match.kickoffTime,
+          });
+          const mf = buildMinutesFeatureArray({
+            position: sample.position, wasHome: sample.match.wasHome,
+            logPStart: sample.fv.pStart, logP60: sample.fv.p60Plus, logPPlay: sample.fv.pPlay,
+            expectedMinutes: sample.fv.expectedMinutes, restDays: sample.fv.restDays,
+            teammatesAheadPosMins: teammatesAheadMap.get(sample.playerId) ?? 0, lag,
+          });
+          const oldPlay = Math.max(0.01, sample.fv.pPlay);
+          const old60 = Math.max(0.01, sample.fv.p60Plus);
+          const oldMins = Math.max(1, sample.fv.expectedMinutes);
+          const blended = applyGbdtMinutesBlend(gbdtMin, mf, { pStart: sample.fv.pStart, p60Plus: sample.fv.p60Plus, pPlay: sample.fv.pPlay }, sample.position === 'GKP' ? 0.95 : 0.93);
+          const newMins = blended.p60Plus * sample.fv.avgMinsWhen60Plus + Math.max(0, blended.pStart - blended.p60Plus) * 52 + Math.max(0, blended.pPlay - blended.pStart) * 20;
+          const mScale = newMins / oldMins;
+          const pScale = blended.pPlay / oldPlay;
+          const cScale = blended.p60Plus / old60;
+          sample.fv.pPlay = blended.pPlay;
+          sample.fv.pStart = blended.pStart;
+          sample.fv.p60Plus = blended.p60Plus;
+          sample.fv.expectedMinutes = newMins;
+          sample.fv.appExpected = blended.pPlay * rules.appearanceUnder60 + blended.p60Plus * (rules.appearance60Plus - rules.appearanceUnder60);
+          sample.fv.xGExpected *= mScale;
+          sample.fv.xAExpected *= mScale;
+          sample.fv.xCSExpected *= cScale;
+          sample.fv.cleanSheetProb = Math.min(0.95, sample.fv.cleanSheetProb * cScale);
+          sample.fv.defConExpected *= cScale;
+          sample.fv.defConProb = Math.min(0.98, sample.fv.defConProb * cScale);
+          sample.fv.savesExpected *= cScale;
+          sample.fv.bonusExpected *= mScale;
+          sample.fv.bonusSavesExpected = sample.fv.bonusExpected + sample.fv.savesExpected;
+          sample.fv.cardsExpected *= pScale;
+          sample.fv.otherEv = (sample.fv.otherEv ?? 0) * mScale;
+          sample.fv.componentSum =
+            sample.fv.appExpected + sample.fv.xGExpected + sample.fv.xAExpected + sample.fv.xCSExpected +
+            sample.fv.defConExpected + sample.fv.savesExpected + sample.fv.bonusExpected +
+            sample.fv.cardsExpected + (sample.fv.otherEv ?? 0);
+        }
+      }
+
       const wRidge = ridgeWByH.get(h) ?? [];
       for (const { sample, priorDesc } of built) {
-        sample.pred = predictFromModel(models[sample.position], sample.fv).expectedPoints;
+        let pred = predictFromModel(models[sample.position], sample.fv).expectedPoints;
+        if (gbdtRes && fsIdx && h === 1 && sample.isPlayable) {
+          const lag = extractLagFeatures(fsIdx, {
+            playerId: sample.playerId, teamId: sample.match.teamId, opponentId: sample.match.opponentId,
+            wasHome: sample.match.wasHome, cutoffEvent: k, targetKickoffTime: sample.match.kickoffTime,
+          });
+          const nFx = targetMatches.filter((x) => x.playerId === sample.playerId).length || 1;
+          const rf = buildResidualFeatureArray({ wasHome: sample.match.wasHome, nFx, yPhysics: pred, fv: sample.fv, lag });
+          pred = applyGbdtResidualAdjustment(gbdtRes, sample.position, pred, rf);
+        }
+        sample.pred = pred;
         const rPred = wRidge.length > 0 ? Math.max(0, dot(wRidge, sample.ridgeX)) : sample.last5;
         ridgePredsBySample.set(sample, rPred);
 

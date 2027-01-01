@@ -2023,6 +2023,8 @@ export function extractPlayerFixtureFeatures(params: {
   teammatesAheadPosMins?: number;
   /** BPS scoring era for re-basing pre-2026/27 historical priors ('legacy' for historical evals, '2026_27' for live serving). */
   bpsRuleEra?: '2026_27' | 'legacy';
+  /** Optional strictly pre-deadline penalty taker order (live FPL API only; never end-of-season CSV in backtests). */
+  penaltiesOrder?: number | null;
 }): FeatureVector {
   const {
     teamId,
@@ -2043,6 +2045,7 @@ export function extractPlayerFixtureFeatures(params: {
     minutesModel = null,
     v5Options,
     bpsRuleEra = 'legacy',
+    penaltiesOrder = null,
     teamRestCache,
     horizon = 1,
     teammatesAheadPosMins = 0,
@@ -2278,8 +2281,23 @@ export function extractPlayerFixtureFeatures(params: {
   const minsFrac = expectedMinutes / 90;
   const minsFracWhenPlaying = pPlay > 0.01 ? clamp(expectedMinutes / (90 * pPlay), 0.13, 1.0) : avgMinsWhenPlaying / 90;
 
+  // Phase 2.2: Explicit penalty decomposition in analytic model when pre-deadline taker order is known
+  // (team avg pen rate ~0.125/match * taker share * 0.78 conversion; non-penalty xG blended cleanly).
   const appExpected = pPlay * rules.appearanceUnder60 + p60Plus * (rules.appearance60Plus - rules.appearanceUnder60);
-  const xGExpected = xGPer90 * minsFrac * rules.goalPoints[position] * attackMatchupMult * finishingMult * goalMult;
+  const penExpectedGoals =
+    position !== 'GKP' && penaltiesOrder === 1
+      ? 0.125 * 0.85 * 0.78 * minsFrac
+      : position !== 'GKP' && penaltiesOrder === 2
+        ? 0.125 * 0.15 * 0.78 * minsFrac
+        : 0;
+  // Slightly trim raw historical xGPer90 by 0.06 when explicitly adding taker pen xG to avoid double-counting past pens
+  const nonPenXGPer90 =
+    penaltiesOrder === 1 && xGPer90 > 0.15
+      ? Math.max(0.05, xGPer90 - 0.06)
+      : xGPer90;
+  const xGExpected =
+    (nonPenXGPer90 * minsFrac * attackMatchupMult * finishingMult * goalMult + penExpectedGoals) *
+    rules.goalPoints[position];
   const assistMult = clamp(physicsScales.assistConversion[position] ?? 1.0, 0.85, 2.2);
   const xAExpected = xAPer90 * minsFrac * rules.assistPoints * attackMatchupMult * assistMult;
 
@@ -3765,12 +3783,29 @@ export function buildCaptainRecommendations(
   lastUpdated: string,
   uncertaintyThreshold = 0.35,
   _jointDraws?: Map<number, JointCaptainDrawSet>,
+  differentialMode = false,
 ): CaptainRecommendationBundle {
   const eligible = pool
     .filter((p) => !p.isBlankNext && p.pPlay > 0.001 && p.nextGwXPts > 0)
     .sort((a, b) => b.nextGwXPts - a.nextGwXPts);
 
-  const pair = selectAnalyticalCaptainPair(eligible);
+  let pair = selectAnalyticalCaptainPair(eligible);
+  // Phase 3.2: Optional (off-by-default) differential tie-breaker strictly on close calls (delta <= uncertaintyThreshold)
+  if (differentialMode && pair && eligible.length >= 2) {
+    const baseBest = pair;
+    let bestDiffCandidate = baseBest.captain;
+    for (const c of eligible.slice(0, 8)) {
+      if (c.id === baseBest.captain.id) continue;
+      if (baseBest.captain.nextGwXPts - c.nextGwXPts <= uncertaintyThreshold && c.ownershipPct < bestDiffCandidate.ownershipPct - 5) {
+        bestDiffCandidate = c;
+      }
+    }
+    if (bestDiffCandidate.id !== baseBest.captain.id) {
+      const vc = eligible.find((p) => p.id !== bestDiffCandidate.id) ?? baseBest.viceCaptain;
+      const pairEV = bestDiffCandidate.nextGwXPts + clamp(1 - bestDiffCandidate.pPlay, 0, 1) * vc.nextGwXPts;
+      pair = { captain: bestDiffCandidate, viceCaptain: vc, pairExpectedPts: round2(pairEV) };
+    }
+  }
   if (!pair) {
     return {
       scope, captain: null, viceCaptain: null, pairExpectedPts: 0,

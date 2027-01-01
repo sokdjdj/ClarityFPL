@@ -408,6 +408,21 @@ export interface CaptainRecommendationBundle {
   candidates: CaptainCandidate[];
 }
 
+export interface UncertainStarterItem {
+  playerId: number;
+  webName: string;
+  teamShort: string;
+  position: Position;
+  price: number;
+  pStart: number;
+  expectedMinutes: number;
+  nextGwXPts: number;
+  evAt90: number;
+  evGainIfNailed: number;
+  inManagerSquad: boolean;
+  news: string;
+}
+
 export interface DashboardPayload {
   seasonLabel: string;
   scoringConfigVersion: string;
@@ -429,6 +444,7 @@ export interface DashboardPayload {
   teams: TeamStanding[];
   mostTransferredIn: PlayerPrediction[];
   mostTransferredOut: PlayerPrediction[];
+  uncertainStarters?: UncertainStarterItem[];
   model: ModelSummary;
 }
 

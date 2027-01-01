@@ -13,6 +13,7 @@ import type {
   SnapshotChangesResponse,
   TeamStanding,
   TimeWindow,
+  UncertainStarterItem,
   UpcomingFixture,
   ValueSource,
   WhatIfScheduleMap,
@@ -52,6 +53,15 @@ import {
 import type { FplChipName } from './transferSolver';
 import { getMultiSeasonPriors, normalizePlayerName, type MultiSeasonPlayerPrior } from './historyArchive';
 import { elementTypeToPosition, FPL_2026_27_RULES } from './scoringConfig';
+import { buildFeatureStoreIndex, extractLagFeatures } from './featureStore';
+import {
+  applyGbdtMinutesBlend,
+  applyGbdtResidualAdjustment,
+  buildMinutesFeatureArray,
+  buildResidualFeatureArray,
+  loadGbdtMinutesModel,
+  loadGbdtResidualsModel,
+} from './models/index';
 
 const FPL_BASE = 'https://fantasy.premierleague.com/api';
 const UA_HEADER = {
@@ -1220,6 +1230,7 @@ export async function getDashboardPayload(
           multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
           horizon: 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0, bpsRuleEra: '2026_27',
+          penaltiesOrder: el.penalties_order ?? null,
         });
         const homeId = fx.isHome ? teamId : fx.opponentId;
         const awayId = fx.isHome ? fx.opponentId : teamId;
@@ -1264,6 +1275,77 @@ export async function getDashboardPayload(
     normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
   }
 
+  // Phase 2.4 & 2.5: Apply Rule-3-validated HistGBDT minutes blend & MID residual stacker on live nextGW
+  const gbdtMinutesModel = loadGbdtMinutesModel();
+  const gbdtResidualsModel = loadGbdtResidualsModel();
+  const liveFsIdx =
+    gbdtMinutesModel || gbdtResidualsModel ? buildFeatureStoreIndex(allMatches, fixtureRecords) : null;
+  if (gbdtMinutesModel && liveFsIdx) {
+    for (const item of pendingPlayers) {
+      const hasRecent = item.prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
+      if (!hasRecent || item.avail.factor <= 0) continue;
+      for (const { fx, fv } of item.nextFxEntries) {
+        const lag = extractLagFeatures(liveFsIdx, {
+          playerId: item.id,
+          teamId: item.teamId,
+          opponentId: fx.opponentId,
+          wasHome: fx.isHome,
+          cutoffEvent: bundle.nextGW,
+          targetKickoffTime: fx.kickoffTime,
+        });
+        const mf = buildMinutesFeatureArray({
+          position: item.position,
+          wasHome: fx.isHome,
+          logPStart: fv.pStart,
+          logP60: fv.p60Plus,
+          logPPlay: fv.pPlay,
+          expectedMinutes: fv.expectedMinutes,
+          restDays: fv.restDays,
+          teammatesAheadPosMins: teammatesAheadMap.get(item.id) ?? 0,
+          lag,
+        });
+        const oldPlay = Math.max(0.01, fv.pPlay);
+        const old60 = Math.max(0.01, fv.p60Plus);
+        const oldMins = Math.max(1, fv.expectedMinutes);
+        const blended = applyGbdtMinutesBlend(
+          gbdtMinutesModel,
+          mf,
+          { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay },
+          item.position === 'GKP' ? 0.95 : 0.93,
+        );
+        const newMins =
+          blended.p60Plus * fv.avgMinsWhen60Plus +
+          Math.max(0, blended.pStart - blended.p60Plus) * 52 +
+          Math.max(0, blended.pPlay - blended.pStart) * 20;
+        const mScale = newMins / oldMins;
+        const pScale = blended.pPlay / oldPlay;
+        const cScale = blended.p60Plus / old60;
+        fv.pPlay = blended.pPlay;
+        fv.pStart = blended.pStart;
+        fv.p60Plus = blended.p60Plus;
+        fv.expectedMinutes = newMins;
+        fv.appExpected =
+          blended.pPlay * FPL_2026_27_RULES.appearanceUnder60 +
+          blended.p60Plus * (FPL_2026_27_RULES.appearance60Plus - FPL_2026_27_RULES.appearanceUnder60);
+        fv.xGExpected *= mScale;
+        fv.xAExpected *= mScale;
+        fv.xCSExpected *= cScale;
+        fv.cleanSheetProb = clamp(fv.cleanSheetProb * cScale, 0, 0.95);
+        fv.defConExpected *= cScale;
+        fv.defConProb = clamp(fv.defConProb * cScale, 0, 0.98);
+        fv.savesExpected *= cScale;
+        fv.bonusExpected *= mScale;
+        fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
+        fv.cardsExpected *= pScale;
+        fv.otherEv = (fv.otherEv ?? 0) * mScale;
+        fv.componentSum =
+          fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected +
+          fv.defConExpected + fv.savesExpected + fv.bonusExpected +
+          fv.cardsExpected + (fv.otherEv ?? 0);
+      }
+    }
+  }
+
   // Pass C: Score normalized nextGW projections, populate 10k match-sim inputs, and build normalized 6-GW horizon
   const refIso = bundle.nextGWDeadline ?? new Date(bundle.fetchedAt).toISOString();
   const horizonFvByPlayer = new Map<number, Array<FeatureVector[]>>();
@@ -1287,6 +1369,7 @@ export async function getDashboardPayload(
           multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
           horizon: offset + 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0, bpsRuleEra: '2026_27',
+          penaltiesOrder: el.penalties_order ?? null,
         });
         weekFvs.push(fv);
         if (hasRecentMinutes) {
@@ -1322,9 +1405,28 @@ export async function getDashboardPayload(
 
     if (!isBlankNext) {
       const fxDists = [];
-      for (const { fv } of nextFxEntries) {
+      for (const { fx, fv } of nextFxEntries) {
         const pred = scoreFixturePrediction(model, fv);
-        nextGwXPts += pred.expectedPoints;
+        let adjPts = pred.expectedPoints;
+        if (gbdtResidualsModel && liveFsIdx && fv.pPlay > 0.001) {
+          const lag = extractLagFeatures(liveFsIdx, {
+            playerId: id,
+            teamId: item.teamId,
+            opponentId: fx.opponentId,
+            wasHome: fx.isHome,
+            cutoffEvent: bundle.nextGW,
+            targetKickoffTime: fx.kickoffTime,
+          });
+          const rf = buildResidualFeatureArray({
+            wasHome: fx.isHome,
+            nFx: nextFxEntries.length,
+            yPhysics: pred.expectedPoints,
+            fv,
+            lag,
+          });
+          adjPts = applyGbdtResidualAdjustment(gbdtResidualsModel, position, pred.expectedPoints, rf);
+        }
+        nextGwXPts += adjPts;
         combinedBreakdown.appearance += pred.breakdown.appearance;
         combinedBreakdown.xG += pred.breakdown.xG;
         combinedBreakdown.xA += pred.breakdown.xA;
@@ -1553,6 +1655,7 @@ export async function getDashboardPayload(
     teams,
     mostTransferredIn,
     mostTransferredOut,
+    uncertainStarters: buildUncertainStartersTriage(players),
     model: {
       ...wf.summary,
       window,
@@ -2189,6 +2292,50 @@ export async function getSnapshotChanges(): Promise<SnapshotChangesResponse> {
   } catch {
     return diffSnapshotChanges(null, bundle.bootstrap, bundle.fixtures);
   }
+}
+
+/**
+ * Phase 2.2: Pre-deadline triage list of uncertain high-EV starters (0.20 <= pStart <= 0.85)
+ * among top-40 EV players or the user's squad, ranked by upside EV gap if confirmed nailed (90').
+ */
+export function buildUncertainStartersTriage(
+  players: PlayerPrediction[],
+  squadIds?: Set<number>,
+  limit = 15,
+): UncertainStarterItem[] {
+  const top40Ids = new Set(
+    [...players]
+      .filter((p) => !p.isBlankNext)
+      .sort((a, b) => b.nextGwXPts - a.nextGwXPts)
+      .slice(0, 40)
+      .map((p) => p.id),
+  );
+  const items: UncertainStarterItem[] = [];
+  for (const p of players) {
+    if (p.isBlankNext) continue;
+    if (p.pStart < 0.2 || p.pStart > 0.85) continue;
+    const inSquad = squadIds ? squadIds.has(p.id) : false;
+    if (!inSquad && !top40Ids.has(p.id)) continue;
+    const scale90 = p.expectedMinutes > 10 ? clamp(90 / p.expectedMinutes, 1.0, 2.8) : 1.5;
+    const evAt90 = round2(clamp(p.nextGwXPts * scale90, 0, 25.0));
+    items.push({
+      playerId: p.id,
+      webName: p.webName,
+      teamShort: p.teamShort,
+      position: p.position,
+      price: p.price,
+      pStart: round2(p.pStart),
+      expectedMinutes: round1(p.expectedMinutes),
+      nextGwXPts: round2(p.nextGwXPts),
+      evAt90,
+      evGainIfNailed: round2(Math.max(0, evAt90 - p.nextGwXPts)),
+      inManagerSquad: inSquad,
+      news: p.news ?? '',
+    });
+  }
+  return items
+    .sort((a, b) => Number(b.inManagerSquad) - Number(a.inManagerSquad) || b.evGainIfNailed - a.evGainIfNailed)
+    .slice(0, limit);
 }
 
 export interface ClubPStartHygieneWarning {
