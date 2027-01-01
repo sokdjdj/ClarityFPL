@@ -2027,6 +2027,10 @@ export function extractPlayerFixtureFeatures(params: {
   bpsRuleEra?: '2026_27' | 'legacy';
   /** Optional strictly pre-deadline penalty taker order (live FPL API only; never end-of-season CSV in backtests). */
   penaltiesOrder?: number | null;
+  /** Optional pre-deadline bookmaker market-implied fixture lambdas (applied strictly at horizon === 1 only). */
+  marketFixtureLambdas?: { lambdaHome: number; lambdaAway: number } | null;
+  /** Market blend weight w in [0, 1]: lambda_blend = (1 - w) * model + w * market. Ignored when horizon >= 2. */
+  marketBlendWeight?: number;
 }): FeatureVector {
   const {
     teamId,
@@ -2048,6 +2052,8 @@ export function extractPlayerFixtureFeatures(params: {
     v5Options,
     bpsRuleEra = 'legacy',
     penaltiesOrder = null,
+    marketFixtureLambdas = null,
+    marketBlendWeight = 0,
     teamRestCache,
     horizon = 1,
     teammatesAheadPosMins = 0,
@@ -2280,10 +2286,28 @@ export function extractPlayerFixtureFeatures(params: {
   const oppAttackFactor = wasHome ? oppStr.attackAway : oppStr.attackHome;
 
   const venueMult = wasHome ? (teamStr.homeAdv ?? 1.06) : (teamStr.awayAdv ?? 0.94);
-  const attackMatchupMult = clamp(oppDefenceFactor * venueMult, 0.65, 1.52);
-  const fxLambdas = wasHome
+  const dcLambdas = wasHome
     ? computeFixtureGoalLambdas(teamStr, oppStr)
     : computeFixtureGoalLambdas(oppStr, teamStr);
+  let fxLambdas = dcLambdas;
+  let marketAttackRatio = 1.0;
+  const effOddsWeight =
+    horizon === 1 && marketFixtureLambdas && Number.isFinite(marketBlendWeight) && marketBlendWeight > 0
+      ? clamp(marketBlendWeight, 0, 1)
+      : 0;
+  if (effOddsWeight > 0 && marketFixtureLambdas) {
+    const bH = Math.max(0.05, (1 - effOddsWeight) * dcLambdas.lambdaHome + effOddsWeight * marketFixtureLambdas.lambdaHome);
+    const bA = Math.max(0.05, (1 - effOddsWeight) * dcLambdas.lambdaAway + effOddsWeight * marketFixtureLambdas.lambdaAway);
+    fxLambdas = { lambdaHome: bH, lambdaAway: bA };
+    const dcTeamAtk = wasHome ? dcLambdas.lambdaHome : dcLambdas.lambdaAway;
+    const blendTeamAtk = wasHome ? bH : bA;
+    marketAttackRatio = clamp(blendTeamAtk / Math.max(0.25, dcTeamAtk), 0.65, 1.45);
+  }
+  const attackMatchupMult = clamp(
+    oppDefenceFactor * venueMult * marketAttackRatio,
+    effOddsWeight > 0 ? 0.55 : 0.65,
+    effOddsWeight > 0 ? 1.95 : 1.52,
+  );
   const expectedTeamGA = wasHome ? fxLambdas.lambdaAway : fxLambdas.lambdaHome;
 
   const minsFrac = expectedMinutes / 90;

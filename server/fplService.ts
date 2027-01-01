@@ -73,6 +73,13 @@ import {
   loadGbdtMinutesModel,
   loadGbdtResidualsModel,
 } from './models/index';
+import {
+  fetchLiveEplMarketOdds,
+  resolveConfiguredOddsBlendWeight,
+} from './oddsService';
+import { matchOddsFixtureToFpl } from './oddsTeamMap';
+import { blendTeamGoalLambdas } from './oddsModel';
+import { computeFixtureGoalLambdas } from './predictionEngine';
 
 const FPL_BASE = 'https://fantasy.premierleague.com/api';
 const UA_HEADER = {
@@ -111,7 +118,11 @@ let inFlightRawBundle: Promise<FplRawBundle> | null = null;
 const finalizedGwLiveCache = new Map<string, any>();
 const LIVE_GW_CACHE_DIR = path.resolve(process.cwd(), '.cache', 'live-gw');
 const LIVE_GW_FETCH_BATCH_SIZE = 5;
-const dashboardCache = new Map<TimeWindow, { payload: DashboardPayload; expiresAt: number }>();
+const dashboardCache = new Map<string, { payload: DashboardPayload; expiresAt: number }>();
+const dashboardCacheKey = (window: TimeWindow, oddsWeightOverride?: number) =>
+  oddsWeightOverride !== undefined && Number.isFinite(oddsWeightOverride)
+    ? `${window}:w=${Number(oddsWeightOverride.toFixed(4))}`
+    : `${window}:w=env`;
 const walkForwardCache = new Map<string, WalkForwardResult>();
 const playerDetailCache = new Map<number, { data: PlayerDetailData; expiresAt: number }>();
 
@@ -835,21 +846,24 @@ function formatSetPieceRoles(el: any): { roles: string[]; primary: string | null
 export async function getDashboardPayload(
   window: TimeWindow = 'season_ewma',
   retrain = false,
+  options?: { oddsWeightOverride?: number },
 ): Promise<DashboardPayload> {
+  const cacheKey = dashboardCacheKey(window, options?.oddsWeightOverride);
   if (retrain) {
     dashboardCache.clear();
     walkForwardCache.clear();
     playerDetailCache.clear();
   } else {
-    const cached = dashboardCache.get(window);
+    const cached = dashboardCache.get(cacheKey);
     if (cached && Date.now() < cached.expiresAt) {
       return cached.payload;
     }
   }
 
-  const [bundle, archive] = await Promise.all([
+  const [bundle, archive, liveOddsBundle] = await Promise.all([
     getRawBundle(retrain),
     getMultiSeasonPriors(false),
+    fetchLiveEplMarketOdds(retrain),
   ]);
   const { bootstrap, allMatches } = bundle;
   const fixtureRecords = buildFixtureRecords(bundle.fixtures);
@@ -1104,6 +1118,48 @@ export async function getDashboardPayload(
     fixtureIdByMatchKey.set(`${fx.event}-${fx.teamH}-${fx.teamA}`, fx.id);
   }
 
+  // Match optional live pre-deadline bookmaker odds to next-GW FPL fixtures (h = 1 ONLY)
+  const fplTeamRefs = teamsRaw.map((t) => ({
+    id: Number(t.id),
+    name: String(t.name ?? ''),
+    shortName: String(t.short_name ?? ''),
+  }));
+  const matchedOdds = liveOddsBundle
+    ? matchOddsFixtureToFpl(liveOddsBundle.fixtures, fplTeamRefs, nextGwFixtureRecords)
+    : null;
+  if (matchedOdds && matchedOdds.unmatchedTeams.length > 0) {
+    console.warn(`[ClarityFPL Odds] Unmatched team names: ${matchedOdds.unmatchedTeams.join(', ')}`);
+  }
+  const matchedOddsCount = matchedOdds?.byFixtureId.size ?? 0;
+  const oddsWeight = resolveConfiguredOddsBlendWeight(matchedOddsCount > 0, options?.oddsWeightOverride);
+  const allOddsBooks = new Set<string>();
+  const oddsFixturesSummary: NonNullable<DashboardPayload['oddsFixtures']> = [];
+  if (matchedOdds && matchedOddsCount > 0) {
+    for (const fx of nextGwFixtureRecords) {
+      const mkt = matchedOdds.byFixtureId.get(fx.id) ?? matchedOdds.byFixtureKey.get(`${fx.teamH}-${fx.teamA}`);
+      if (!mkt) continue;
+      for (const bk of mkt.bookmakers) allOddsBooks.add(bk);
+      const hStr = liveStrengths.get(fx.teamH) ?? { attackHome: 1, attackAway: 1, defenceHome: 1, defenceAway: 1, leagueAvgGoals: 1.38 };
+      const aStr = liveStrengths.get(fx.teamA) ?? { attackHome: 1, attackAway: 1, defenceHome: 1, defenceAway: 1, leagueAvgGoals: 1.38 };
+      const dcL = computeFixtureGoalLambdas(hStr, aStr);
+      const blL = blendTeamGoalLambdas(dcL, mkt.lambdas, oddsWeight);
+      oddsFixturesSummary.push({
+        fixtureId: fx.id,
+        homeTeamId: fx.teamH,
+        awayTeamId: fx.teamA,
+        homeShort: teamShortById.get(fx.teamH) ?? String(fx.teamH),
+        awayShort: teamShortById.get(fx.teamA) ?? String(fx.teamA),
+        modelLambdaHome: round2(dcL.lambdaHome),
+        modelLambdaAway: round2(dcL.lambdaAway),
+        marketLambdaHome: round2(mkt.lambdas.lambdaHome),
+        marketLambdaAway: round2(mkt.lambdas.lambdaAway),
+        blendedLambdaHome: round2(blL.lambdaHome),
+        blendedLambdaAway: round2(blL.lambdaAway),
+        bookmakerCount: mkt.bookmakerCount,
+      });
+    }
+  }
+
   const teamRestCache = new Map<string, ReturnType<typeof computeTeamRestStats>>();
   const teammatesAheadMap = computeTeammatesAheadPosMap(allMatches, bundle.nextGW);
 
@@ -1147,6 +1203,13 @@ export async function getDashboardPayload(
 
     if (!isBlankNext) {
       for (const fx of nextGwFixtures) {
+        const homeId = fx.isHome ? teamId : fx.opponentId;
+        const awayId = fx.isHome ? fx.opponentId : teamId;
+        const fxId = fixtureIdByMatchKey.get(`${fx.event}-${homeId}-${awayId}`);
+        const matchedOdd =
+          (fxId !== undefined ? matchedOdds?.byFixtureId.get(fxId) : undefined) ??
+          matchedOdds?.byFixtureKey.get(`${homeId}-${awayId}`) ??
+          null;
         const fv = extractPlayerFixtureFeatures({
           playerId: id, teamId, position, opponentId: fx.opponentId, wasHome: fx.isHome,
           cutoffEvent: bundle.nextGW, targetKickoffTime: fx.kickoffTime, priorMatches: prior,
@@ -1155,10 +1218,9 @@ export async function getDashboardPayload(
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
           horizon: 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0, bpsRuleEra: '2026_27',
           penaltiesOrder: el.penalties_order ?? null,
+          marketFixtureLambdas: matchedOdd?.lambdas ?? null,
+          marketBlendWeight: matchedOdd ? oddsWeight : 0,
         });
-        const homeId = fx.isHome ? teamId : fx.opponentId;
-        const awayId = fx.isHome ? fx.opponentId : teamId;
-        const fxId = fixtureIdByMatchKey.get(`${fx.event}-${homeId}-${awayId}`);
         nextFxEntries.push({ fx, fxId, fv });
 
         const hasRecentMinutes = prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
@@ -1667,6 +1729,18 @@ export async function getDashboardPayload(
     mostTransferredIn,
     mostTransferredOut,
     uncertainStarters: buildUncertainStartersTriage(players),
+    oddsStatus: {
+      active: matchedOddsCount > 0 && oddsWeight > 0,
+      source: matchedOddsCount > 0 ? 'the-odds-api' : 'none',
+      weight: oddsWeight,
+      region: liveOddsBundle?.region ?? (process.env.ODDS_API_REGION?.trim() || 'eu'),
+      matchedFixtures: matchedOddsCount,
+      totalNextGwFixtures: nextGwFixtureRecords.length,
+      bookmakers: Array.from(allOddsBooks).sort(),
+      fetchedAt: liveOddsBundle?.fetchedAt ?? null,
+      creditsRemaining: liveOddsBundle?.creditsRemaining ?? null,
+    },
+    oddsFixtures: oddsFixturesSummary,
     model: {
       ...wf.summary,
       window,
@@ -1702,7 +1776,7 @@ export async function getDashboardPayload(
   };
 
   const dashTtl = bundle.isLiveGWInProgress ? DASH_LIVE_TTL_MS : DASH_TTL_MS;
-  dashboardCache.set(window, { payload, expiresAt: Date.now() + dashTtl });
+  dashboardCache.set(cacheKey, { payload, expiresAt: Date.now() + dashTtl });
   return payload;
 }
 
@@ -2575,7 +2649,7 @@ export async function analyzeCustomSquad(
 ) {
   // Stale-while-revalidate: serve recently cached dashboard immediately (up to 10 min stale)
   // so interactive pending transfers never block on a full live FPL refetch.
-  const cachedDash = dashboardCache.get(window);
+  const cachedDash = dashboardCache.get(dashboardCacheKey(window));
   let dash: DashboardPayload;
   if (cachedDash && Date.now() < cachedDash.expiresAt + DASH_STALE_MAX_MS) {
     dash = cachedDash.payload;

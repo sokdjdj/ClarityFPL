@@ -1,9 +1,22 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execSync } from 'node:child_process';
 import { getDashboardPayload } from '../server/fplService';
 import { buildCaptainRecommendations } from '../server/predictionEngine';
 
 export const SNAPSHOT_WINDOW = 'season_ewma' as const;
+const SHADOW_ODDS_WEIGHT = 0.5;
+
+function resolveGitCommitSha(): string | null {
+  const envSha = process.env.GITHUB_SHA?.trim();
+  if (envSha) return envSha;
+  try {
+    return execSync('git rev-parse HEAD', { stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 async function main() {
   const dash = await getDashboardPayload(SNAPSHOT_WINDOW, true);
@@ -58,6 +71,29 @@ async function main() {
     throw new Error(`Refusing to overwrite existing immutable snapshot: ${outPath}`);
   }
 
+  // Compute paired shadow projections (w = 0 and pre-registered w = 0.50) using cached FPL + odds data (0 extra credits)
+  const hasMatchedOdds = Boolean(dash.oddsStatus && dash.oddsStatus.matchedFixtures > 0);
+  const noOddsMap = new Map<number, number>();
+  const withOddsMap = new Map<number, number>();
+  let shadowOddsWeightUsed: number | null = null;
+  if (hasMatchedOdds && dash.oddsStatus) {
+    const dashNoOdds =
+      dash.oddsStatus.weight === 0
+        ? dash
+        : await getDashboardPayload(SNAPSHOT_WINDOW, false, { oddsWeightOverride: 0 });
+    for (const p of dashNoOdds.players) noOddsMap.set(p.id, p.nextGwXPts);
+
+    const targetWithWeight = dash.oddsStatus.weight > 0 ? dash.oddsStatus.weight : SHADOW_ODDS_WEIGHT;
+    shadowOddsWeightUsed = targetWithWeight;
+    const dashWithOdds =
+      dash.oddsStatus.weight === targetWithWeight
+        ? dash
+        : await getDashboardPayload(SNAPSHOT_WINDOW, false, { oddsWeightOverride: targetWithWeight });
+    for (const p of dashWithOdds.players) withOddsMap.set(p.id, p.nextGwXPts);
+  } else {
+    for (const p of dash.players) noOddsMap.set(p.id, p.nextGwXPts);
+  }
+
   // Capture raw pre-deadline transfer counters & ownership from official bootstrap-static
   const rawCountersById = new Map<
     number,
@@ -87,8 +123,10 @@ async function main() {
   const captainBundle = buildCaptainRecommendations(dash.players, 'all', dash.lastSyncedAt);
 
   const snapshot = {
-    tag: 'v5.2-immutable',
+    tag: 'v6.1-immutable',
+    gitCommitSha: resolveGitCommitSha(),
     modelName: dash.model.modelName,
+    window: SNAPSHOT_WINDOW,
     isPreDeadline,
     capturedAt: new Date(nowMs).toISOString(),
     minutesBeforeDeadline: Math.round((deadlineMs - nowMs) / 60_000),
@@ -99,6 +137,9 @@ async function main() {
     currentCompletedGW: dash.currentCompletedGW,
     isLiveGWInProgress: dash.isLiveGWInProgress,
     playerCount: dash.players.length,
+    oddsStatus: dash.oddsStatus ?? null,
+    shadowOddsWeight: shadowOddsWeightUsed,
+    oddsFixtures: dash.oddsFixtures ?? [],
     captainRecommendation: {
       captainId: captainBundle.captain?.player.id ?? null,
       captainName: captainBundle.captain?.player.webName ?? null,
@@ -128,11 +169,15 @@ async function main() {
         nextOpponentLabel: p.nextOpponentLabel,
         isBlankNext: p.isBlankNext,
         isDgwNext: p.isDgwNext,
+        hasMultiSeasonPrior: p.hasMultiSeasonPrior,
         pPlay: p.pPlay,
         pStart: p.pStart,
         p60Plus: p.p60Plus,
+        cleanSheetProb: p.cleanSheetProb,
         expectedMinutes: p.expectedMinutes,
         nextGwXPts: p.nextGwXPts,
+        nextGwXPtsNoOdds: noOddsMap.get(p.id) ?? p.nextGwXPts,
+        nextGwXPtsWithOdds: withOddsMap.has(p.id) ? withOddsMap.get(p.id)! : null,
         fiveGwXPts: p.fiveGwXPts,
         horizonGwXPts: p.horizonGwXPts,
         simMeanXPts: p.simMeanXPts,
@@ -145,10 +190,33 @@ async function main() {
     }),
   };
 
+  const jsonStr = JSON.stringify(snapshot, null, 2);
   // Write-once flag 'wx' guarantees no existing snapshot can ever be clobbered
-  fs.writeFileSync(outPath, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', flag: 'wx' });
+  fs.writeFileSync(outPath, jsonStr, { encoding: 'utf8', flag: 'wx' });
+
+  // Append SHA-256 entry to snapshots/manifest.json for tamper detection in score-holdout.ts
+  const sha256 = crypto.createHash('sha256').update(jsonStr).digest('hex');
+  const manifestPath = path.join(snapDir, 'manifest.json');
+  let manifest: Record<string, { targetGW: number; capturedAt: string; deadline: string; sha256: string }> = {};
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch {
+      manifest = {};
+    }
+  }
+  manifest[fileName] = {
+    targetGW: dash.nextGW,
+    capturedAt: snapshot.capturedAt,
+    deadline: deadlineIso,
+    sha256,
+  };
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
   console.log(
-    `Saved IMMUTABLE ${isPreDeadline ? 'PRE-DEADLINE' : 'POST-DEADLINE'} snapshot for GW${dash.nextGW} (${dash.players.length} players, ${snapshot.minutesBeforeDeadline} mins before deadline ${deadlineIso}) -> ${outPath}`,
+    `Saved IMMUTABLE ${isPreDeadline ? 'PRE-DEADLINE' : 'POST-DEADLINE'} snapshot for GW${dash.nextGW} ` +
+      `(${dash.players.length} players, odds=${dash.oddsStatus?.active ? `w=${dash.oddsStatus.weight} (${dash.oddsStatus.matchedFixtures} fx)` : 'off'}, ` +
+      `${snapshot.minutesBeforeDeadline} mins before deadline ${deadlineIso}) -> ${outPath}`,
   );
 }
 

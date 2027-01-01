@@ -13,6 +13,7 @@
     "test": "tsx --test server/scoringConfig.test.ts server/availabilityArchive.test.ts server/oddsModel.test.ts server/featureStore.test.ts server/gbdtInference.test.ts server/predictionEngine.test.ts src/utils/squadOptimizer.test.ts server/optimizer/state.test.ts server/optimizer/milpSolver.test.ts server/optimizer/decisionLayer.test.ts server/optimizer/sensitivity.test.ts",
     "verify:all": "npm test && npm run lint",
     "snapshot:gw": "tsx scripts/snapshot-gw.ts",
+    "score:holdout": "tsx scripts/score-holdout.ts",
     "monitor:6gw": "tsx scripts/monitor-6gw.ts"
   },
   "dependencies": {
