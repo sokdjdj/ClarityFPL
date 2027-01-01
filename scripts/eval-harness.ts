@@ -31,11 +31,13 @@ import {
   fitMinutesLogisticModel,
   horizonBucketOf,
   isFixtureOfficial,
+  isReturningRegularPlayer,
   negBinTailProb,
   normalizeClubStartProbs,
   pairedGwBootstrapRmseDiff,
   poissonFloorDiv,
   predictFromModel,
+  recomputeFromMinutes,
   scoreFixturePrediction,
   simulateMatchFixture10k,
   spearmanCorrelation,
@@ -51,10 +53,19 @@ import {
 import { FPL_2026_27_RULES } from '../server/scoringConfig';
 import { buildFeatureStoreIndex, extractLagFeatures } from '../server/featureStore';
 import {
+  deriveAvailabilityFactorFromRecord,
+  deriveHorizonAvailabilityFactor,
+  extractAvailabilityFeatureMap,
+  loadAvailabilityArchive,
+} from '../server/availabilityArchive';
+import {
   applyGbdtMinutesBlend,
   applyGbdtResidualAdjustment,
+  buildHorizonMinutesFeatureArray,
   buildMinutesFeatureArray,
   buildResidualFeatureArray,
+  horizonMinutesBucketOf,
+  loadGbdtHorizonMinutesModel,
   loadGbdtMinutesModel,
   loadGbdtResidualsModel,
 } from '../server/models/index';
@@ -68,7 +79,15 @@ const argVal = (k: string, d: string) => {
 };
 const isFast = hasFlag('--fast');
 const useGbdtMinutes = hasFlag('--gbdt-minutes');
+const useGbdtHorizonMinutes = hasFlag('--gbdt-horizon-minutes');
 const useGbdtResiduals = hasFlag('--gbdt-residuals');
+const useAvail48h = hasFlag('--avail-48h');
+const disableAvail = hasFlag('--no-avail');
+const minutesBeforeNorm = !hasFlag('--minutes-after-norm');
+const minutesFileOverride = argVal('--minutes-file', '');
+const horizonMinutesFileOverride = argVal('--horizon-minutes-file', '');
+const residualsFileOverride = argVal('--residuals-file', '');
+const disableReturningNorm = hasFlag('--disable-returning-norm');
 const label = argVal('--label', 'eval');
 const outPath = argVal('--out', '');
 const mdPath = argVal('--md', '');
@@ -277,6 +296,9 @@ interface HorizonEvalSample {
   playerId: number;
   position: Position;
   isPlayable: boolean; // strictly pre-deadline observable: minutes > 0 in [k-4, k-1]
+  isAllAvailable: boolean; // prior.length > 0 && availFactor > 0
+  isReturningRegular: boolean; // Task 1 slice
+  availFactor: number;
   pred: number;
   last5: number;
   ridgeX: number[];
@@ -361,10 +383,22 @@ function evaluateSeason(params: {
   const { seasonLabel, allMatches, fixtures, teamIds, maxGW, priorsById, defConDispersions, priorStrengths, hasDefCon, runSimParity } = params;
   const t0 = Date.now();
   const rules = FPL_2026_27_RULES;
+  const seasonSlug: '2425' | '2526' = seasonLabel === '2024/25' ? '2425' : '2526';
+  const availArchive = disableAvail ? null : loadAvailabilityArchive(seasonSlug, useAvail48h ? '48h' : 'near');
   const gbdtTag = seasonLabel === '2024/25' ? 'eval2425' : 'eval2526';
-  const gbdtMin = useGbdtMinutes ? loadGbdtMinutesModel(path.join(CACHE, `ml-minutes-${gbdtTag}.json`)) : null;
-  const gbdtRes = useGbdtResiduals ? loadGbdtResidualsModel(path.join(CACHE, `ml-residuals-${gbdtTag}.json`)) : null;
-  const fsIdx = gbdtMin || gbdtRes ? buildFeatureStoreIndex(allMatches, fixtures) : null;
+  const gbdtMinPath = minutesFileOverride
+    ? minutesFileOverride.replace('{tag}', gbdtTag)
+    : path.join(CACHE, `ml-minutes-${gbdtTag}.json`);
+  const gbdtHzPath = horizonMinutesFileOverride
+    ? horizonMinutesFileOverride.replace('{tag}', gbdtTag)
+    : path.join(CACHE, `ml-horizon-${gbdtTag}.json`);
+  const gbdtResPath = residualsFileOverride
+    ? residualsFileOverride.replace('{tag}', gbdtTag)
+    : path.join(CACHE, `ml-residuals-${gbdtTag}.json`);
+  const gbdtMin = useGbdtMinutes ? loadGbdtMinutesModel(gbdtMinPath) : null;
+  const gbdtHz = useGbdtHorizonMinutes ? loadGbdtHorizonMinutesModel(gbdtHzPath) : null;
+  const gbdtRes = useGbdtResiduals ? loadGbdtResidualsModel(gbdtResPath) : null;
+  const fsIdx = gbdtMin || gbdtHz || gbdtRes ? buildFeatureStoreIndex(allMatches, fixtures) : null;
 
   const byPlayer = new Map<number, HistoricalPlayerMatch[]>();
   const byEvent = new Map<number, HistoricalPlayerMatch[]>();
@@ -401,7 +435,7 @@ function evaluateSeason(params: {
   const ridgePredsBySample = new WeakMap<HorizonEvalSample, number>();
 
   // Cumulative 1-5 tracking per (deadlineGW, playerId)
-  const cum15: Array<{ gw: number; isPlayable: boolean; pred: number; last5: number; ridge: number; actual: number }> = [];
+  const cum15: Array<{ gw: number; isPlayable: boolean; isAllAvailable: boolean; pred: number; last5: number; ridge: number; actual: number }> = [];
 
   const maxH = 6;
   let lastMinutesModel: MinutesLogisticModel | null = null;
@@ -467,12 +501,13 @@ function evaluateSeason(params: {
 
     // Always build h=1..6 training pairs for horizon minutes models (targetGW < future deadlines only)
     const hMaxThisK = Math.min(maxH, maxGW - k + 1);
-    const perPlayerCum = new Map<number, { isPlayable: boolean; pred: number; last5: number; ridge: number; actual: number; count: number }>();
+    const perPlayerCum = new Map<number, { isPlayable: boolean; isAllAvailable: boolean; pred: number; last5: number; ridge: number; actual: number; count: number }>();
+    const availSnap = availArchive?.gws[String(k)] ?? null;
 
     for (let h = 1; h <= hMaxThisK; h++) {
       const targetGW = k + h - 1;
       const targetMatches = byEvent.get(targetGW) ?? [];
-      const built: Array<{ sample: HorizonEvalSample; priorDesc: HistoricalPlayerMatch[] }> = [];
+      const built: Array<{ sample: HorizonEvalSample; priorDesc: HistoricalPlayerMatch[]; availRec: any; baseFvProbs: { pStart: number; p60Plus: number; pPlay: number; expectedMinutes: number } }> = [];
       const normGroups = new Map<string, Array<{ position: Position; fv: FeatureVector }>>();
 
       for (const m of targetMatches) {
@@ -480,6 +515,22 @@ function evaluateSeason(params: {
         const prior = pHist.filter((x) => x.event < k);
         if (prior.length === 0) continue;
         const isPlayable = prior.some((x) => x.event >= k - 4 && x.minutes > 0);
+        const isReturning = !isPlayable && m.position !== 'GKP' && isReturningRegularPlayer(prior, k);
+        const availRec = availSnap?.byCode[String(m.playerId)] ?? null;
+        const availFactor = availArchive ? deriveAvailabilityFactorFromRecord(availRec) : 1.0;
+        const horizonAvail =
+          h === 1
+            ? availFactor
+            : availArchive
+              ? deriveHorizonAvailabilityFactor(
+                  { status: availRec?.status ?? 'a', news: availRec?.news ?? '' },
+                  availFactor,
+                  m.kickoffTime,
+                  h - 1,
+                  availSnap?.deadlineIso ?? null,
+                )
+              : 1.0;
+        const isAllAvailable = horizonAvail > 0;
         // For training-only GWs (k < 4 or skipped in --fast), only process playable rows
         if (!shouldEvalK && !isPlayable) continue;
 
@@ -490,7 +541,10 @@ function evaluateSeason(params: {
           multiSeasonPrior: priorsById.get(m.playerId) ?? null,
           defConDispersions, physicsScales: scales, minutesModel, teamRestCache,
           horizon: h, teammatesAheadPosMins: teammatesAheadMap.get(m.playerId) ?? 0,
+          liveAvailabilityFactor: horizonAvail,
+          penaltiesOrder: availRec?.penOrder ?? null,
         });
+        const baseFvProbs = { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay, expectedMinutes: fv.expectedMinutes };
         const priorDesc = [...prior].sort((a, b) => b.event - a.event);
         const recent5 = priorDesc.slice(0, 5);
         const last5 = recent5.length > 0 ? mean(recent5.map((x) => x.totalPoints)) : 0;
@@ -498,74 +552,102 @@ function evaluateSeason(params: {
 
         const sample: HorizonEvalSample = {
           deadlineGW: k, targetGW, horizon: h, playerId: m.playerId, position: m.position,
-          isPlayable, pred: 0, last5, ridgeX, actual: m.totalPoints, fv, match: m,
+          isPlayable, isAllAvailable, isReturningRegular: isReturning, availFactor: horizonAvail,
+          pred: 0, last5, ridgeX, actual: m.totalPoints, fv, match: m,
         };
-        built.push({ sample, priorDesc });
-        if (isPlayable) {
+        built.push({ sample, priorDesc, availRec, baseFvProbs });
+        const includeInNorm = disableReturningNorm ? isPlayable : (isPlayable || isReturning);
+        if (includeInNorm) {
           const nk = `${m.teamId}:${m.opponentId}:${m.wasHome ? 1 : 0}`;
           const grp = normGroups.get(nk);
           if (grp) grp.push({ position: m.position, fv }); else normGroups.set(nk, [{ position: m.position, fv }]);
         }
       }
 
-      for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules, h);
-
-      // Phase 2.4: Optional strictly out-of-season GBDT minutes blend (h=1; recomputes minutes-dependent EV chain cleanly)
-      if (gbdtMin && fsIdx && h === 1) {
-        for (const { sample } of built) {
-          if (!sample.isPlayable) continue;
-          const lag = extractLagFeatures(fsIdx, {
-            playerId: sample.playerId, teamId: sample.match.teamId, opponentId: sample.match.opponentId,
-            wasHome: sample.match.wasHome, cutoffEvent: k, targetKickoffTime: sample.match.kickoffTime,
-          });
-          const mf = buildMinutesFeatureArray({
-            position: sample.position, wasHome: sample.match.wasHome,
-            logPStart: sample.fv.pStart, logP60: sample.fv.p60Plus, logPPlay: sample.fv.pPlay,
-            expectedMinutes: sample.fv.expectedMinutes, restDays: sample.fv.restDays,
-            teammatesAheadPosMins: teammatesAheadMap.get(sample.playerId) ?? 0, lag,
-          });
-          const oldPlay = Math.max(0.01, sample.fv.pPlay);
-          const old60 = Math.max(0.01, sample.fv.p60Plus);
-          const oldMins = Math.max(1, sample.fv.expectedMinutes);
-          const blended = applyGbdtMinutesBlend(gbdtMin, mf, { pStart: sample.fv.pStart, p60Plus: sample.fv.p60Plus, pPlay: sample.fv.pPlay }, sample.position === 'GKP' ? 0.95 : 0.93);
-          const newMins = blended.p60Plus * sample.fv.avgMinsWhen60Plus + Math.max(0, blended.pStart - blended.p60Plus) * 52 + Math.max(0, blended.pPlay - blended.pStart) * 20;
-          const mScale = newMins / oldMins;
-          const pScale = blended.pPlay / oldPlay;
-          const cScale = blended.p60Plus / old60;
-          sample.fv.pPlay = blended.pPlay;
-          sample.fv.pStart = blended.pStart;
-          sample.fv.p60Plus = blended.p60Plus;
-          sample.fv.expectedMinutes = newMins;
-          sample.fv.appExpected = blended.pPlay * rules.appearanceUnder60 + blended.p60Plus * (rules.appearance60Plus - rules.appearanceUnder60);
-          sample.fv.xGExpected *= mScale;
-          sample.fv.xAExpected *= mScale;
-          sample.fv.xCSExpected *= cScale;
-          sample.fv.cleanSheetProb = Math.min(0.95, sample.fv.cleanSheetProb * cScale);
-          sample.fv.defConExpected *= cScale;
-          sample.fv.defConProb = Math.min(0.98, sample.fv.defConProb * cScale);
-          sample.fv.savesExpected *= cScale;
-          sample.fv.bonusExpected *= mScale;
-          sample.fv.bonusSavesExpected = sample.fv.bonusExpected + sample.fv.savesExpected;
-          sample.fv.cardsExpected *= pScale;
-          sample.fv.otherEv = (sample.fv.otherEv ?? 0) * mScale;
-          sample.fv.componentSum =
-            sample.fv.appExpected + sample.fv.xGExpected + sample.fv.xAExpected + sample.fv.xCSExpected +
-            sample.fv.defConExpected + sample.fv.savesExpected + sample.fv.bonusExpected +
-            sample.fv.cardsExpected + (sample.fv.otherEv ?? 0);
+      const runGbdtMinutesPass = () => {
+        if (!fsIdx) return;
+        if (h === 1 && gbdtMin) {
+          for (const { sample, availRec } of built) {
+            const inGate = disableReturningNorm ? sample.isPlayable : (sample.isPlayable || sample.isReturningRegular);
+            if (!inGate) continue;
+            const lag = extractLagFeatures(fsIdx, {
+              playerId: sample.playerId, teamId: sample.match.teamId, opponentId: sample.match.opponentId,
+              wasHome: sample.match.wasHome, cutoffEvent: k, targetKickoffTime: sample.match.kickoffTime,
+            });
+            const avFeats = extractAvailabilityFeatureMap(availRec, availSnap?.totalPlayers ?? 0, lag.laggedValue);
+            const mf = buildMinutesFeatureArray({
+              position: sample.position, wasHome: sample.match.wasHome,
+              logPStart: sample.fv.pStart, logP60: sample.fv.p60Plus, logPPlay: sample.fv.pPlay,
+              expectedMinutes: sample.fv.expectedMinutes, restDays: sample.fv.restDays,
+              teammatesAheadPosMins: teammatesAheadMap.get(sample.playerId) ?? 0, lag,
+              availability: avFeats,
+              isReturningRegular: sample.isReturningRegular ? 1 : 0,
+              featureNames: gbdtMin.started?.model.featureNames,
+            });
+            const blended = applyGbdtMinutesBlend(
+              gbdtMin,
+              mf,
+              { pStart: sample.fv.pStart, p60Plus: sample.fv.p60Plus, pPlay: sample.fv.pPlay },
+              sample.position === 'GKP' ? 0.95 : 0.93,
+              sample.availFactor,
+            );
+            recomputeFromMinutes(sample.fv, blended, rules);
+          }
+        } else if (h >= 2 && gbdtHz) {
+          const bk = horizonMinutesBucketOf(h);
+          const hzBundle = bk ? gbdtHz[bk] : undefined;
+          if (!hzBundle) return;
+          for (const { sample, availRec } of built) {
+            const inGate = disableReturningNorm ? sample.isPlayable : (sample.isPlayable || sample.isReturningRegular);
+            if (!inGate) continue;
+            const lag = extractLagFeatures(fsIdx, {
+              playerId: sample.playerId, teamId: sample.match.teamId, opponentId: sample.match.opponentId,
+              wasHome: sample.match.wasHome, cutoffEvent: k, targetKickoffTime: sample.match.kickoffTime,
+            });
+            const avFeats = extractAvailabilityFeatureMap(availRec, availSnap?.totalPlayers ?? 0, lag.laggedValue);
+            const hf = buildHorizonMinutesFeatureArray({
+              position: sample.position, wasHome: sample.match.wasHome, horizon: h,
+              logPStart: sample.fv.pStart, logP60: sample.fv.p60Plus, logPPlay: sample.fv.pPlay,
+              expectedMinutes: sample.fv.expectedMinutes,
+              targetKickoffIso: sample.match.kickoffTime,
+              referenceIso: availSnap?.deadlineIso ?? null,
+              horizonAvailFactor: sample.availFactor,
+              availability: avFeats,
+              news: String(availRec?.news ?? ''),
+              isReturningRegular: sample.isReturningRegular ? 1 : 0,
+              lag,
+            });
+            const blended = applyGbdtMinutesBlend(
+              hzBundle,
+              hf,
+              { pStart: sample.fv.pStart, p60Plus: sample.fv.p60Plus, pPlay: sample.fv.pPlay },
+              sample.position === 'GKP' ? 0.95 : 0.93,
+              sample.availFactor,
+            );
+            recomputeFromMinutes(sample.fv, blended, rules);
+          }
         }
+      };
+
+      if (minutesBeforeNorm) {
+        runGbdtMinutesPass();
+        for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules, h);
+      } else {
+        for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules, h);
+        runGbdtMinutesPass();
       }
 
       const wRidge = ridgeWByH.get(h) ?? [];
       for (const { sample, priorDesc } of built) {
         let pred = predictFromModel(models[sample.position], sample.fv).expectedPoints;
-        if (gbdtRes && fsIdx && h === 1 && sample.isPlayable) {
+        if (gbdtRes && fsIdx && h === 1 && (sample.isPlayable || (!disableReturningNorm && sample.isReturningRegular))) {
           const lag = extractLagFeatures(fsIdx, {
             playerId: sample.playerId, teamId: sample.match.teamId, opponentId: sample.match.opponentId,
             wasHome: sample.match.wasHome, cutoffEvent: k, targetKickoffTime: sample.match.kickoffTime,
           });
           const nFx = targetMatches.filter((x) => x.playerId === sample.playerId).length || 1;
           const rf = buildResidualFeatureArray({ wasHome: sample.match.wasHome, nFx, yPhysics: pred, fv: sample.fv, lag });
-          pred = applyGbdtResidualAdjustment(gbdtRes, sample.position, pred, rf);
+          pred = applyGbdtResidualAdjustment(gbdtRes, sample.position, pred, rf, sample.availFactor);
         }
         sample.pred = pred;
         const rPred = wRidge.length > 0 ? Math.max(0, dot(wRidge, sample.ridgeX)) : sample.last5;
@@ -574,7 +656,7 @@ function evaluateSeason(params: {
         if (shouldEvalK) {
           samplesByH.get(h)!.push(sample);
           if (h <= 5 && k + 4 <= maxGW) {
-            const cur = perPlayerCum.get(sample.playerId) ?? { isPlayable: sample.isPlayable, pred: 0, last5: 0, ridge: 0, actual: 0, count: 0 };
+            const cur = perPlayerCum.get(sample.playerId) ?? { isPlayable: sample.isPlayable, isAllAvailable: sample.isAllAvailable, pred: 0, last5: 0, ridge: 0, actual: 0, count: 0 };
             cur.pred += sample.pred;
             cur.last5 += sample.last5;
             cur.ridge += rPred;
@@ -614,7 +696,7 @@ function evaluateSeason(params: {
 
     if (shouldEvalK && k + 4 <= maxGW) {
       for (const v of perPlayerCum.values()) {
-        if (v.count >= 4) cum15.push({ gw: k, isPlayable: v.isPlayable, pred: v.pred, last5: v.last5, ridge: v.ridge, actual: v.actual });
+        if (v.count >= 4) cum15.push({ gw: k, isPlayable: v.isPlayable, isAllAvailable: v.isAllAvailable, pred: v.pred, last5: v.last5, ridge: v.ridge, actual: v.actual });
       }
     }
   }
@@ -654,13 +736,17 @@ function evaluateSeason(params: {
     };
   };
 
-  const horizons: Record<string, Record<string, unknown>> = { Playable: {}, All: {} };
-  for (const pop of ['Playable', 'All'] as const) {
+  const horizons: Record<string, Record<string, unknown>> = { Playable: {}, AllAvailable: {}, All: {} };
+  for (const pop of ['Playable', 'AllAvailable', 'All'] as const) {
     for (let h = 1; h <= maxH; h++) {
-      const sub = (samplesByH.get(h) ?? []).filter((r) => (pop === 'Playable' ? r.isPlayable : true));
+      const sub = (samplesByH.get(h) ?? []).filter((r) =>
+        pop === 'Playable' ? r.isPlayable : pop === 'AllAvailable' ? r.isAllAvailable : true,
+      );
       horizons[pop][`h${h}`] = summarizeGroup(sub);
     }
-    const cSub = cum15.filter((c) => (pop === 'Playable' ? c.isPlayable : true));
+    const cSub = cum15.filter((c) =>
+      pop === 'Playable' ? c.isPlayable : pop === 'AllAvailable' ? c.isAllAvailable : true,
+    );
     const cByGw = new Map<number, { sqM: number[]; sqR: number[] }>();
     for (const c of cSub) {
       const g = cByGw.get(c.gw) ?? { sqM: [], sqR: [] };
@@ -958,15 +1044,36 @@ function evaluateSeason(params: {
     },
   };
 
+  const h1AllAvailable = h1All.filter((r) => r.isAllAvailable);
+  const h1Returning = h1All.filter((r) => r.isReturningRegular && r.availFactor > 0);
+  const returningSlice = {
+    n: h1Returning.length,
+    rmse: r4(rmseOf(h1Returning.map((r) => r.pred), h1Returning.map((r) => r.actual))),
+    bias: r3(mean(h1Returning.map((r) => r.pred)) - mean(h1Returning.map((r) => r.actual))),
+    pStartBrier: brier(h1Returning, (r) => r.fv.pStart, (r) => (r.match.starts > 0 ? 1 : 0)),
+    pPlayBrier: brier(h1Returning, (r) => r.fv.pPlay, (r) => (r.match.minutes > 0 ? 1 : 0)),
+    actualStartRate: r3(mean(h1Returning.map((r) => (r.match.starts > 0 ? 1 : 0)))),
+    actualPlayRate: r3(mean(h1Returning.map((r) => (r.match.minutes > 0 ? 1 : 0)))),
+  };
+  const allAvailProbMetrics = {
+    pStart: brier(h1AllAvailable, (r) => r.fv.pStart, (r) => (r.match.starts > 0 ? 1 : 0)),
+    p60Plus: brier(h1AllAvailable, (r) => r.fv.p60Plus, (r) => (r.match.minutes >= 60 ? 1 : 0)),
+    pPlay: brier(h1AllAvailable, (r) => r.fv.pPlay, (r) => (r.match.minutes > 0 ? 1 : 0)),
+  };
+
   return {
     season: seasonLabel,
-    reconstructionStatus: 'partial reconstruction (no historical injury flags)',
+    reconstructionStatus: availArchive
+      ? `pre-deadline fplcache (${useAvail48h ? 'T-48h' : 'near-deadline'}, ${availArchive.gwCount} GWs)`
+      : 'no availability archive (flags off)',
     runtimeSec: r3((Date.now() - t0) / 1000),
     horizons,
     h1ByPositionPlayable: byPosH1,
     oracleMinutes: oracleByPos,
     h1Distributional: distByPos,
     probabilityMetrics: probMetrics,
+    allAvailProbabilityMetrics: allAvailProbMetrics,
+    returningSlice,
     scoreboard,
     simParityLikelyStarters: simParity,
   };
@@ -1018,13 +1125,31 @@ function buildMarkdown(report: any): string {
       }
       if (s.probabilityMetrics) {
         const pm = s.probabilityMetrics;
-        lines.push('', `- **Brier:** pStart \`${pm.pStart.brier}\` (skill \`${pm.pStart.skill}\`), p60+ \`${pm.p60Plus.brier}\` (skill \`${pm.p60Plus.skill}\`), CS(GKP/DEF) \`${pm.cleanSheetDefGkp.brier}\` (skill \`${pm.cleanSheetDefGkp.skill}\`)`);
+        lines.push('', `- **Brier (Playable):** pStart \`${pm.pStart.brier}\` (skill \`${pm.pStart.skill}\`), p60+ \`${pm.p60Plus.brier}\` (skill \`${pm.p60Plus.skill}\`), pPlay \`${pm.pPlay.brier}\` (skill \`${pm.pPlay.skill}\`), CS(GKP/DEF) \`${pm.cleanSheetDefGkp.brier}\` (skill \`${pm.cleanSheetDefGkp.skill}\`)`);
+      }
+      if (s.horizons?.AllAvailable?.h1) {
+        const aa = s.horizons.AllAvailable.h1;
+        const ap = s.allAvailProbabilityMetrics;
+        lines.push(`- **AllAvailable h1:** n=\`${aa.n}\`, RMSE \`${aa.rmse}\`, Bias \`${aa.bias}\`, pStart Brier \`${ap.pStart.brier}\`, p60+ \`${ap.p60Plus.brier}\`, pPlay \`${ap.pPlay.brier}\``);
+      }
+      if (s.returningSlice && s.returningSlice.n > 0) {
+        const rs = s.returningSlice;
+        lines.push(`- **ReturningRegular (fit):** n=\`${rs.n}\`, RMSE \`${rs.rmse}\`, Bias \`${rs.bias}\`, pStart Brier \`${rs.pStartBrier.brier}\` (act \`${rs.actualStartRate}\`), pPlay Brier \`${rs.pPlayBrier.brier}\` (act \`${rs.actualPlayRate}\`)`);
       }
     }
     if (report.baselineDiff?.[key]) {
       const bd = report.baselineDiff[key];
       lines.push('', `### Paired Δ vs Baseline (\`${report.baselineLabel}\`)`);
       lines.push(`- Playable h1 RMSE Δ: \`${bd.h1Delta}\` ${bd.h1CI ? `(95% GW-CI \`[${bd.h1CI[0]}, ${bd.h1CI[1]}]\`)` : ''} | cum1_5 Δ: \`${bd.cum15Delta}\``);
+      if (bd.horizonDeltas) {
+        const parts = Object.entries(bd.horizonDeltas).map(
+          ([hk, hv]: [string, any]) => `${hk}: \`${hv.delta}\` ${hv.ci ? `\`[${hv.ci[0]}, ${hv.ci[1]}]\`` : ''}`,
+        );
+        lines.push(`- Horizon RMSE Δ (Playable): ${parts.join(' | ')}`);
+      }
+      if (bd.allAvailH1Delta !== undefined) {
+        lines.push(`- AllAvailable h1 RMSE Δ: \`${bd.allAvailH1Delta}\` ${bd.allAvailH1CI ? `(95% GW-CI \`[${bd.allAvailH1CI[0]}, ${bd.allAvailH1CI[1]}]\`)` : ''}`);
+      }
       lines.push(`- Top-30 h1 RMSE Δ: \`${bd.top30Delta}\` | Spearman Δ: \`${bd.top30SpearmanDelta}\` | Captain/GW Δ: \`${bd.captainDelta}\``);
     }
     lines.push('');
@@ -1123,9 +1248,29 @@ async function main() {
     };
     for (const key of ['season202526', 'season202425']) {
       if (!report[key] || !base[key]) continue;
+      const horizonDeltas: Record<string, { delta: number; ci: [number, number] | null }> = {};
+      for (const hk of ['h2', 'h3', 'h4', 'h5', 'h6', 'cum1_5']) {
+        const curH = report[key].horizons.Playable[hk];
+        const baseH = base[key].horizons.Playable[hk];
+        if (curH && baseH) {
+          horizonDeltas[hk] = {
+            delta: r4(curH.rmse - baseH.rmse),
+            ci: pairedCi(curH.gwStats, baseH.gwStats),
+          };
+        }
+      }
       report.baselineDiff[key] = {
         h1Delta: r4(report[key].horizons.Playable.h1.rmse - base[key].horizons.Playable.h1.rmse),
         h1CI: pairedCi(report[key].horizons.Playable.h1.gwStats, base[key].horizons.Playable.h1.gwStats),
+        horizonDeltas,
+        allAvailH1Delta:
+          report[key].horizons.AllAvailable?.h1 && base[key].horizons.AllAvailable?.h1
+            ? r4(report[key].horizons.AllAvailable.h1.rmse - base[key].horizons.AllAvailable.h1.rmse)
+            : undefined,
+        allAvailH1CI:
+          report[key].horizons.AllAvailable?.h1 && base[key].horizons.AllAvailable?.h1
+            ? pairedCi(report[key].horizons.AllAvailable.h1.gwStats, base[key].horizons.AllAvailable.h1.gwStats)
+            : null,
         cum15Delta: r4(report[key].horizons.Playable.cum1_5.rmse - base[key].horizons.Playable.cum1_5.rmse),
         top30Delta: r4(report[key].scoreboard.top30H1.rmse - base[key].scoreboard.top30H1.rmse),
         top30SpearmanDelta: r3(report[key].scoreboard.top30H1.spearman - base[key].scoreboard.top30H1.spearman),

@@ -340,3 +340,55 @@ A line-by-line audit of `git diff main..HEAD` caught and fixed **8 real bugs** (
 - **Full `eval-harness.ts --window season_ewma --gbdt-minutes --gbdt-residuals` vs. `phase1-baseline`:**
   - `2025/26`: `Playable h1` `2.6526 → 2.6398` (`-0.0128`, 95% GW-CI `[-0.017, -0.009]`), `cum1_5` `7.5570 → 7.5241`, `pStart` Brier `0.1469 → 0.1418`, `p60+` Brier `0.1536 → 0.1482`, `CS` Brier `0.1213 → 0.1207`, `DGW` RMSE `3.7158 → 3.6692` (bias `-0.097 → -0.031`), `£7.0–9.9` bias `-0.272 → -0.179`, Captain `6.60 → 6.771`/GW (`231 → 237`), `CRPS` `1.2030 → 1.1917`.
   - `2024/25`: `Playable h1` `2.5260 → 2.5157` (`-0.0103`, 95% GW-CI `[-0.014, -0.007]`), `cum1_5` `7.0828 → 7.0577`, `pStart` Brier `0.1485 → 0.1446`, `p60+` Brier `0.1561 → 0.1523`, `CS` Brier `0.1117 → 0.1115`, Top-30/pos `h1` RMSE `3.3994 → 3.3757` (Spearman `0.354 → 0.359`), `DGW` RMSE `4.4376 → 4.3999` (bias `-0.527 → -0.490`), `£7.0–9.9` bias `-0.197 → -0.047`, Captain `8.714 → 9.400`/GW (`305 → 329`), `CRPS` `1.1055 → 1.0971`.
+
+---
+
+## ClarityFPL v6 — Availability-Aware Minutes, Returning Players & Evidence Hygiene
+
+> **Standing Caveat (`dev-season only`):** Both `2024/25` and `2025/26` have been reused across development iterations (`n = 2` seasons). All accuracy gains below are strictly out-of-season walk-forward (`2024/25` trained on `2023/24` only; `2025/26` trained on `2023/24 + 2024/25` only) evaluated against the **availability-aware shipped baseline** (`.cache/v6-baseline-avail.json`), NOT a no-injury backtest. All HistGBDT models use `scikit-learn 1.6.1 HistGradientBoosting` with **GW-grouped early stopping** and Python/TS JSON parity `<= 3.49e-6`.
+
+### Keep / Revert Summary (Per Task)
+
+| Task | Change | Dual-Season Result (dev-season only) | Verdict |
+| :--- | :--- | :--- | :---: |
+| **Task 0** | Pre-deadline availability archive (`Randdalf/fplcache@d6f7bacdabb7f86683a05e2250b97272c3f2e575`, SHA-256 verified, `snapshotIso < deadlineIso`, `is_next === gw`), `AllAvailable` & `ReturningRegular` slices, `h >= 2` `deriveHorizonAvailabilityFactor` parity | 114/114 near-deadline GWs (median `4.4h` pre-deadline) + 114/114 T-48h GWs (median `52.4h`); real flags alone moved `h1` RMSE `-0.0425` (`25/26`) & `-0.0360` (`24/25`), and `h >= 2` horizon flags moved `cum1_5` `-0.1281` (`25/26`) & `-0.1145` (`24/25`) | **KEEP** |
+| **Task 1** | Returning regular fix (`isReturningRegularPlayer`: `baseStart 0.20`, `basePlayed 0.39`, `base60 0.85×baseStart`, `avail` applied on top); fringe players (`<=0.035/0.07`) & backup GKPs (`<=0.012/0.014`) stay capped | Wired across `predictionEngine.ts`, `fplService.ts`, `eval-harness.ts`, `export-ml-dataset.ts`, `replay-manager.ts` with unit tests | **KEEP (bug fix)** |
+| **Task 2A** | Availability-aware HistGBDT minutes (**Set A**, 35 feats = 28 base + 7 flags/returning, `alpha = 1.0`, GW-grouped early stop, **blend-before-norm**, canonical `recomputeFromMinutes`, flagged players locked out of upward club rescaling) | `25/26`: `h1` **`-0.0102`** `[-0.014, -0.007]`, `AllAvail` **`-0.0089`** `[-0.012, -0.006]`; `24/25`: `h1` **`-0.0077`** `[-0.011, -0.004]`, `AllAvail` **`-0.0074`** `[-0.010, -0.004]`. After-norm was worse (`+0.0024 [0.001, 0.004]` on `25/26`; `+0.0004 [-0.002, 0.002]` on `24/25`) | **KEEP** |
+| **Task 2B** | Set B (40 feats: Set A + ownership, transfer velocity, `penaltiesOrder`, `currentPrice`) vs Set A (near-deadline & T-48h) | Near-deadline: `25/26 -0.0030 [-0.005, -0.001]`, `24/25 -0.0011 [-0.003, 0.001]` (crosses 0; Top-30 `+0.0103`). T-48h: `25/26 -0.0022 [-0.004, -0.001]`, `24/25 -0.0012 [-0.002, 0]` (includes 0; Top-30 `+0.0193`) | **REVERT** |
+| **Task 2-Res** | Retrained residual stackers (`GKP/DEF/MID/FWD`) on `-v6-res` vs keeping shipped `MID` residual | All 4 retrained residuals collapsed to `15–65` trees with 95% CIs crossing 0. Dropping shipped `MID` residual worsened both seasons (`+0.0003 [0, 0.001]` on `25/26`; `+0.0011 [0, 0.003]` on `24/25`) | **REVERT new / KEEP shipped `MID`** |
+| **Task 3 (`h2`, `h34`)** | Horizon minutes GBDT (`34` feats, `alpha = 0.75`) for `h=2` and `h=3-4` | Brier passed strongly on both seasons, but points RMSE failed `24/25`: `h2 +0.0034 [0, 0.007]`, `h3 -0.0019 [-0.005, 0.001]`, `h4 -0.0007 [-0.005, 0.003]` | **REVERT** |
+| **Task 3 (`h56`)** | Horizon minutes GBDT (`34` feats, `alpha = 0.75`, GW-grouped early stop) for `h=5-6`, blended before club normalization | `25/26`: `h5` **`-0.0123`** `[-0.019, -0.006]`, `h6` **`-0.0149`** `[-0.023, -0.008]`; `24/25`: `h5` **`-0.0058`** `[-0.011, -0.001]`, `h6` **`-0.0050`** `[-0.009, -0.001]` | **KEEP** |
+| **Task 4** | Market odds integration (`Matches.csv` / `ODDS_API_KEY`) | Deferred per user confirmation (no `ODDS_API_KEY`; `Matches.csv` lacks pre-deadline timestamps) | **SKIP** |
+| **Task 5** | Evidence hygiene: `snapshot-gw.ts` switched to `season_ewma`, write-once `snapshots` branch workflow (`--only-within-hours 3`), `penaltySave` BPS `8 → 7` + `bigChanceSave` (`7+1=8`) | Verified via unit tests (`scoringConfig.test.ts`, `predictionEngine.test.ts`) | **KEEP (bug/hygiene fix)** |
+| **Task 6** | `olbauday/FPL-Core-Insights@e5f4e9a405e3679c68233ffae672c4675a9d82f6` all-comp congestion | `data/2024-2025/matches/matches.csv` has 379 Premier League matches only (no cups/Europe; `player_stats_processed=FALSE`); `2025/26` covers 5 tournaments (missing FA Cup). Cannot dual-season gate | **SKIP** |
+
+### Before vs. After Scoreboard (`eval-harness.ts`, `dev-season only`)
+
+| Metric | `2025/26` Before (`v6-baseline-avail`) | `2025/26` After (`v6-final`) | `2025/26` Δ (95% GW-CI) | `2024/25` Before (`v6-baseline-avail`) | `2024/25` After (`v6-final`) | `2024/25` Δ (95% GW-CI) |
+| :--- | ---: | ---: | :---: | ---: | ---: | :---: |
+| **`Playable h1` RMSE** | `2.5990` | **`2.5888`** | **`-0.0102` `[-0.014, -0.007]`** | `2.4804` | **`2.4727`** | **`-0.0077` `[-0.011, -0.004]`** |
+| **`AllAvailable h1` RMSE** | `2.2414` | **`2.2325`** | **`-0.0089` `[-0.012, -0.006]`** | `2.1994` | **`2.1920`** | **`-0.0074` `[-0.010, -0.004]`** |
+| **`Playable h5` RMSE** | `2.7643` | **`2.7520`** | **`-0.0123` `[-0.019, -0.006]`** | `2.5868` | **`2.5810`** | **`-0.0058` `[-0.011, -0.001]`** |
+| **`Playable h6` RMSE** | `2.7650` | **`2.7501`** | **`-0.0149` `[-0.023, -0.008]`** | `2.5929` | **`2.5879`** | **`-0.0050` `[-0.009, -0.001]`** |
+| **`Playable cum1_5` RMSE** | `7.3749` | **`7.3272`** | **`-0.0477`** | `6.9264` | **`6.8867`** | **`-0.0397`** |
+| **`ReturningRegular` RMSE** | `1.9682` | **`1.9269`** | `-0.0413` | `1.9507` | **`1.8214`** | `-0.1293` |
+| **`ReturningRegular` `pPlay` Brier** | `0.2502` | **`0.2005`** | `-19.9%` | `0.2644` | **`0.2180`** | `-17.5%` |
+| **`Playable` `pStart` Brier** | `0.1295` | **`0.1267`** | `-2.2%` | `0.1318` | **`0.1284`** | `-2.6%` |
+| **`Playable` `p60+` Brier** | `0.1376` | **`0.1346`** | `-2.2%` | `0.1412` | **`0.1378`** | `-2.4%` |
+| **`Playable` `pPlay` Brier** | `0.1123` | **`0.1067`** | `-5.0%` | `0.1154` | **`0.1096`** | `-5.0%` |
+| **`Playable` `CRPS`** | `1.1541` | **`1.1460`** | `-0.0081` | `1.0638` | **`1.0579`** | `-0.0059` |
+| **`Top-30/pos h1` RMSE (Spearman)** | `3.2770` (`0.341`) | **`3.2629` (`0.346`)** | `-0.0141` (`+0.005`) | `3.3513` (`0.380`) | `3.3709` (`0.376`) | `+0.0196` (`-0.004`) |
+| **Captain pts/GW (sum)** | `6.771` (`237`) | `6.543` (`229`) | `-0.228`/GW | `8.600` (`301`) | **`8.686` (`304`)** | `+0.086`/GW |
+
+### GW4–38 Replay (Shipped Solver, WITH Chips — Noisy Evidence, NOT a Gate)
+Availability lookup hit rate: **`100.0%`** on both seasons (`25/26`: `14,077/14,077`; `24/25`: `14,258/14,258`).
+- `2025/26`: Before (`v5-base + avail + MID res`) **`2,140`** pts (0 hits, 24 tr, cap `272`) → After (`v6 SetA + ret + h56 + MID res`) **`2,221`** pts (**`+81`**, 0 hits, 21 tr, cap `275`).
+- `2024/25`: Before **`2,295`** pts (0 hits, 14 tr, cap `329`, WC@GW5 + TC@GW18) → After **`2,147`** pts (**`-148`**, 0 hits, 16 tr, cap `310`, WC@GW7, TC1 unused). Mean delta across 2 single-squad paths is `-33.5` pts (dominated by single-GW chip-timing variance).
+
+### Line-by-Line Audit & Verification
+- **Parity bugs caught & fixed during v6 build/audit:**
+  1. `scripts/export-ml-dataset.ts`: captured `preBlendExpMins` before `normalizeClubStartProbs` (and added missing `buildMinutesFeatureArray` import) so training matches `--minutes-before-norm` in eval and live serving.
+  2. `server/availabilityArchive.ts`: centralized `parseFplReturnDateMs` & `deriveHorizonAvailabilityFactor` (re-exported from `server/fplService.ts`) with zero circular imports and wired into `eval-harness.ts` & `replay-manager.ts` for `h >= 2`.
+  3. `server/predictionEngine.ts`: `recomputeFromMinutes` handles `oldMins <= 0.5` cleanly without NaN/div-by-zero; `normalizeClubStartProbs` locks flagged players (`liveAvailabilityFactor < 0.99`) out of upward rescaling; `simulateMatchFixture10k` uses `bw.penaltySave + bw.bigChanceSave` (`7+1=8`).
+  4. `server/gbdtInference.test.ts`: added contract tests asserting committed `server/models/gbdt-minutes.json` matches `MINUTES_SET_A_FEATURES` (35 feats), `server/models/gbdt-horizon-minutes.json` ships ONLY `h56` matching `HORIZON_MINUTES_FEATURES` (34 feats), and `server/models/gbdt-residuals.json` keeps `MID` (55 feats), all producing finite outputs with `avail=0` hard-zeroing.
+- **Verification:** `npm test` **`109/109` passing**; `npm run lint` (`tsc --noEmit`) exits `0`; `npm run build` (`vite build`) succeeds (`522ms`).

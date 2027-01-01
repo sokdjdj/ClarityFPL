@@ -17,8 +17,10 @@ import {
   fitMinutesLogisticModel,
   horizonBucketOf,
   isFixtureOfficial,
+  isReturningRegularPlayer,
   normalizeClubStartProbs,
   predictFromModel,
+  recomputeFromMinutes,
   type FeatureVector,
   type FixtureRecord,
   type HistoricalPlayerMatch,
@@ -26,8 +28,27 @@ import {
   type TeamStrengths,
 } from '../server/predictionEngine';
 import { buildFeatureStoreIndex, extractLagFeatures } from '../server/featureStore';
+import {
+  deriveAvailabilityFactorFromRecord,
+  extractAvailabilityFeatureMap,
+  loadAvailabilityArchive,
+} from '../server/availabilityArchive';
+import {
+  applyGbdtMinutesBlend,
+  buildMinutesFeatureArray,
+  MINUTES_SET_B_FEATURES,
+  loadGbdtMinutesModel,
+} from '../server/models/index';
 import { FPL_2026_27_RULES } from '../server/scoringConfig';
 import type { Position } from '../src/types/fpl';
+
+const args = process.argv.slice(2);
+const useAvail48h = args.includes('--avail-48h');
+const minutesModelArgIdx = args.indexOf('--minutes-model');
+const minutesModelPattern =
+  minutesModelArgIdx >= 0 && args[minutesModelArgIdx + 1] ? args[minutesModelArgIdx + 1] : '';
+const outSuffixArgIdx = args.indexOf('--out-suffix');
+const outSuffix = outSuffixArgIdx >= 0 && args[outSuffixArgIdx + 1] ? args[outSuffixArgIdx + 1] : '';
 
 const CACHE = path.resolve(process.cwd(), '.cache');
 const POS: Position[] = ['GKP', 'DEF', 'MID', 'FWD'];
@@ -136,14 +157,7 @@ function loadCsvSeason(gwFile: string, playersFile: string, fixturesFile: string
   return { teamIds: [...teamSet].sort((a, b) => a - b), fixtures, allMatches, maxGW };
 }
 
-export const ML_MINUTES_FEATURES = [
-  'posCode', 'wasHome', 'logPStart', 'logP60', 'logPPlay', 'expectedMinutes',
-  'restDays', 'daysUntilNextMatch', 'teammatesAheadPosMins', 'teamManagerRotationIndex',
-  'consecutiveGwsMissed', 'minutesSinceReturn', 'laggedValue', 'matchesPlayedPrior',
-  'minsRoll1', 'minsRoll3', 'minsRoll5', 'minsRoll10', 'minsRoll38',
-  'startsRoll3', 'startsRoll5', 'startsRoll10', 'played60Roll5', 'played60Roll10',
-  'venueMinsAvg', 'ptsRoll5', 'bpsRoll5', 'bpsRoll10',
-] as const;
+export const ML_MINUTES_FEATURES = MINUTES_SET_B_FEATURES;
 
 export const ML_RESIDUAL_FEATURES = [
   'wasHome', 'nFx', 'yPhysics', 'logPStart', 'logP60', 'logPPlay', 'expectedMinutes',
@@ -165,6 +179,7 @@ const posCodeOf = (p: Position) => (p === 'GKP' ? 0 : p === 'DEF' ? 1 : p === 'M
 
 function exportSeason(params: {
   season: string;
+  seasonSlug: '2324' | '2425' | '2526';
   outName: string;
   allMatches: HistoricalPlayerMatch[];
   fixtures: FixtureRecord[];
@@ -173,8 +188,16 @@ function exportSeason(params: {
   priorsById: Map<number, any>;
   priorStrengths: Map<number, TeamStrengths>;
 }) {
-  const { season, outName, allMatches, fixtures, teamIds, maxGW, priorsById, priorStrengths } = params;
+  const { season, seasonSlug, outName, allMatches, fixtures, teamIds, maxGW, priorsById, priorStrengths } = params;
   const rules = FPL_2026_27_RULES;
+  const availArchive = loadAvailabilityArchive(seasonSlug, useAvail48h ? '48h' : 'near');
+  const minModelForRes = minutesModelPattern
+    ? loadGbdtMinutesModel(
+        minutesModelPattern
+          .replace('{slug}', seasonSlug)
+          .replace('{tag}', seasonSlug === '2526' ? 'eval2526' : 'eval2425'),
+      )
+    : null;
   const fsIdx = buildFeatureStoreIndex(allMatches, fixtures);
   const byPlayer = new Map<number, HistoricalPlayerMatch[]>();
   const byEvent = new Map<number, HistoricalPlayerMatch[]>();
@@ -233,12 +256,28 @@ function exportSeason(params: {
     for (const m of kMatches) fxCountByPlayer.set(m.playerId, (fxCountByPlayer.get(m.playerId) ?? 0) + 1);
 
     const normGroups = new Map<string, Array<{ position: Position; fv: FeatureVector }>>();
-    const built: Array<{ m: HistoricalPlayerMatch; fv: FeatureVector; priorDesc: HistoricalPlayerMatch[]; tAhead: number }> = [];
+    const built: Array<{
+      m: HistoricalPlayerMatch;
+      fv: FeatureVector;
+      priorDesc: HistoricalPlayerMatch[];
+      tAhead: number;
+      isPlayable: boolean;
+      isReturningRegular: boolean;
+      availFactor: number;
+      availRec: any;
+      preBlendProbs: { pStart: number; p60Plus: number; pPlay: number };
+      preBlendExpMins: number;
+    }> = [];
+    const availSnap = availArchive?.gws[String(k)] ?? null;
 
     for (const m of kMatches) {
       const prior = (byPlayer.get(m.playerId) ?? []).filter((x) => x.event < k);
       if (prior.length === 0) continue;
-      if (!prior.some((x) => x.event >= k - 4 && x.minutes > 0)) continue;
+      const isPlayable = prior.some((x) => x.event >= k - 4 && x.minutes > 0);
+      const isReturning = !isPlayable && m.position !== 'GKP' && isReturningRegularPlayer(prior, k);
+      if (!isPlayable && !isReturning) continue;
+      const availRec = availSnap?.byCode[String(m.playerId)] ?? null;
+      const availFactor = availArchive ? deriveAvailabilityFactorFromRecord(availRec) : 1.0;
       const tAhead = teammatesAheadMap.get(m.playerId) ?? 0;
       const fv = extractPlayerFixtureFeatures({
         playerId: m.playerId, teamId: m.teamId, position: m.position, opponentId: m.opponentId,
@@ -247,29 +286,66 @@ function exportSeason(params: {
         multiSeasonPrior: priorsById.get(m.playerId) ?? null,
         defConDispersions: DEFAULT_DEFCON_DISPERSION, physicsScales: scales, minutesModel, teamRestCache,
         horizon: 1, teammatesAheadPosMins: tAhead,
+        liveAvailabilityFactor: availFactor,
+        penaltiesOrder: availRec?.penOrder ?? null,
       });
+      const preBlendProbs = { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay };
+      const preBlendExpMins = fv.expectedMinutes;
       const nk = `${m.teamId}:${m.opponentId}:${m.wasHome ? 1 : 0}`;
       const grp = normGroups.get(nk) ?? []; grp.push({ position: m.position, fv }); normGroups.set(nk, grp);
-      built.push({ m, fv, priorDesc: [...prior].sort((a, b) => b.event - a.event), tAhead });
+      built.push({
+        m, fv, priorDesc: [...prior].sort((a, b) => b.event - a.event), tAhead,
+        isPlayable, isReturningRegular: isReturning, availFactor, availRec, preBlendProbs, preBlendExpMins,
+      });
     }
+
+    // Optional: if exporting residual dataset on top of a newly trained minutes model, apply it BEFORE normalization
+    if (minModelForRes && k >= 4) {
+      for (const item of built) {
+        const lag = extractLagFeatures(fsIdx, {
+          playerId: item.m.playerId, teamId: item.m.teamId, opponentId: item.m.opponentId,
+          wasHome: item.m.wasHome, cutoffEvent: k, targetKickoffTime: item.m.kickoffTime,
+        });
+        const avFeats = extractAvailabilityFeatureMap(item.availRec, availSnap?.totalPlayers ?? 0, lag.laggedValue);
+        const mf = buildMinutesFeatureArray({
+          position: item.m.position, wasHome: item.m.wasHome,
+          logPStart: item.fv.pStart, logP60: item.fv.p60Plus, logPPlay: item.fv.pPlay,
+          expectedMinutes: item.fv.expectedMinutes, restDays: item.fv.restDays,
+          teammatesAheadPosMins: item.tAhead, lag,
+          availability: avFeats,
+          isReturningRegular: item.isReturningRegular ? 1 : 0,
+          featureNames: minModelForRes.started?.model.featureNames,
+        });
+        const blended = applyGbdtMinutesBlend(
+          minModelForRes, mf,
+          { pStart: item.fv.pStart, p60Plus: item.fv.p60Plus, pPlay: item.fv.pPlay },
+          item.m.position === 'GKP' ? 0.95 : 0.93,
+          item.availFactor,
+        );
+        recomputeFromMinutes(item.fv, blended, rules);
+      }
+    }
+
     for (const grp of normGroups.values()) normalizeClubStartProbs(grp, rules, 1);
 
-    for (const { m, fv, priorDesc, tAhead } of built) {
+    for (const { m, fv, priorDesc, tAhead, isPlayable, isReturningRegular, availFactor, availRec, preBlendProbs, preBlendExpMins } of built) {
       const yPhysics = predictFromModel(models[m.position], fv).expectedPoints;
       if (k >= 4) {
         const lag = extractLagFeatures(fsIdx, {
           playerId: m.playerId, teamId: m.teamId, opponentId: m.opponentId,
           wasHome: m.wasHome, cutoffEvent: k, targetKickoffTime: m.kickoffTime,
         });
+        const avFeats = extractAvailabilityFeatureMap(availRec, availSnap?.totalPlayers ?? 0, lag.laggedValue);
         const featMap: Record<string, number> = {
           posCode: posCodeOf(m.position),
           wasHome: m.wasHome ? 1 : 0,
           nFx: fxCountByPlayer.get(m.playerId) ?? 1,
           yPhysics,
-          logPStart: fv.pStart,
-          logP60: fv.p60Plus,
-          logPPlay: fv.pPlay,
-          expectedMinutes: fv.expectedMinutes,
+          // Pre-blend probabilities & expected minutes so minutes GBDT trains on exact pre-normalization input distribution
+          logPStart: minModelForRes ? fv.pStart : preBlendProbs.pStart,
+          logP60: minModelForRes ? fv.p60Plus : preBlendProbs.p60Plus,
+          logPPlay: minModelForRes ? fv.pPlay : preBlendProbs.pPlay,
+          expectedMinutes: minModelForRes ? fv.expectedMinutes : preBlendExpMins,
           xGExpected: fv.xGExpected,
           xAExpected: fv.xAExpected,
           xCSExpected: fv.xCSExpected,
@@ -280,39 +356,46 @@ function exportSeason(params: {
           restDays: fv.restDays,
           teammatesAheadPosMins: tAhead,
           ...lag,
+          ...avFeats,
+          isReturningRegular: isReturningRegular ? 1 : 0,
         };
         rows.push({
           season,
           gw: k,
           playerId: m.playerId,
           position: m.position,
+          isPlayable: isPlayable ? 1 : 0,
+          isReturningRegular: isReturningRegular ? 1 : 0,
+          availFactor: Number(availFactor.toFixed(4)),
           actualPoints: m.totalPoints,
           actualMinutes: m.minutes,
           started: m.starts > 0 ? 1 : 0,
           played60: m.minutes >= 60 ? 1 : 0,
           played: m.minutes > 0 ? 1 : 0,
           yPhysics: Number(yPhysics.toFixed(4)),
-          logPStart: Number(fv.pStart.toFixed(4)),
-          logP60: Number(fv.p60Plus.toFixed(4)),
-          logPPlay: Number(fv.pPlay.toFixed(4)),
+          logPStart: Number((minModelForRes ? fv.pStart : preBlendProbs.pStart).toFixed(4)),
+          logP60: Number((minModelForRes ? fv.p60Plus : preBlendProbs.p60Plus).toFixed(4)),
+          logPPlay: Number((minModelForRes ? fv.pPlay : preBlendProbs.pPlay).toFixed(4)),
           nFx: fxCountByPlayer.get(m.playerId) ?? 1,
           minutesX: ML_MINUTES_FEATURES.map((f) => Number((featMap[f] ?? 0).toFixed(4))),
           residualX: ML_RESIDUAL_FEATURES.map((f) => Number((featMap[f] ?? 0).toFixed(4))),
         });
       }
 
-      bonusAcc[m.position].predSum += fv.rawBonusExpected;
-      bonusAcc[m.position].actSum += Math.min(3, Math.max(0, m.bonus));
-      const xLog = extractMinutesLogisticFeatures({
-        historyDesc: priorDesc, cutoffEvent: k, position: m.position, wasHome: m.wasHome,
-        restDays: fv.restDays, multiSeasonPrior: priorsById.get(m.playerId) ?? null,
-        teamPlayedPrevGW: prevGwCompleted.length > 0 ? teamsPlayedPrev.has(m.teamId) : true,
-        teammatesAheadPosMins: tAhead,
-      });
-      minLogRows.push({
-        targetGw: k, x: xLog,
-        started: m.starts > 0 ? 1 : 0, played60: m.minutes >= 60 ? 1 : 0, played: m.minutes > 0 ? 1 : 0,
-      });
+      if (isPlayable) {
+        bonusAcc[m.position].predSum += fv.rawBonusExpected;
+        bonusAcc[m.position].actSum += Math.min(3, Math.max(0, m.bonus));
+        const xLog = extractMinutesLogisticFeatures({
+          historyDesc: priorDesc, cutoffEvent: k, position: m.position, wasHome: m.wasHome,
+          restDays: fv.restDays, multiSeasonPrior: priorsById.get(m.playerId) ?? null,
+          teamPlayedPrevGW: prevGwCompleted.length > 0 ? teamsPlayedPrev.has(m.teamId) : true,
+          teammatesAheadPosMins: tAhead,
+        });
+        minLogRows.push({
+          targetGw: k, x: xLog,
+          started: m.starts > 0 ? 1 : 0, played60: m.minutes >= 60 ? 1 : 0, played: m.minutes > 0 ? 1 : 0,
+        });
+      }
     }
     for (const m of kMatches) priorAll.push(m);
     void horizonBucketOf;
@@ -329,7 +412,7 @@ async function main() {
   const ds2324 = loadCsvSeason('vaastav-2324-gw.csv', 'vaastav-2324-players.csv', 'vaastav-2324-fixtures.csv');
   if (ds2324) {
     exportSeason({
-      season: '2023/24', outName: 'ml-dataset-2324.json',
+      season: '2023/24', seasonSlug: '2324', outName: `ml-dataset-2324${outSuffix}.json`,
       allMatches: ds2324.allMatches, fixtures: ds2324.fixtures, teamIds: ds2324.teamIds, maxGW: ds2324.maxGW,
       priorsById: new Map(), priorStrengths: new Map(),
     });
@@ -350,7 +433,7 @@ async function main() {
       for (const l of lines.slice(1)) { if (!l) continue; const c = l.split(','); const s = a2425.priorSeasonTeamStrengthsByCode.get(Number(c[h.indexOf('code')])); if (s) pStr.set(Number(c[h.indexOf('id')]), s); }
     }
     exportSeason({
-      season: '2024/25', outName: 'ml-dataset-2425.json',
+      season: '2024/25', seasonSlug: '2425', outName: `ml-dataset-2425${outSuffix}.json`,
       allMatches: ds2425.allMatches, fixtures: ds2425.fixtures, teamIds: ds2425.teamIds, maxGW: ds2425.maxGW,
       priorsById: new Map(Array.from(a2425.priorsByCode.entries())), priorStrengths: pStr,
     });
@@ -374,7 +457,7 @@ async function main() {
       for (const l of lines.slice(1)) { if (!l) continue; const c = l.split(','); const s = a2526.priorSeasonTeamStrengthsByCode.get(Number(c[h.indexOf('code')])); if (s) pStr.set(Number(c[h.indexOf('id')]), s); }
     }
     exportSeason({
-      season: '2025/26', outName: 'ml-dataset-2526.json',
+      season: '2025/26', seasonSlug: '2526', outName: `ml-dataset-2526${outSuffix}.json`,
       allMatches: ds2526.allMatches, fixtures: ds2526.fixtures, teamIds: ds2526.teamIds, maxGW: ds2526.maxGW,
       priorsById: new Map(Array.from(a2526.priorsByCode.entries())), priorStrengths: pStr,
     });

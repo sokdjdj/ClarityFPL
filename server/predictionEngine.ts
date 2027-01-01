@@ -137,6 +137,8 @@ export interface FeatureVector {
   assistMult: number;
   bonusMult: number;
   finishingMult?: number;
+  /** Pre-deadline FPL availability factor in [0, 1] used to lock flagged players during club normalization. */
+  liveAvailabilityFactor?: number;
 }
 
 export interface PhysicsScales {
@@ -1284,7 +1286,7 @@ export function simulateMatchFixture10k(params: {
           sc.assists[i] * bw.assist +
           (keptCS && st.posOrd <= 1 ? bw.cleanSheetGkpDef : 0) +
           saves * bw.save +
-          sc.penSaved[i] * bw.penaltySave +
+          sc.penSaved[i] * (bw.penaltySave + bw.bigChanceSave) +
           sc.penMissed[i] * bw.penaltyMiss +
           sc.og[i] * bw.ownGoal +
           sc.yc[i] * bw.yellowCard +
@@ -2176,6 +2178,12 @@ export function extractPlayerFixtureFeatures(params: {
       baseStart = 0.012;
       base60 = 0.011;
       basePlayed = 0.014;
+    } else if (isReturningRegularPlayer(history, cutoffEvent)) {
+      // Task 1: Fit former outfield regulars returning after >=4 missed GWs start ~20% & play ~39% (n=506 in 23/24-25/26).
+      // Existing `avail` multiplier below applies FPL chance-of-playing on top.
+      baseStart = 0.20;
+      basePlayed = 0.39;
+      base60 = 0.85 * baseStart;
     } else if (history.length > 0) {
       baseStart = Math.min(baseStart, 0.035);
       base60 = Math.min(base60, 0.025);
@@ -2392,14 +2400,185 @@ export function extractPlayerFixtureFeatures(params: {
     yellowPer90, redPer90, oppAttackFactor, attackMatchupMult, restDays: teamRest.restDays,
     matchesLast14Days: teamRest.matchesLast14Days, hasMultiSeasonPrior: Boolean(multiSeasonPrior),
     dcAlpha, oppDcMult, goalMult, assistMult, bonusMult, finishingMult,
+    liveAvailabilityFactor: avail,
   };
+}
+
+/**
+ * Task 1: Identifies former regulars returning after missing the last 4 GWs:
+ *   - No minutes in [cutoffEvent - 4, cutoffEvent - 1]
+ *   - At least 4 earlier appearances (minutes > 0)
+ *   - Started >= 75% of the matches in the 8 GWs ending at their last appearance (min 4 matches)
+ */
+export function isReturningRegularPlayer(
+  priorMatches: HistoricalPlayerMatch[],
+  cutoffEvent: number,
+): boolean {
+  let hasRecent = false;
+  let totalApps = 0;
+  let lastAppEv = -1;
+  for (const m of priorMatches) {
+    if (m.event >= cutoffEvent || m.minutes <= 0) continue;
+    if (m.event >= cutoffEvent - 4) {
+      hasRecent = true;
+      break;
+    }
+    totalApps++;
+    if (m.event > lastAppEv) lastAppEv = m.event;
+  }
+  if (hasRecent || totalApps < 4 || lastAppEv < 1) return false;
+  let winCount = 0;
+  let winStarts = 0;
+  for (const m of priorMatches) {
+    if (m.event >= cutoffEvent) continue;
+    if (m.event >= lastAppEv - 7 && m.event <= lastAppEv) {
+      winCount++;
+      if (m.starts > 0) winStarts++;
+    }
+  }
+  return winCount >= 4 && winStarts / winCount >= 0.75;
+}
+
+/**
+ * Task 2: Single canonical minutes-to-points recomputation shared by normalizeClubStartProbs,
+ * live serving (fplService.ts), eval-harness.ts, export-ml-dataset.ts, and replay-manager.ts.
+ * Updates all minutes-dependent EV components consistently from (pPlay, pStart, p60Plus),
+ * including clean recovery from old expectedMinutes === 0 without division-by-zero or NaN.
+ */
+export function recomputeFromMinutes(
+  fv: FeatureVector,
+  nextProbs: { pPlay: number; pStart: number; p60Plus: number },
+  rules: SeasonScoringRules = FPL_2026_27_RULES,
+): void {
+  const position = fv.position;
+  const maxStart = position === 'GKP' ? 0.985 : 0.97;
+  const max60 = position === 'GKP' ? 0.985 : 0.96;
+
+  const newPlay = clamp(nextProbs.pPlay, 0, 0.99);
+  const newStart = clamp(Math.min(newPlay, nextProbs.pStart), 0, maxStart);
+  const new60 = clamp(Math.min(newStart, nextProbs.p60Plus), 0, max60);
+  const newCameo = Math.max(0, newPlay - new60);
+
+  const oldMins = fv.expectedMinutes;
+  const newMins =
+    new60 * fv.avgMinsWhen60Plus +
+    Math.max(0, newStart - new60) * 52 +
+    Math.max(0, newPlay - newStart) * 20;
+
+  fv.pPlay = newPlay;
+  fv.pStart = newStart;
+  fv.p60Plus = new60;
+  fv.expectedMinutes = Number(newMins.toFixed(1));
+
+  if (newPlay <= 1e-6 || newMins <= 1e-6) {
+    fv.expectedMinutes = 0;
+    fv.appExpected = 0;
+    fv.xGExpected = 0;
+    fv.xAExpected = 0;
+    fv.cleanSheetProb = 0;
+    fv.expectedGCPenalty = 0;
+    fv.xCSExpected = 0;
+    fv.defConProb = 0;
+    fv.defConExpected = 0;
+    fv.gkpPenSaveEv = 0;
+    fv.savesOnlyExpected = 0;
+    fv.savesExpected = 0;
+    fv.rawBonusExpected = 0;
+    fv.bonusExpected = 0;
+    fv.bonusSavesExpected = 0;
+    fv.cardsExpected = 0;
+    fv.otherEv = 0;
+    fv.componentSum = 0;
+    return;
+  }
+
+  const minsFrac = newMins / 90;
+  const m60Frac = clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0);
+  const mCameoFrac = 20 / 90;
+  const minsFracWhenPlaying = clamp(newMins / (90 * newPlay), 0.13, 1.0);
+
+  fv.appExpected = newPlay * rules.appearanceUnder60 + new60 * (rules.appearance60Plus - rules.appearanceUnder60);
+
+  if (oldMins > 0.5) {
+    const minsRatio = newMins / oldMins;
+    fv.xGExpected *= minsRatio;
+    fv.xAExpected *= minsRatio;
+    fv.cardsExpected *= minsRatio;
+    if (fv.otherEv !== undefined) fv.otherEv *= minsRatio;
+  } else {
+    // Clean physics recomputation when recovering from zeroed minutes (no NaN / zero-division)
+    const finMult = fv.finishingMult ?? 1;
+    const goalMult = fv.goalMult ?? 1;
+    fv.xGExpected = fv.xGPer90 * minsFrac * rules.goalPoints[position] * fv.attackMatchupMult * finMult * goalMult;
+    fv.xAExpected = fv.xAPer90 * minsFrac * rules.assistPoints * fv.attackMatchupMult * fv.assistMult;
+    fv.cardsExpected =
+      minsFrac * (fv.yellowPer90 * rules.yellowCardPoints + fv.redPer90 * rules.redCardPoints);
+    fv.otherEv = -Math.abs(minsFrac * 0.008 * Math.abs(rules.ownGoalPoints));
+  }
+
+  fv.cleanSheetProb = computeCleanSheetProb({ p60Plus: new60, expectedTeamGA: fv.expectedTeamGA });
+  const gcStep = rules.goalsConcededPerPenalty[position];
+  fv.expectedGCPenalty =
+    gcStep > 0
+      ? -(new60 * poissonFloorDiv(fv.expectedTeamGA * m60Frac, gcStep) + newCameo * poissonFloorDiv(fv.expectedTeamGA * mCameoFrac, gcStep))
+      : 0;
+  fv.xCSExpected = fv.cleanSheetProb * rules.cleanSheetPoints[position] + fv.expectedGCPenalty;
+
+  const oppDcMult = fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25);
+  fv.defConProb =
+    position !== 'GKP'
+      ? clamp(
+          new60 * negBinTailProb(fv.defConPer90 * m60Frac * oppDcMult, rules.defConThreshold[position], fv.dcAlpha) +
+            newCameo * negBinTailProb(fv.defConPer90 * mCameoFrac * oppDcMult, rules.defConThreshold[position], fv.dcAlpha),
+          0,
+          1,
+        )
+      : 0;
+  fv.defConExpected = fv.defConProb * rules.defConPoints;
+
+  const condSavesMean = computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA);
+  fv.gkpPenSaveEv = position === 'GKP' ? new60 * 0.011 * rules.penaltySavePoints : 0;
+  fv.savesOnlyExpected =
+    position === 'GKP'
+      ? new60 * poissonFloorDiv(condSavesMean * m60Frac, rules.savesPerPoint) +
+        newCameo * poissonFloorDiv(condSavesMean * mCameoFrac, rules.savesPerPoint)
+      : 0;
+  fv.savesExpected = fv.savesOnlyExpected + fv.gkpPenSaveEv;
+
+  if (position === 'GKP') {
+    fv.rawBonusExpected = clamp(
+      fv.cleanSheetProb * (0.22 + 0.36 * Math.max(0, condSavesMean - 1.4)) + new60 * 0.025,
+      0,
+      newPlay * 1.45,
+    );
+  } else if (position === 'DEF') {
+    const bpsRel = clamp(1 + (fv.bpsPer90 - 17.0) / 14.0, 0.55, 1.55);
+    const expDefGoals = fv.xGExpected / Math.max(1, rules.goalPoints.DEF);
+    const expDefAssists = fv.xAExpected / Math.max(1, rules.assistPoints);
+    fv.rawBonusExpected = clamp(
+      fv.cleanSheetProb * 0.48 * bpsRel + expDefGoals * 1.2 + expDefAssists * 0.65 + newPlay * minsFracWhenPlaying * 0.01,
+      0,
+      newPlay * 1.45,
+    );
+  } else {
+    const openPlayBonusBase = clamp(((fv.bpsPer90 - 12.5) / 18.5) * minsFracWhenPlaying, 0, 1.15);
+    const scoringBonusUpside =
+      (fv.xGExpected / Math.max(1, rules.goalPoints[position])) * (position === 'MID' ? 0.48 : 0.44) +
+      (fv.xAExpected / Math.max(1, rules.assistPoints)) * 0.14;
+    fv.rawBonusExpected = clamp(newPlay * openPlayBonusBase * 0.65 + scoringBonusUpside, 0, newPlay * 1.45);
+  }
+  fv.bonusExpected = fv.rawBonusExpected * fv.bonusMult;
+  fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
+  fv.componentSum =
+    fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected +
+    fv.defConExpected + fv.savesExpected + fv.bonusExpected + fv.cardsExpected + (fv.otherEv ?? 0);
 }
 
 /**
  * Shared club-fixture pStart normalization used identically in BOTH walk-forward backtests
  * and live serving: softly rescales a club's outfield pStart sum toward 10 and GKP sum toward 1
- * (damped in [0.82, 1.18]), keeping 0%-available players strictly zero and updating all
- * minutes-dependent expected point components consistently.
+ * (damped in [0.82, 1.18]), locking flagged players (liveAvailabilityFactor < 1) out of
+ * upward rescaling so doubtful players are never inflated above their injury cap.
  */
 export function normalizeClubStartProbs(
   entries: Array<{ position: Position; fv: FeatureVector }>,
@@ -2411,91 +2590,32 @@ export function normalizeClubStartProbs(
 
   const rescale = (list: Array<{ position: Position; fv: FeatureVector }>, target: number) => {
     const active = list.filter((e) => e.fv.pStart > 1e-6 && e.fv.pPlay > 1e-6);
-    const sumS = active.reduce((s, e) => s + e.fv.pStart, 0);
-    if (sumS < target * 0.55 || active.length < target) return;
+    const sumAll = active.reduce((s, e) => s + e.fv.pStart, 0);
+    if (sumAll < target * 0.55 || active.length < target) return;
     // At horizon >= 2, do NOT inflate sumS < target back toward 10/1 (that undoes multi-week attrition).
-    if (horizon >= 2 && sumS <= target) return;
-    const rawRatio = target / sumS;
+    if (horizon >= 2 && sumAll <= target) return;
+
+    const isFlagged = (fv: FeatureVector) => (fv.liveAvailabilityFactor ?? 1) < 0.99;
+    const rescaleUp = sumAll < target;
+    // When rescaling UP (sum < target), lock flagged players and redistribute only among healthy teammates.
+    const pool = rescaleUp ? active.filter((e) => !isFlagged(e.fv)) : active;
+    const lockedSum = rescaleUp ? active.filter((e) => isFlagged(e.fv)).reduce((s, e) => s + e.fv.pStart, 0) : 0;
+    const poolSum = pool.reduce((s, e) => s + e.fv.pStart, 0);
+    const effTarget = Math.max(0, target - lockedSum);
+    if (pool.length === 0 || poolSum <= 1e-4) return;
+
+    const rawRatio = effTarget / poolSum;
     const ratio = clamp(1 + 0.55 * (rawRatio - 1), 0.82, horizon >= 2 ? 1.0 : 1.18);
     if (Math.abs(ratio - 1) < 1e-4) return;
 
-    for (const { position, fv } of active) {
+    for (const { position, fv } of pool) {
       const oldStart = Math.max(1e-4, fv.pStart);
       const newStart = clamp(fv.pStart * ratio, 0.005, position === 'GKP' ? 0.985 : 0.97);
       const scaleS = newStart / oldStart;
       const new60 = clamp(Math.min(newStart, fv.p60Plus * scaleS), 0, position === 'GKP' ? 0.985 : 0.96);
       const pCameoOld = Math.max(0, fv.pPlay - fv.pStart);
       const newPlay = clamp(newStart + pCameoOld, newStart, 0.99);
-      const newCameo = Math.max(0, newPlay - new60);
-
-      fv.pStart = newStart;
-      fv.p60Plus = new60;
-      fv.pPlay = newPlay;
-
-      const newMins = new60 * fv.avgMinsWhen60Plus + Math.max(0, newStart - new60) * 52 + Math.max(0, newPlay - newStart) * 20;
-      const minsRatio = newMins / Math.max(0.5, fv.expectedMinutes);
-      fv.expectedMinutes = Number(newMins.toFixed(1));
-      fv.appExpected = newPlay * rules.appearanceUnder60 + new60 * (rules.appearance60Plus - rules.appearanceUnder60);
-      fv.xGExpected *= minsRatio;
-      fv.xAExpected *= minsRatio;
-      fv.cleanSheetProb = computeCleanSheetProb({ p60Plus: new60, expectedTeamGA: fv.expectedTeamGA });
-
-      const m60Frac = clamp(fv.avgMinsWhen60Plus / 90, 0.72, 1.0);
-      const mCameoFrac = 20 / 90;
-      const minsFracWhenPlaying = newPlay > 0.01 ? clamp(newMins / (90 * newPlay), 0.13, 1.0) : fv.avgMinsWhenPlaying / 90;
-      const gcStep = rules.goalsConcededPerPenalty[position];
-      fv.expectedGCPenalty =
-        gcStep > 0
-          ? -(new60 * poissonFloorDiv(fv.expectedTeamGA * m60Frac, gcStep) + newCameo * poissonFloorDiv(fv.expectedTeamGA * mCameoFrac, gcStep))
-          : 0;
-      fv.xCSExpected = fv.cleanSheetProb * rules.cleanSheetPoints[position] + fv.expectedGCPenalty;
-      const oppDcMult = fv.oppDcMult ?? clamp(fv.oppAttackFactor, 0.82, 1.25);
-      fv.defConProb =
-        position !== 'GKP'
-          ? clamp(
-              new60 * negBinTailProb(fv.defConPer90 * m60Frac * oppDcMult, rules.defConThreshold[position], fv.dcAlpha) +
-                newCameo * negBinTailProb(fv.defConPer90 * mCameoFrac * oppDcMult, rules.defConThreshold[position], fv.dcAlpha),
-              0,
-              1,
-            )
-          : 0;
-      fv.defConExpected = fv.defConProb * rules.defConPoints;
-      const condSavesMean = computeExpectedGkpSaves90(fv.savesPer90, fv.expectedTeamGA);
-      fv.gkpPenSaveEv = position === 'GKP' ? new60 * 0.011 * rules.penaltySavePoints : 0;
-      fv.savesOnlyExpected =
-        position === 'GKP'
-          ? new60 * poissonFloorDiv(condSavesMean * m60Frac, rules.savesPerPoint) +
-            newCameo * poissonFloorDiv(condSavesMean * mCameoFrac, rules.savesPerPoint)
-          : 0;
-      fv.savesExpected = fv.savesOnlyExpected + fv.gkpPenSaveEv;
-      if (position === 'GKP') {
-        fv.rawBonusExpected = clamp(
-          fv.cleanSheetProb * (0.22 + 0.36 * Math.max(0, condSavesMean - 1.4)) + new60 * 0.025,
-          0,
-          newPlay * 1.45,
-        );
-      } else if (position === 'DEF') {
-        const bpsRel = clamp(1 + (fv.bpsPer90 - 17.0) / 14.0, 0.55, 1.55);
-        const expDefGoals = fv.xGExpected / Math.max(1, rules.goalPoints.DEF);
-        const expDefAssists = fv.xAExpected / Math.max(1, rules.assistPoints);
-        fv.rawBonusExpected = clamp(
-          fv.cleanSheetProb * 0.48 * bpsRel + expDefGoals * 1.2 + expDefAssists * 0.65 + newPlay * minsFracWhenPlaying * 0.01,
-          0,
-          newPlay * 1.45,
-        );
-      } else {
-        const openPlayBonusBase = clamp(((fv.bpsPer90 - 12.5) / 18.5) * minsFracWhenPlaying, 0, 1.15);
-        const scoringBonusUpside =
-          (fv.xGExpected / Math.max(1, rules.goalPoints[position])) * (position === 'MID' ? 0.48 : 0.44) +
-          (fv.xAExpected / Math.max(1, rules.assistPoints)) * 0.14;
-        fv.rawBonusExpected = clamp(newPlay * openPlayBonusBase * 0.65 + scoringBonusUpside, 0, newPlay * 1.45);
-      }
-      fv.bonusExpected = fv.rawBonusExpected * fv.bonusMult;
-      fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
-      fv.cardsExpected *= minsRatio;
-      if (fv.otherEv !== undefined) fv.otherEv *= minsRatio;
-      fv.componentSum =
-        fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected + fv.defConExpected + fv.savesExpected + fv.bonusExpected + fv.cardsExpected + (fv.otherEv ?? 0);
+      recomputeFromMinutes(fv, { pPlay: newPlay, pStart: newStart, p60Plus: new60 }, rules);
     }
   };
 

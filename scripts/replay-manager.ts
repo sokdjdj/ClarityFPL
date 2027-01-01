@@ -34,8 +34,10 @@ import {
   extractPlayerFixtureFeatures,
   fitMinutesLogisticModel,
   horizonBucketOf,
+  isReturningRegularPlayer,
   normalizeClubStartProbs,
   predictFromModel,
+  recomputeFromMinutes,
   type FeatureVector,
   type FixtureRecord,
   type HistoricalPlayerMatch,
@@ -44,6 +46,24 @@ import {
   type TeamStrengths,
 } from '../server/predictionEngine';
 import { FPL_2026_27_RULES } from '../server/scoringConfig';
+import { buildFeatureStoreIndex, extractLagFeatures } from '../server/featureStore';
+import {
+  deriveAvailabilityFactorFromRecord,
+  deriveHorizonAvailabilityFactor,
+  extractAvailabilityFeatureMap,
+  loadAvailabilityArchive,
+} from '../server/availabilityArchive';
+import {
+  applyGbdtMinutesBlend,
+  applyGbdtResidualAdjustment,
+  buildHorizonMinutesFeatureArray,
+  buildMinutesFeatureArray,
+  buildResidualFeatureArray,
+  horizonMinutesBucketOf,
+  loadGbdtHorizonMinutesModel,
+  loadGbdtMinutesModel,
+  loadGbdtResidualsModel,
+} from '../server/models/index';
 import {
   buildHeuristicChipSquad,
   computeChipOpportunityReserve,
@@ -788,9 +808,35 @@ function buildSeasonFrames(params: {
   priorsById: Map<number, any>;
   defConDispersions: Record<Position, number>;
   priorStrengths?: Map<number, TeamStrengths>;
+  seasonSlug?: '2324' | '2425' | '2526';
+  codeByEl?: Map<number, number>;
+  mode?: 'legacy_frames' | 'v5_avail' | 'v6';
+  minutesModelPath?: string;
+  horizonMinutesModelPath?: string;
+  residualsModelPath?: string;
 }): ReplayFrame[] {
-  const { allMatches, fixtures, teamIds, maxGW, priorsById, defConDispersions, priorStrengths } = params;
+  const {
+    allMatches, fixtures, teamIds, maxGW, priorsById, defConDispersions, priorStrengths,
+    seasonSlug, codeByEl, mode = 'legacy_frames',
+    minutesModelPath, horizonMinutesModelPath, residualsModelPath,
+  } = params;
   const rules = FPL_2026_27_RULES;
+  const useAvail = mode !== 'legacy_frames' && seasonSlug !== undefined;
+  const availArchive = useAvail ? loadAvailabilityArchive(seasonSlug!, 'near') : null;
+  const gbdtMin = mode !== 'legacy_frames' && minutesModelPath ? loadGbdtMinutesModel(minutesModelPath) : null;
+  const gbdtHz = mode === 'v6' && horizonMinutesModelPath ? loadGbdtHorizonMinutesModel(horizonMinutesModelPath) : null;
+  const gbdtRes = mode !== 'legacy_frames' && residualsModelPath ? loadGbdtResidualsModel(residualsModelPath) : null;
+  const fsIdx = gbdtMin || gbdtHz || gbdtRes ? buildFeatureStoreIndex(allMatches, fixtures) : null;
+  let availHits = 0;
+  let availLookups = 0;
+  const lookupAvail = (snap: any, pid: number) => {
+    if (!snap) return null;
+    availLookups++;
+    const code = codeByEl?.get(pid) ?? pid;
+    const rec = snap.byCode[String(code)] ?? snap.byCode[String(pid)] ?? null;
+    if (rec) availHits++;
+    return rec;
+  };
   const byPlayer = new Map<number, HistoricalPlayerMatch[]>();
   const byEvent = new Map<number, HistoricalPlayerMatch[]>();
   for (const m of allMatches) {
@@ -862,45 +908,124 @@ function buildSeasonFrames(params: {
 
     if (k >= 4) {
       // Collect per-week FVs across offsets 0..4 (matching real FPL schedule)
-      const fvByPlayer = new Map<number, { meta: any; weeks: FeatureVector[][] }>();
+      const fvByPlayer = new Map<number, { meta: any; weeks: FeatureVector[][]; availRec: any; availFactor: number; isReturning: boolean }>();
       const normGroups = new Map<string, Array<{ position: Position; fv: FeatureVector }>>();
+      const availSnap = availArchive?.gws[String(k)] ?? null;
+      const fxMetaByFv = new WeakMap<FeatureVector, { opponentId: number; wasHome: boolean; kickoffTime: string | null; horizon: number; horizonAvail: number }>();
 
       for (const [pid, meta] of playerMeta.entries()) {
         const isPlayable = meta.priorDesc.some((x) => x.event >= k - 4 && x.minutes > 0);
+        const isReturning =
+          mode === 'v6' && !isPlayable && meta.position !== 'GKP' && isReturningRegularPlayer(meta.priorDesc, k);
         priceById.set(pid, meta.price);
-        if (!isPlayable) {
+        if (!isPlayable && !isReturning) {
           poolModel.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: 0, expectedMinutes: 0, horizonGwXPts: [0, 0, 0, 0, 0], horizonPPlay: [0, 0, 0, 0, 0] }));
           poolRidge.push(makePlayerPred({ id: pid, teamId: meta.teamId, position: meta.position, price: meta.price, gw: k, pPlay: 0, expectedMinutes: 0, horizonGwXPts: [0, 0, 0, 0, 0], horizonPPlay: [0, 0, 0, 0, 0] }));
           continue;
         }
+        const availRec = lookupAvail(availSnap, pid);
+        const availFactor = availArchive ? deriveAvailabilityFactorFromRecord(availRec) : 1.0;
         const weeks: FeatureVector[][] = [];
         for (let w = 0; w < 5; w++) {
           const targetGw = k + w;
+          const h = w + 1;
           const gFx = fixtures.filter((f) => f.event === targetGw && (f.teamH === meta.teamId || f.teamA === meta.teamId));
           const wfvs: FeatureVector[] = [];
           for (const fx of gFx) {
             const wasHome = fx.teamH === meta.teamId;
             const oppId = wasHome ? fx.teamA : fx.teamH;
+            const hAvail =
+              w === 0 || !availArchive
+                ? availFactor
+                : deriveHorizonAvailabilityFactor(
+                    { status: availRec?.status ?? 'a', news: availRec?.news ?? '' },
+                    availFactor,
+                    fx.kickoffTime,
+                    w,
+                    availSnap?.deadlineIso ?? null,
+                  );
             const fv = extractPlayerFixtureFeatures({
               playerId: pid, teamId: meta.teamId, position: meta.position, opponentId: oppId, wasHome,
               cutoffEvent: k, targetKickoffTime: fx.kickoffTime, priorMatches: meta.priorDesc,
               teamStrengths: strengths, fixtures, window: 'season_ewma',
               multiSeasonPrior: priorsById.get(pid) ?? null, defConDispersions,
               physicsScales: scales, minutesModel: mm, teamRestCache,
-              horizon: w + 1, teammatesAheadPosMins: tMap.get(pid) ?? 0,
+              horizon: h, teammatesAheadPosMins: tMap.get(pid) ?? 0,
+              liveAvailabilityFactor: hAvail,
+              penaltiesOrder: availRec?.penOrder ?? null,
             });
+            fxMetaByFv.set(fv, { opponentId: oppId, wasHome, kickoffTime: fx.kickoffTime, horizon: h, horizonAvail: hAvail });
             wfvs.push(fv);
-            const nk = `${w + 1}:${targetGw}:${meta.teamId}:${oppId}:${wasHome ? 1 : 0}`;
+            const nk = `${h}:${targetGw}:${meta.teamId}:${oppId}:${wasHome ? 1 : 0}`;
             if (!normGroups.has(nk)) normGroups.set(nk, []);
             normGroups.get(nk)!.push({ position: meta.position, fv });
           }
           weeks.push(wfvs);
         }
-        fvByPlayer.set(pid, { meta, weeks });
+        fvByPlayer.set(pid, { meta, weeks, availRec, availFactor, isReturning });
       }
 
-      for (const [nk, grp] of normGroups.entries()) {
-        normalizeClubStartProbs(grp, rules, Number(nk.split(':')[0]));
+      const runGbdtBlendPass = () => {
+        if (!fsIdx || (!gbdtMin && !gbdtHz)) return;
+        for (const [pid, { meta, weeks, availRec, isReturning }] of fvByPlayer.entries()) {
+          for (let w = 0; w < 5; w++) {
+            const h = w + 1;
+            for (const fv of weeks[w]) {
+              const fm = fxMetaByFv.get(fv);
+              if (!fm) continue;
+              const lag = extractLagFeatures(fsIdx, {
+                playerId: pid, teamId: meta.teamId, opponentId: fm.opponentId,
+                wasHome: fm.wasHome, cutoffEvent: k, targetKickoffTime: fm.kickoffTime,
+              });
+              const avFeats = extractAvailabilityFeatureMap(availRec, availSnap?.totalPlayers ?? 0, lag.laggedValue);
+              if (h === 1 && gbdtMin) {
+                const mf = buildMinutesFeatureArray({
+                  position: meta.position, wasHome: fm.wasHome,
+                  logPStart: fv.pStart, logP60: fv.p60Plus, logPPlay: fv.pPlay,
+                  expectedMinutes: fv.expectedMinutes, restDays: fv.restDays,
+                  teammatesAheadPosMins: tMap.get(pid) ?? 0, lag,
+                  availability: avFeats,
+                  isReturningRegular: isReturning ? 1 : 0,
+                  featureNames: gbdtMin.started?.model.featureNames,
+                });
+                const blended = applyGbdtMinutesBlend(
+                  gbdtMin, mf, { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay },
+                  meta.position === 'GKP' ? 0.95 : 0.93, fm.horizonAvail,
+                );
+                recomputeFromMinutes(fv, blended, rules);
+              } else if (h >= 2 && gbdtHz) {
+                const bk = horizonMinutesBucketOf(h);
+                const hzB = bk ? gbdtHz[bk] : undefined;
+                if (!hzB) continue;
+                const hf = buildHorizonMinutesFeatureArray({
+                  position: meta.position, wasHome: fm.wasHome, horizon: h,
+                  logPStart: fv.pStart, logP60: fv.p60Plus, logPPlay: fv.pPlay,
+                  expectedMinutes: fv.expectedMinutes,
+                  targetKickoffIso: fm.kickoffTime,
+                  referenceIso: availSnap?.deadlineIso ?? null,
+                  horizonAvailFactor: fm.horizonAvail,
+                  availability: avFeats,
+                  news: String(availRec?.news ?? ''),
+                  isReturningRegular: isReturning ? 1 : 0,
+                  lag,
+                });
+                const blended = applyGbdtMinutesBlend(
+                  hzB, hf, { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay },
+                  meta.position === 'GKP' ? 0.95 : 0.93, fm.horizonAvail,
+                );
+                recomputeFromMinutes(fv, blended, rules);
+              }
+            }
+          }
+        }
+      };
+
+      if (mode === 'v6') {
+        runGbdtBlendPass();
+        for (const [nk, grp] of normGroups.entries()) normalizeClubStartProbs(grp, rules, Number(nk.split(':')[0]));
+      } else {
+        for (const [nk, grp] of normGroups.entries()) normalizeClubStartProbs(grp, rules, Number(nk.split(':')[0]));
+        if (mode === 'v5_avail') runGbdtBlendPass();
       }
 
       for (const [pid, { meta, weeks }] of fvByPlayer.entries()) {
@@ -914,7 +1039,21 @@ function buildSeasonFrames(params: {
         for (let w = 0; w < 5; w++) {
           let wp = 0, wr = 0, pMiss = 1;
           for (const fv of weeks[w]) {
-            wp += predictFromModel(models[mPos], fv).expectedPoints;
+            let pPred = predictFromModel(models[mPos], fv).expectedPoints;
+            if (gbdtRes && fsIdx && w === 0) {
+              const fm = fxMetaByFv.get(fv);
+              if (fm) {
+                const lag = extractLagFeatures(fsIdx, {
+                  playerId: pid, teamId: meta.teamId, opponentId: fm.opponentId,
+                  wasHome: fm.wasHome, cutoffEvent: k, targetKickoffTime: fm.kickoffTime,
+                });
+                const rf = buildResidualFeatureArray({
+                  wasHome: fm.wasHome, nFx: weeks[w].length || 1, yPhysics: pPred, fv, lag,
+                });
+                pPred = applyGbdtResidualAdjustment(gbdtRes, mPos, pPred, rf, fm.horizonAvail);
+              }
+            }
+            wp += pPred;
             pMiss *= 1 - Math.max(0, Math.min(1, fv.pPlay));
             const rx = [1, recentPts5, recentMins4, recentStarts4, fv.xGPer90, fv.xAPer90, fv.xGCPer90, fv.bpsPer90 / 20, fv.savesPer90 / 3, 0.5, fv.expectedTeamGA, fv.attackMatchupMult, meta.position === 'GKP' ? 1 : 0, meta.position === 'DEF' ? 1 : 0, meta.position === 'FWD' ? 1 : 0];
             wr += ridgeW[w].length ? Math.max(0, dot(ridgeW[w], rx)) : recentPts5;
@@ -966,6 +1105,9 @@ function buildSeasonFrames(params: {
         ridgeTrain[w].push({ gw: tgw, x: rx, y: tm.totalPoints });
       }
     }
+  }
+  if (useAvail && availLookups > 0) {
+    console.log(`  [avail-${seasonSlug}-${mode}] hit rate: ${availHits}/${availLookups} (${((availHits / availLookups) * 100).toFixed(1)}%)`);
   }
   return frames;
 }
@@ -1221,6 +1363,35 @@ async function main() {
   }
 
   const args = process.argv.slice(2);
+  if (args.includes('--v6-compare')) {
+    console.log('\n## v6 vs v5-avail GW4–38 Replay (Shipped Solver, Noisy Evidence — NOT a gate)');
+    console.log('| Season | Variant | Net Pts | Hits | Transfers | Cap Pts | Chips Used |');
+    console.log('| :--- | :--- | ---: | ---: | ---: | ---: | :--- |');
+    for (const s of seasons.filter((x) => x.label === '2024/25' || x.label === '2025/26')) {
+      const slug: '2425' | '2526' = s.label === '2024/25' ? '2425' : '2526';
+      const tag = slug === '2425' ? 'eval2425' : 'eval2526';
+      const beforeFrames = buildSeasonFrames({
+        allMatches: s.csv.allMatches, fixtures: s.csv.fixtures, teamIds: s.csv.teamIds, maxGW: s.csv.maxGW,
+        priorsById: s.priorsById, defConDispersions: DEFAULT_DEFCON_DISPERSION, priorStrengths: s.priorStrengths,
+        seasonSlug: slug, codeByEl: s.csv.codeByEl, mode: 'v5_avail',
+        minutesModelPath: path.join(CACHE, `ml-minutes-v5base-${tag}.json`),
+        residualsModelPath: path.join(CACHE, `ml-residuals-${tag}.json`),
+      });
+      const afterFrames = buildSeasonFrames({
+        allMatches: s.csv.allMatches, fixtures: s.csv.fixtures, teamIds: s.csv.teamIds, maxGW: s.csv.maxGW,
+        priorsById: s.priorsById, defConDispersions: DEFAULT_DEFCON_DISPERSION, priorStrengths: s.priorStrengths,
+        seasonSlug: slug, codeByEl: s.csv.codeByEl, mode: 'v6',
+        minutesModelPath: path.join(CACHE, `ml-minutes-eval${slug}.json`),
+        horizonMinutesModelPath: path.join(CACHE, `ml-horizon-eval${slug}.json`),
+        residualsModelPath: path.join(CACHE, `ml-residuals-eval${slug}.json`),
+      });
+      const bRes = runReplay(beforeFrames, 'model', 'shipped', true);
+      const aRes = runReplay(afterFrames, 'model', 'shipped', true);
+      console.log(`| ${s.label} | Before (v5-base + avail + MID res) | ${bRes.totalPts} | ${bRes.totalHits} | ${bRes.totalTransfers} | ${bRes.totalCapPts} | ${bRes.usedChips.join(', ') || '—'} |`);
+      console.log(`| ${s.label} | After (v6 SetA + ret + h56 + MID res) | **${aRes.totalPts}** (${aRes.totalPts - bRes.totalPts >= 0 ? '+' : ''}${aRes.totalPts - bRes.totalPts}) | ${aRes.totalHits} | ${aRes.totalTransfers} | ${aRes.totalCapPts} | ${aRes.usedChips.join(', ') || '—'} |`);
+    }
+    return;
+  }
   const seasonIdx = args.indexOf('--season');
   const seasonFilter = seasonIdx >= 0 && args[seasonIdx + 1] ? args[seasonIdx + 1] : null;
   const numArg = (flag: string, def: number) => {

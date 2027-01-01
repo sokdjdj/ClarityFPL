@@ -38,8 +38,10 @@ import {
   extractPlayerFixtureFeatures,
   isFixtureComplete,
   isFixtureOfficial,
+  isReturningRegularPlayer,
   normalizeClubStartProbs,
   predictFromModel,
+  recomputeFromMinutes,
   round1,
   round2,
   runWalkForwardBacktest,
@@ -55,10 +57,19 @@ import { getMultiSeasonPriors, normalizePlayerName, type MultiSeasonPlayerPrior 
 import { elementTypeToPosition, FPL_2026_27_RULES } from './scoringConfig';
 import { buildFeatureStoreIndex, extractLagFeatures } from './featureStore';
 import {
+  deriveHorizonAvailabilityFactor,
+  extractAvailabilityFeatureMap,
+  parseFplReturnDateMs,
+} from './availabilityArchive';
+export { deriveHorizonAvailabilityFactor, parseFplReturnDateMs };
+import {
   applyGbdtMinutesBlend,
   applyGbdtResidualAdjustment,
+  buildHorizonMinutesFeatureArray,
   buildMinutesFeatureArray,
   buildResidualFeatureArray,
+  horizonMinutesBucketOf,
+  loadGbdtHorizonMinutesModel,
   loadGbdtMinutesModel,
   loadGbdtResidualsModel,
 } from './models/index';
@@ -753,93 +764,6 @@ export function deriveAvailabilityFactor(el: any): { chance: number; factor: num
   return { chance: 100, factor: 1.0 };
 }
 
-const MONTH_INDEX: Record<string, number> = {
-  jan: 0, january: 0,
-  feb: 1, february: 1,
-  mar: 2, march: 2,
-  apr: 3, april: 3,
-  may: 4, may_: 4,
-  jun: 5, june: 5,
-  jul: 6, july: 6,
-  aug: 7, august: 7,
-  sep: 8, sept: 8, september: 8,
-  oct: 9, october: 9,
-  nov: 10, november: 10,
-  dec: 11, december: 11,
-};
-
-function parseFplReturnDateMs(dayStr: string, monthStr: string, anchorMs: number): number | null {
-  const day = Number(dayStr);
-  const mon = MONTH_INDEX[monthStr.toLowerCase()];
-  if (!Number.isFinite(day) || day < 1 || day > 31 || mon === undefined) return null;
-  const anchorYear = new Date(anchorMs).getUTCFullYear();
-  // Pick year in [anchorYear - 1, anchorYear + 1] closest to anchorMs (handles Dec -> Jan wrap cleanly)
-  let bestMs = Date.UTC(anchorYear, mon, day, 12, 0, 0);
-  let bestDist = Math.abs(bestMs - anchorMs);
-  for (const yr of [anchorYear - 1, anchorYear + 1]) {
-    const cand = Date.UTC(yr, mon, day, 12, 0, 0);
-    const dist = Math.abs(cand - anchorMs);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestMs = cand;
-    }
-  }
-  return bestMs;
-}
-
-/**
- * Multi-GW availability factor parser using FPL status + structured `news` return dates:
- * distinguishes 1-match suspensions, explicit "Expected back DD Mon" / "Suspended until DD Mon",
- * long-term "Unknown return date", and unavailable/loaned players ('u') against each fixture kickoff.
- */
-export function deriveHorizonAvailabilityFactor(
-  el: any,
-  baseAvailFactor: number,
-  targetKickoffIso: string | null,
-  offset: number,
-  referenceIso?: string | null,
-): number {
-  if (offset <= 0) return clamp(baseAvailFactor, 0, 1);
-  if (baseAvailFactor >= 0.99) return 1.0;
-
-  const status = String(el?.status ?? 'a');
-  if (status === 'u') return 0; // Left club / loaned out / permanently unavailable
-
-  const news = String(el?.news ?? '').trim();
-  if (/unknown return date/i.test(news)) {
-    return offset <= 2 ? 0.05 : round2(clamp(0.05 + (offset - 2) * 0.12, 0.05, 0.45));
-  }
-
-  const dateMatch = news.match(/(expected back|suspended until)\s+(\d{1,2})\s+([A-Za-z]{3,9})/i);
-  if (dateMatch && targetKickoffIso) {
-    const targetMs = Date.parse(targetKickoffIso);
-    const anchorMs = referenceIso ? Date.parse(referenceIso) : targetMs;
-    if (Number.isFinite(targetMs) && Number.isFinite(anchorMs)) {
-      const returnMs = parseFplReturnDateMs(dateMatch[2], dateMatch[3], anchorMs);
-      if (returnMs !== null) {
-        const isSuspension = dateMatch[1].toLowerCase().startsWith('suspended');
-        if (isSuspension) {
-          return targetMs < returnMs - 12 * 3_600_000 ? 0 : 1.0;
-        }
-        if (targetMs < returnMs - 24 * 3_600_000) return 0.05;
-        if (targetMs < returnMs + 6 * 86_400_000) return 0.75;
-        return 0.95;
-      }
-    }
-  }
-
-  if (status === 's') {
-    if (/3\s*match|red card|violent/i.test(news)) {
-      return offset < 3 ? 0 : 1.0;
-    }
-    return offset === 1 ? 0.9 : 1.0;
-  }
-
-  return baseAvailFactor === 0
-    ? round2(Math.min(0.65, offset * 0.14))
-    : round2(Math.min(1.0, baseAvailFactor + offset * 0.18));
-}
-
 /**
  * Exact official FPL selling-price formula (in £0.1m ticks):
  * if current price <= purchase price, sell at current price;
@@ -1238,7 +1162,8 @@ export async function getDashboardPayload(
         nextFxEntries.push({ fx, fxId, fv });
 
         const hasRecentMinutes = prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
-        if (hasRecentMinutes) {
+        const isReturning = !hasRecentMinutes && position !== 'GKP' && isReturningRegularPlayer(prior, bundle.nextGW);
+        if (hasRecentMinutes || isReturning) {
           const normKey = `${fxId ?? `${fx.event}:${fx.opponentId}:${fx.isHome ? 1 : 0}`}:${teamId}`;
           const grp = clubFxNormGroups.get(normKey);
           if (grp) grp.push({ position, fv });
@@ -1270,20 +1195,20 @@ export async function getDashboardPayload(
     });
   }
 
-  // Pass B: Apply shared club-level pStart normalization per (fixture, club) — exact parity with walk-forward backtests
-  for (const clubEntries of clubFxNormGroups.values()) {
-    normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
-  }
-
-  // Phase 2.4 & 2.5: Apply Rule-3-validated HistGBDT minutes blend & MID residual stacker on live nextGW
+  // Phase 2.4 & Task 2: Load Rule-3-validated HistGBDT models & build availability-aware feature store
   const gbdtMinutesModel = loadGbdtMinutesModel();
   const gbdtResidualsModel = loadGbdtResidualsModel();
   const liveFsIdx =
     gbdtMinutesModel || gbdtResidualsModel ? buildFeatureStoreIndex(allMatches, fixtureRecords) : null;
-  if (gbdtMinutesModel && liveFsIdx) {
+  const totalPlayersLive = Number(bootstrap?.total_players ?? 0);
+
+  const runLiveGbdtMinutesBlend = () => {
+    if (!gbdtMinutesModel || !liveFsIdx) return;
+    const minFeatNames = gbdtMinutesModel.started?.model.featureNames;
     for (const item of pendingPlayers) {
       const hasRecent = item.prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
-      if (!hasRecent || item.avail.factor <= 0) continue;
+      const isReturning = !hasRecent && item.position !== 'GKP' && isReturningRegularPlayer(item.prior, bundle.nextGW);
+      if ((!hasRecent && !isReturning) || item.avail.factor <= 0) continue;
       for (const { fx, fv } of item.nextFxEntries) {
         const lag = extractLagFeatures(liveFsIdx, {
           playerId: item.id,
@@ -1294,6 +1219,25 @@ export async function getDashboardPayload(
           targetKickoffTime: fx.kickoffTime,
           fallbackValue: round1(Number(item.el.now_cost ?? 40) / 10),
         });
+        const liveAv = extractAvailabilityFeatureMap(
+          {
+            status: String(item.el.status ?? 'a'),
+            chance:
+              item.el.chance_of_playing_next_round !== null && item.el.chance_of_playing_next_round !== undefined && item.el.chance_of_playing_next_round !== ''
+                ? Number(item.el.chance_of_playing_next_round)
+                : item.el.chance_of_playing_this_round !== null && item.el.chance_of_playing_this_round !== undefined && item.el.chance_of_playing_this_round !== ''
+                  ? Number(item.el.chance_of_playing_this_round)
+                  : null,
+            news: String(item.el.news ?? ''),
+            sel: Number(item.el.selected_by_percent ?? 0),
+            trIn: Number(item.el.transfers_in_event ?? 0),
+            trOut: Number(item.el.transfers_out_event ?? 0),
+            penOrder: item.el.penalties_order !== null && item.el.penalties_order !== undefined ? Number(item.el.penalties_order) : null,
+            cost: round1(Number(item.el.now_cost ?? 40) / 10),
+          },
+          totalPlayersLive,
+          round1(Number(item.el.now_cost ?? 40) / 10),
+        );
         const mf = buildMinutesFeatureArray({
           position: item.position,
           wasHome: fx.isHome,
@@ -1304,10 +1248,10 @@ export async function getDashboardPayload(
           restDays: fv.restDays,
           teammatesAheadPosMins: teammatesAheadMap.get(item.id) ?? 0,
           lag,
+          availability: liveAv,
+          isReturningRegular: isReturning ? 1 : 0,
+          featureNames: minFeatNames,
         });
-        const oldPlay = Math.max(0.01, fv.pPlay);
-        const old60 = Math.max(0.01, fv.p60Plus);
-        const oldMins = Math.max(1, fv.expectedMinutes);
         const blended = applyGbdtMinutesBlend(
           gbdtMinutesModel,
           mf,
@@ -1315,37 +1259,15 @@ export async function getDashboardPayload(
           item.position === 'GKP' ? 0.95 : 0.93,
           item.avail.factor,
         );
-        const newMins =
-          blended.p60Plus * fv.avgMinsWhen60Plus +
-          Math.max(0, blended.pStart - blended.p60Plus) * 52 +
-          Math.max(0, blended.pPlay - blended.pStart) * 20;
-        const mScale = clamp(newMins / oldMins, 0, 4.0);
-        const pScale = clamp(blended.pPlay / oldPlay, 0, 4.0);
-        const cScale = clamp(blended.p60Plus / old60, 0, 4.0);
-        fv.pPlay = blended.pPlay;
-        fv.pStart = blended.pStart;
-        fv.p60Plus = blended.p60Plus;
-        fv.expectedMinutes = newMins;
-        fv.appExpected =
-          blended.pPlay * FPL_2026_27_RULES.appearanceUnder60 +
-          blended.p60Plus * (FPL_2026_27_RULES.appearance60Plus - FPL_2026_27_RULES.appearanceUnder60);
-        fv.xGExpected *= mScale;
-        fv.xAExpected *= mScale;
-        fv.xCSExpected *= cScale;
-        fv.cleanSheetProb = clamp(fv.cleanSheetProb * cScale, 0, 0.95);
-        fv.defConExpected *= cScale;
-        fv.defConProb = clamp(fv.defConProb * cScale, 0, 0.98);
-        fv.savesExpected *= cScale;
-        fv.bonusExpected *= mScale;
-        fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
-        fv.cardsExpected *= pScale;
-        fv.otherEv = (fv.otherEv ?? 0) * mScale;
-        fv.componentSum =
-          fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected +
-          fv.defConExpected + fv.savesExpected + fv.bonusExpected +
-          fv.cardsExpected + (fv.otherEv ?? 0);
+        recomputeFromMinutes(fv, blended, FPL_2026_27_RULES);
       }
     }
+  };
+
+  // Blend GBDT minutes FIRST (availability-aware v6 model), then normalize healthy club totals
+  runLiveGbdtMinutesBlend();
+  for (const clubEntries of clubFxNormGroups.values()) {
+    normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
   }
 
   // Pass C: Score normalized nextGW projections, populate 10k match-sim inputs, and build normalized 6-GW horizon
@@ -1357,6 +1279,7 @@ export async function getDashboardPayload(
   for (const item of pendingPlayers) {
     const { el, id, teamId, position, avail, prior, upcomingAll, msPrior } = item;
     const hasRecentMinutes = prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
+    const isReturning = !hasRecentMinutes && position !== 'GKP' && isReturningRegularPlayer(prior, bundle.nextGW);
     const weeks: Array<FeatureVector[]> = [[]]; // index 0 reserved for nextGW
     for (let offset = 1; offset < 6; offset++) {
       const targetEvent = bundle.nextGW + offset;
@@ -1374,7 +1297,7 @@ export async function getDashboardPayload(
           penaltiesOrder: el.penalties_order ?? null,
         });
         weekFvs.push(fv);
-        if (hasRecentMinutes) {
+        if (hasRecentMinutes || isReturning) {
           const normKey = `${targetEvent}:${fx.opponentId}:${fx.isHome ? 1 : 0}:${teamId}`;
           const grp = horizonNormGroups.get(normKey);
           if (grp) grp.push({ position, fv });
@@ -1386,7 +1309,86 @@ export async function getDashboardPayload(
     horizonFvByPlayer.set(id, weeks);
   }
 
-  // Pass C2: Apply shared club-level pStart normalization identically to horizon weeks 1..5 (attrition-preserving)
+  // Pass C2: Blend validated Task 3 horizon minutes GBDT (h56) BEFORE club-level pStart normalization
+  const gbdtHorizonMinutesModel = loadGbdtHorizonMinutesModel();
+  if (gbdtHorizonMinutesModel && liveFsIdx) {
+    for (const item of pendingPlayers) {
+      const hasRecent = item.prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
+      const isReturning = !hasRecent && item.position !== 'GKP' && isReturningRegularPlayer(item.prior, bundle.nextGW);
+      if (!hasRecent && !isReturning) continue;
+      const weeks = horizonFvByPlayer.get(item.id);
+      if (!weeks) continue;
+      const liveAv = extractAvailabilityFeatureMap(
+        {
+          status: String(item.el.status ?? 'a'),
+          chance:
+            item.el.chance_of_playing_next_round !== null && item.el.chance_of_playing_next_round !== undefined && item.el.chance_of_playing_next_round !== ''
+              ? Number(item.el.chance_of_playing_next_round)
+              : item.el.chance_of_playing_this_round !== null && item.el.chance_of_playing_this_round !== undefined && item.el.chance_of_playing_this_round !== ''
+                ? Number(item.el.chance_of_playing_this_round)
+                : null,
+          news: String(item.el.news ?? ''),
+          sel: Number(item.el.selected_by_percent ?? 0),
+          trIn: Number(item.el.transfers_in_event ?? 0),
+          trOut: Number(item.el.transfers_out_event ?? 0),
+          penOrder: item.el.penalties_order !== null && item.el.penalties_order !== undefined ? Number(item.el.penalties_order) : null,
+          cost: round1(Number(item.el.now_cost ?? 40) / 10),
+        },
+        totalPlayersLive,
+        round1(Number(item.el.now_cost ?? 40) / 10),
+      );
+      for (let offset = 1; offset < 6; offset++) {
+        const h = offset + 1;
+        const bk = horizonMinutesBucketOf(h);
+        const hzBundle = bk ? gbdtHorizonMinutesModel[bk] : undefined;
+        if (!hzBundle) continue;
+        const targetEvent = bundle.nextGW + offset;
+        const gFx = item.upcomingAll.filter((f) => f.event === targetEvent);
+        const weekFvs = weeks[offset] ?? [];
+        for (let fi = 0; fi < weekFvs.length && fi < gFx.length; fi++) {
+          const fv = weekFvs[fi];
+          const fx = gFx[fi];
+          const futureAvail = deriveHorizonAvailabilityFactor(item.el, item.avail.factor, fx.kickoffTime, offset, refIso);
+          if (futureAvail <= 0) continue;
+          const lag = extractLagFeatures(liveFsIdx, {
+            playerId: item.id,
+            teamId: item.teamId,
+            opponentId: fx.opponentId,
+            wasHome: fx.isHome,
+            cutoffEvent: bundle.nextGW,
+            targetKickoffTime: fx.kickoffTime,
+            fallbackValue: round1(Number(item.el.now_cost ?? 40) / 10),
+          });
+          const hf = buildHorizonMinutesFeatureArray({
+            position: item.position,
+            wasHome: fx.isHome,
+            horizon: h,
+            logPStart: fv.pStart,
+            logP60: fv.p60Plus,
+            logPPlay: fv.pPlay,
+            expectedMinutes: fv.expectedMinutes,
+            targetKickoffIso: fx.kickoffTime,
+            referenceIso: refIso,
+            horizonAvailFactor: futureAvail,
+            availability: liveAv,
+            news: String(item.el.news ?? ''),
+            isReturningRegular: isReturning ? 1 : 0,
+            lag,
+          });
+          const blended = applyGbdtMinutesBlend(
+            hzBundle,
+            hf,
+            { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay },
+            item.position === 'GKP' ? 0.95 : 0.93,
+            futureAvail,
+          );
+          recomputeFromMinutes(fv, blended, FPL_2026_27_RULES);
+        }
+      }
+    }
+  }
+
+  // Pass C3: Apply shared club-level pStart normalization identically to horizon weeks 1..5 (attrition-preserving)
   for (const [normKey, clubEntries] of horizonNormGroups.entries()) {
     const targetEv = Number(normKey.split(':')[0]);
     const h = Math.max(2, targetEv - bundle.nextGW + 1);

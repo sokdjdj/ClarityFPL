@@ -3,11 +3,16 @@ import path from 'node:path';
 import { getDashboardPayload } from '../server/fplService';
 import { buildCaptainRecommendations } from '../server/predictionEngine';
 
+export const SNAPSHOT_WINDOW = 'season_ewma' as const;
+
 async function main() {
-  const dash = await getDashboardPayload('recent_5', true);
+  const dash = await getDashboardPayload(SNAPSHOT_WINDOW, true);
   const deadlineIso = dash.nextGWDeadline;
   const nowMs = Date.now();
   const allowPost = process.argv.includes('--allow-post-deadline');
+  const winArgIdx = process.argv.indexOf('--only-within-hours');
+  const maxHoursBefore =
+    winArgIdx >= 0 && process.argv[winArgIdx + 1] ? Number(process.argv[winArgIdx + 1]) : null;
 
   if (!deadlineIso) {
     throw new Error(`No deadline timestamp found for upcoming GW${dash.nextGW}; aborting snapshot.`);
@@ -24,8 +29,25 @@ async function main() {
     );
   }
 
+  const minsBeforeDeadline = (deadlineMs - nowMs) / 60_000;
+  if (isPreDeadline && maxHoursBefore !== null && Number.isFinite(maxHoursBefore) && minsBeforeDeadline > maxHoursBefore * 60) {
+    console.log(
+      `Skipping snapshot: GW${dash.nextGW} deadline is ${Math.round(minsBeforeDeadline)} mins away (> ${maxHoursBefore * 60} min window).`,
+    );
+    return;
+  }
+
   const snapDir = path.resolve(process.cwd(), 'snapshots');
   fs.mkdirSync(snapDir, { recursive: true });
+  if (isPreDeadline && maxHoursBefore !== null) {
+    const existing = fs
+      .readdirSync(snapDir)
+      .find((f) => f.startsWith(`gw${dash.nextGW}-predictions-predeadline-`) && f.endsWith('.json'));
+    if (existing) {
+      console.log(`Skipping snapshot: immutable pre-deadline snapshot already exists for GW${dash.nextGW} (${existing}).`);
+      return;
+    }
+  }
   const stamp = new Date(nowMs).toISOString().replace(/[:.]/g, '-');
   const fileName = isPreDeadline
     ? `gw${dash.nextGW}-predictions-predeadline-${stamp}.json`
