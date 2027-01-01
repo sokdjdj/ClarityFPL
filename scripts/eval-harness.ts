@@ -62,6 +62,7 @@ const label = argVal('--label', 'eval');
 const outPath = argVal('--out', '');
 const mdPath = argVal('--md', '');
 const windowArg = argVal('--window', 'season_ewma') as TimeWindow;
+const baselinePath = argVal('--baseline', '');
 const seasonsFilter = new Set(argVal('--seasons', '2425,2526').split(','));
 
 const CACHE = path.resolve(process.cwd(), '.cache');
@@ -566,6 +567,9 @@ function evaluateSeason(params: {
     const gwList = Array.from(byGw.values());
     const ciVsLast5 = pairedGwBootstrapRmseDiff(gwList.map((g) => ({ sqErrA: g.sqM, sqErrB: g.sqL5 })));
     const ciVsRidge = pairedGwBootstrapRmseDiff(gwList.map((g) => ({ sqErrA: g.sqM, sqErrB: g.sqR })));
+    const gwStats = Array.from(byGw.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([gw, g]) => ({ gw, n: g.sqM.length, sumSq: g.sqM.reduce((s, v) => s + v, 0), sqErrs: g.sqM.map((v) => Number(v.toFixed(4))) }));
     return {
       n: rows.length,
       rmse: r4(rmseOf(p, y)),
@@ -576,9 +580,7 @@ function evaluateSeason(params: {
       bias: r3(mean(p) - mean(y)),
       slope: calSlope(p, y),
       spearman: spearmanCorrelation(p, y),
-      gwStats: Array.from(byGw.entries())
-        .sort((a, b) => a[0] - b[0])
-        .map(([gw, g]) => ({ gw, n: g.sqM.length, sumSq: g.sqM.reduce((s, v) => s + v, 0) })),
+      gwStats,
     };
   };
 
@@ -753,6 +755,139 @@ function evaluateSeason(params: {
     }
   }
 
+  // Phase 1.1: Decision-aligned scoreboard — Top-30 per position, DGW/SGW, price tiers (lagged t-1), return tiers, captain & Top-11
+  const h1ByGwPlayer = new Map<string, { gw: number; playerId: number; position: Position; pred: number; ridge: number; last5: number; actual: number; nFx: number; laggedValue: number }>();
+  for (const r of h1Playable) {
+    const key = `${r.deadlineGW}:${r.playerId}`;
+    const existing = h1ByGwPlayer.get(key);
+    const pHist = byPlayer.get(r.playerId) ?? [];
+    let laggedVal = 0;
+    for (let i = pHist.length - 1; i >= 0; i--) {
+      if (pHist[i].event < r.deadlineGW && pHist[i].value && pHist[i].value! > 0) {
+        laggedVal = pHist[i].value!;
+        break;
+      }
+    }
+    const rPred = ridgePredsBySample.get(r) ?? r.last5;
+    if (existing) {
+      existing.pred += r.pred;
+      existing.ridge += rPred;
+      existing.last5 += r.last5;
+      existing.actual += r.actual;
+      existing.nFx += 1;
+    } else {
+      h1ByGwPlayer.set(key, {
+        gw: r.deadlineGW, playerId: r.playerId, position: r.position,
+        pred: r.pred, ridge: rPred, last5: r.last5, actual: r.actual, nFx: 1, laggedValue: laggedVal,
+      });
+    }
+  }
+  const summedH1 = Array.from(h1ByGwPlayer.values());
+  const byGwSummed = new Map<number, typeof summedH1>();
+  for (const row of summedH1) {
+    const arr = byGwSummed.get(row.gw) ?? [];
+    arr.push(row);
+    byGwSummed.set(row.gw, arr);
+  }
+
+  // Top-30 predicted players per position per GW (pooled & per position)
+  const top30Rows: typeof summedH1 = [];
+  const top30ByPos: Record<Position, typeof summedH1> = { GKP: [], DEF: [], MID: [], FWD: [] };
+  const capPtsList: number[] = [];
+  const oracleCapList: number[] = [];
+  const top11PtsList: number[] = [];
+  const oracleTop11List: number[] = [];
+
+  for (const [_gw, rows] of Array.from(byGwSummed.entries()).sort((a, b) => a[0] - b[0])) {
+    for (const pos of POS) {
+      const top = rows.filter((x) => x.position === pos).sort((a, b) => b.pred - a.pred).slice(0, 30);
+      for (const t of top) { top30Rows.push(t); top30ByPos[pos].push(t); }
+    }
+    const byPred = [...rows].sort((a, b) => b.pred - a.pred);
+    const byAct = [...rows].sort((a, b) => b.actual - a.actual);
+    if (byPred.length > 0) {
+      capPtsList.push(byPred[0].actual);
+      oracleCapList.push(byAct[0].actual);
+      top11PtsList.push(byPred.slice(0, 11).reduce((s, x) => s + x.actual, 0));
+      oracleTop11List.push(byAct.slice(0, 11).reduce((s, x) => s + x.actual, 0));
+    }
+  }
+
+  const summarizeSummedSlice = (rows: typeof summedH1) => {
+    if (rows.length === 0) return { n: 0, meanPred: 0, meanAct: 0, bias: 0, slope: 0, rmse: 0, spearman: 0, rmseRidge: 0, ciVsRidge: [0, 0] as [number, number] };
+    const p = rows.map((x) => x.pred);
+    const y = rows.map((x) => x.actual);
+    const rg = rows.map((x) => x.ridge);
+    const gMap = new Map<number, { sqM: number[]; sqR: number[] }>();
+    for (const x of rows) {
+      const g = gMap.get(x.gw) ?? { sqM: [], sqR: [] };
+      g.sqM.push((x.pred - x.actual) ** 2);
+      g.sqR.push((x.ridge - x.actual) ** 2);
+      gMap.set(x.gw, g);
+    }
+    return {
+      n: rows.length,
+      meanPred: r3(mean(p)),
+      meanAct: r3(mean(y)),
+      bias: r3(mean(p) - mean(y)),
+      slope: calSlope(p, y),
+      rmse: r4(rmseOf(p, y)),
+      rmseRidge: r4(rmseOf(rg, y)),
+      spearman: r3(spearmanCorrelation(p, y)),
+      ciVsRidge: pairedGwBootstrapRmseDiff(Array.from(gMap.values()).map((g) => ({ sqErrA: g.sqM, sqErrB: g.sqR }))),
+    };
+  };
+
+  // Top-30 cum1_5 per GW (pooled top-120 across 4 positions = proxy for top-30/pos)
+  const top30CumRows: Array<{ gw: number; pred: number; ridge: number; actual: number }> = [];
+  const cumByGw = new Map<number, typeof cum15>();
+  for (const c of cum15.filter((x) => x.isPlayable)) {
+    const arr = cumByGw.get(c.gw) ?? [];
+    arr.push(c);
+    cumByGw.set(c.gw, arr);
+  }
+  for (const rows of cumByGw.values()) {
+    const top = [...rows].sort((a, b) => b.pred - a.pred).slice(0, 120);
+    for (const t of top) top30CumRows.push(t);
+  }
+
+  const scoreboard = {
+    top30H1: summarizeSummedSlice(top30Rows),
+    top30H1ByPos: Object.fromEntries(POS.map((pos) => [pos, summarizeSummedSlice(top30ByPos[pos])])),
+    top30Cum15: {
+      n: top30CumRows.length,
+      rmse: r4(rmseOf(top30CumRows.map((x) => x.pred), top30CumRows.map((x) => x.actual))),
+      rmseRidge: r4(rmseOf(top30CumRows.map((x) => x.ridge), top30CumRows.map((x) => x.actual))),
+      spearman: r3(spearmanCorrelation(top30CumRows.map((x) => x.pred), top30CumRows.map((x) => x.actual))),
+      bias: r3(mean(top30CumRows.map((x) => x.pred)) - mean(top30CumRows.map((x) => x.actual))),
+    },
+    fixtureType: {
+      SGW: summarizeSummedSlice(summedH1.filter((x) => x.nFx === 1)),
+      DGW: summarizeSummedSlice(summedH1.filter((x) => x.nFx >= 2)),
+    },
+    priceTiers: {
+      under5: summarizeSummedSlice(summedH1.filter((x) => x.laggedValue > 0 && x.laggedValue < 5.0)),
+      mid5to69: summarizeSummedSlice(summedH1.filter((x) => x.laggedValue >= 5.0 && x.laggedValue < 7.0)),
+      semi7to99: summarizeSummedSlice(summedH1.filter((x) => x.laggedValue >= 7.0 && x.laggedValue < 10.0)),
+      prem10plus: summarizeSummedSlice(summedH1.filter((x) => x.laggedValue >= 10.0)),
+    },
+    returnTiers: {
+      zeros: summarizeSummedSlice(summedH1.filter((x) => x.actual <= 0)),
+      blanks1to2: summarizeSummedSlice(summedH1.filter((x) => x.actual >= 1 && x.actual <= 2)),
+      tickers3to5: summarizeSummedSlice(summedH1.filter((x) => x.actual >= 3 && x.actual <= 5)),
+      haulers6plus: summarizeSummedSlice(summedH1.filter((x) => x.actual >= 6)),
+    },
+    decisions: {
+      gws: capPtsList.length,
+      captainPtsPerGw: r3(mean(capPtsList)),
+      captainPtsSum: capPtsList.reduce((s, v) => s + v, 0),
+      oracleCaptainPtsPerGw: r3(mean(oracleCapList)),
+      top11PtsPerGw: r3(mean(top11PtsList)),
+      top11PtsSum: top11PtsList.reduce((s, v) => s + v, 0),
+      oracleTop11PtsPerGw: r3(mean(oracleTop11List)),
+    },
+  };
+
   return {
     season: seasonLabel,
     reconstructionStatus: 'partial reconstruction (no historical injury flags)',
@@ -762,6 +897,7 @@ function evaluateSeason(params: {
     oracleMinutes: oracleByPos,
     h1Distributional: distByPos,
     probabilityMetrics: probMetrics,
+    scoreboard,
     simParityLikelyStarters: simParity,
   };
 }
@@ -786,6 +922,40 @@ function buildMarkdown(report: any): string {
       const o = s.oracleMinutes[g];
       const d = s.h1Distributional[g];
       lines.push(`| ${g} | ${o.fullRmse} | ${o.oracleMinsRmse} | ${o.minutesGap} | ${(d.coverageP10P90 * 100).toFixed(1)}% | ${d.meanCrps} |`);
+    }
+    if (s.scoreboard) {
+      const sb = s.scoreboard;
+      lines.push('', '### Decision-Aligned Scoreboard (Top-30/pos, Slices, Decisions)');
+      lines.push(`- **Top-30/pos h1:** RMSE \`${sb.top30H1.rmse}\` (Ridge \`${sb.top30H1.rmseRidge}\`, CI \`[${sb.top30H1.ciVsRidge[0]}, ${sb.top30H1.ciVsRidge[1]}]\`), Spearman \`${sb.top30H1.spearman}\`, Bias \`${sb.top30H1.bias}\`, Slope \`${sb.top30H1.slope}\``);
+      lines.push(`- **Top-30/pos cum1_5:** RMSE \`${sb.top30Cum15.rmse}\` (Ridge \`${sb.top30Cum15.rmseRidge}\`), Spearman \`${sb.top30Cum15.spearman}\`, Bias \`${sb.top30Cum15.bias}\``);
+      lines.push(`- **Captain:** \`${sb.decisions.captainPtsPerGw}\`/GW (sum \`${sb.decisions.captainPtsSum}\` across ${sb.decisions.gws} GWs vs Oracle \`${sb.decisions.oracleCaptainPtsPerGw}\`/GW)`);
+      lines.push(`- **Top-11:** \`${sb.decisions.top11PtsPerGw}\`/GW (sum \`${sb.decisions.top11PtsSum}\` vs Oracle \`${sb.decisions.oracleTop11PtsPerGw}\`/GW)`);
+      lines.push('', '| Slice | n | Mean Pred | Mean Act | Bias | Slope | RMSE | Spearman |');
+      lines.push('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+      for (const [name, sl] of [
+        ['SGW (1 fx)', sb.fixtureType.SGW],
+        ['DGW (2+ fx)', sb.fixtureType.DGW],
+        ['Price < £5.0', sb.priceTiers.under5],
+        ['Price £5.0–6.9', sb.priceTiers.mid5to69],
+        ['Price £7.0–9.9', sb.priceTiers.semi7to99],
+        ['Price >= £10.0', sb.priceTiers.prem10plus],
+        ['Zeros (<=0)', sb.returnTiers.zeros],
+        ['Blanks (1–2)', sb.returnTiers.blanks1to2],
+        ['Tickers (3–5)', sb.returnTiers.tickers3to5],
+        ['Haulers (6+)', sb.returnTiers.haulers6plus],
+      ] as Array<[string, any]>) {
+        lines.push(`| ${name} | ${sl.n} | ${sl.meanPred} | ${sl.meanAct} | ${sl.bias} | ${sl.slope} | ${sl.rmse} | ${sl.spearman} |`);
+      }
+      if (s.probabilityMetrics) {
+        const pm = s.probabilityMetrics;
+        lines.push('', `- **Brier:** pStart \`${pm.pStart.brier}\` (skill \`${pm.pStart.skill}\`), p60+ \`${pm.p60Plus.brier}\` (skill \`${pm.p60Plus.skill}\`), CS(GKP/DEF) \`${pm.cleanSheetDefGkp.brier}\` (skill \`${pm.cleanSheetDefGkp.skill}\`)`);
+      }
+    }
+    if (report.baselineDiff?.[key]) {
+      const bd = report.baselineDiff[key];
+      lines.push('', `### Paired Δ vs Baseline (\`${report.baselineLabel}\`)`);
+      lines.push(`- Playable h1 RMSE Δ: \`${bd.h1Delta}\` ${bd.h1CI ? `(95% GW-CI \`[${bd.h1CI[0]}, ${bd.h1CI[1]}]\`)` : ''} | cum1_5 Δ: \`${bd.cum15Delta}\``);
+      lines.push(`- Top-30 h1 RMSE Δ: \`${bd.top30Delta}\` | Spearman Δ: \`${bd.top30SpearmanDelta}\` | Captain/GW Δ: \`${bd.captainDelta}\``);
     }
     lines.push('');
   }
@@ -862,6 +1032,35 @@ async function main() {
         hasDefCon: false,
         runSimParity: false,
       });
+    }
+  }
+
+  if (baselinePath && fs.existsSync(baselinePath)) {
+    const base = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+    report.baselineLabel = base.label ?? baselinePath;
+    report.baselineDiff = {};
+    const pairedCi = (curStats: any[], baseStats: any[]): [number, number] | null => {
+      if (!Array.isArray(curStats) || !Array.isArray(baseStats)) return null;
+      const bMap = new Map(baseStats.map((g) => [g.gw, g]));
+      const groups: Array<{ sqErrA: number[]; sqErrB: number[] }> = [];
+      for (const cg of curStats) {
+        const bg = bMap.get(cg.gw);
+        if (!bg || !Array.isArray(cg.sqErrs) || !Array.isArray(bg.sqErrs) || cg.sqErrs.length !== bg.sqErrs.length) continue;
+        groups.push({ sqErrA: cg.sqErrs, sqErrB: bg.sqErrs });
+      }
+      if (groups.length < 3) return null;
+      return pairedGwBootstrapRmseDiff(groups);
+    };
+    for (const key of ['season202526', 'season202425']) {
+      if (!report[key] || !base[key]) continue;
+      report.baselineDiff[key] = {
+        h1Delta: r4(report[key].horizons.Playable.h1.rmse - base[key].horizons.Playable.h1.rmse),
+        h1CI: pairedCi(report[key].horizons.Playable.h1.gwStats, base[key].horizons.Playable.h1.gwStats),
+        cum15Delta: r4(report[key].horizons.Playable.cum1_5.rmse - base[key].horizons.Playable.cum1_5.rmse),
+        top30Delta: r4(report[key].scoreboard.top30H1.rmse - base[key].scoreboard.top30H1.rmse),
+        top30SpearmanDelta: r3(report[key].scoreboard.top30H1.spearman - base[key].scoreboard.top30H1.spearman),
+        captainDelta: r3(report[key].scoreboard.decisions.captainPtsPerGw - base[key].scoreboard.decisions.captainPtsPerGw),
+      };
     }
   }
 
