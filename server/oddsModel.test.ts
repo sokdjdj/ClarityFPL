@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import {
   anytimeScorerImpliedXG,
   blendTeamGoalLambdas,
@@ -10,8 +11,14 @@ import {
 } from './oddsModel';
 import { dixonColesTau, extractPlayerFixtureFeatures, type HistoricalPlayerMatch, type TeamStrengths } from './predictionEngine';
 import { matchOddsFixtureToFpl, normalizeOddsTeamName } from './oddsTeamMap';
-import { computeSharpWeightedMarketLambdas, resolveConfiguredOddsBlendWeight } from './oddsService';
-import { scoreHoldoutSnapshots } from '../scripts/score-holdout';
+import {
+  computeSharpWeightedMarketLambdas,
+  parseCreditsRemainingHeader,
+  resolveConfiguredOddsBlendWeight,
+  shouldReuseCachedOdds,
+} from './oddsService';
+import { scoreHoldoutSnapshots, verifySnapshotManifest } from '../scripts/score-holdout';
+import { shouldCapturePreDeadlineSnapshot } from '../scripts/snapshot-gw';
 
 function synthProbs(lh: number, la: number, rho = -0.065) {
   let pH = 0, pD = 0, pA = 0, pOver = 0, norm = 0;
@@ -291,4 +298,78 @@ test('v6.1: scoreHoldoutSnapshots rejects post-deadline snapshots and scores pai
   assert.equal(summary.oddsComparison.rmseWithOdds, 1);
   assert.equal(summary.oddsComparison.delta, -1);
   assert.ok(summary.oddsComparison.ci95 && summary.oddsComparison.ci95[1] < 0);
+});
+
+test('v6.1 audit: shouldCapturePreDeadlineSnapshot skips outside window and existing GW before odds fetch', () => {
+  const dl = '2027-01-10T11:30:00Z';
+  const dlMs = Date.parse(dl);
+  // 3h before deadline with 1.5h window -> skip (0 Odds API credits)
+  const tooEarly = shouldCapturePreDeadlineSnapshot({
+    nextGW: 21, deadlineIso: dl, nowMs: dlMs - 180 * 60_000, maxHoursBefore: 1.5, allowPost: false, existingFiles: [],
+  });
+  assert.equal(tooEarly.action, 'skip');
+  // Inside 90m window, no existing file -> capture
+  const inWindow = shouldCapturePreDeadlineSnapshot({
+    nextGW: 21, deadlineIso: dl, nowMs: dlMs - 60 * 60_000, maxHoursBefore: 1.5, allowPost: false, existingFiles: [],
+  });
+  assert.equal(inWindow.action, 'capture');
+  assert.equal(inWindow.isPreDeadline, true);
+  // Inside 90m window, already captured -> skip
+  const dup = shouldCapturePreDeadlineSnapshot({
+    nextGW: 21, deadlineIso: dl, nowMs: dlMs - 30 * 60_000, maxHoursBefore: 1.5, allowPost: false,
+    existingFiles: ['gw21-predictions-predeadline-2027-01-10T10-15-00-000Z.json'],
+  });
+  assert.equal(dup.action, 'skip');
+  // Post-deadline without allowPost -> error
+  const post = shouldCapturePreDeadlineSnapshot({
+    nextGW: 21, deadlineIso: dl, nowMs: dlMs + 5 * 60_000, maxHoursBefore: 1.5, allowPost: false, existingFiles: [],
+  });
+  assert.equal(post.action, 'error');
+});
+
+test('v6.1 audit: odds cache cooldown, empty credits header, manifest SHA-256, and promoted clubs', () => {
+  const t0 = 1_700_000_000_000;
+  assert.equal(shouldReuseCachedOdds(t0, t0 + 3 * 3_600_000, false), true);
+  assert.equal(shouldReuseCachedOdds(t0, t0 + 5 * 3_600_000, false), false);
+  assert.equal(shouldReuseCachedOdds(t0, t0 + 5 * 60_000, true), true);   // 15m force-refresh cooldown
+  assert.equal(shouldReuseCachedOdds(t0, t0 + 20 * 60_000, true), false);
+
+  assert.equal(parseCreditsRemainingHeader(null), null);
+  assert.equal(parseCreditsRemainingHeader(''), null);
+  assert.equal(parseCreditsRemainingHeader('   '), null);
+  assert.equal(parseCreditsRemainingHeader('482'), 482);
+
+  const buf = Buffer.from('{"ok":true}');
+  const goodSha = crypto.createHash('sha256').update(buf).digest('hex');
+  assert.equal(verifySnapshotManifest('gw21.json', buf, { 'gw21.json': { sha256: goodSha } }), null);
+  assert.match(
+    verifySnapshotManifest('gw21.json', Buffer.from('{"ok":false}'), { 'gw21.json': { sha256: goodSha } }) ?? '',
+    /SHA-256 mismatch/,
+  );
+
+  // Promoted clubs resolve cleanly and Manchester City / United never collide via suffix stripping
+  const teams = [
+    { id: 1, name: 'Coventry', shortName: 'COV' },
+    { id: 2, name: 'West Brom', shortName: 'WBA' },
+    { id: 3, name: 'Man City', shortName: 'MCI' },
+    { id: 4, name: 'Man Utd', shortName: 'MUN' },
+    { id: 5, name: 'Real Club', shortName: 'RCL' },
+  ];
+  const fxs = [
+    { id: 1, event: 1, teamH: 1, teamA: 2, kickoffTime: '2027-08-15T15:00:00Z' },
+    { id: 2, event: 1, teamH: 3, teamA: 4, kickoffTime: '2027-08-15T17:30:00Z' },
+  ];
+  const matched = matchOddsFixtureToFpl(
+    [
+      { homeTeam: 'Coventry City', awayTeam: 'West Bromwich Albion', commenceTime: '2027-08-15T15:00:00Z' },
+      { homeTeam: 'Manchester City', awayTeam: 'Manchester United', commenceTime: '2027-08-15T17:30:00Z' },
+      { homeTeam: 'Manchester FC', awayTeam: 'Real Club', commenceTime: '2027-08-15T15:00:00Z' },
+    ],
+    teams,
+    fxs,
+  );
+  assert.equal(matched.byFixtureId.size, 2);
+  assert.ok(matched.byFixtureId.has(1));
+  assert.ok(matched.byFixtureId.has(2));
+  assert.deepEqual(matched.unmatchedTeams, ['Manchester FC']); // ambiguous stripped key rejected
 });

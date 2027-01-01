@@ -1257,11 +1257,14 @@ export async function getDashboardPayload(
     });
   }
 
-  // Phase 2.4 & Task 2: Load Rule-3-validated HistGBDT models & build availability-aware feature store
+  // Phase 2.4 & Task 2/3: Load Rule-3-validated HistGBDT models & build availability-aware feature store
   const gbdtMinutesModel = loadGbdtMinutesModel();
+  const gbdtHorizonMinutesModel = loadGbdtHorizonMinutesModel();
   const gbdtResidualsModel = loadGbdtResidualsModel();
   const liveFsIdx =
-    gbdtMinutesModel || gbdtResidualsModel ? buildFeatureStoreIndex(allMatches, fixtureRecords) : null;
+    gbdtMinutesModel || gbdtHorizonMinutesModel || gbdtResidualsModel
+      ? buildFeatureStoreIndex(allMatches, fixtureRecords)
+      : null;
   const totalPlayersLive = Number(bootstrap?.total_players ?? 0);
 
   const runLiveGbdtMinutesBlend = () => {
@@ -1372,7 +1375,6 @@ export async function getDashboardPayload(
   }
 
   // Pass C2: Blend validated Task 3 horizon minutes GBDT (h56) BEFORE club-level pStart normalization
-  const gbdtHorizonMinutesModel = loadGbdtHorizonMinutesModel();
   if (gbdtHorizonMinutesModel && liveFsIdx) {
     for (const item of pendingPlayers) {
       const hasRecent = item.prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
@@ -1766,7 +1768,7 @@ export async function getDashboardPayload(
         defConMismatchFixed: c.defConMismatchFixed,
       })),
       auditNotes: [
-        'Primary production model: v5-physics-logistic-dc (opponent-adjusted iterative Poisson team ratings, per-horizon logistic minutes with club-level pStart normalization, full-season metric-specific EWMA with opponent-adjusted & spike-damped xG/xA, GKP penalty-save EV, and exact discrete analytic scenario-mixture PMFs).',
+        `Primary production model: v6.1-physics-gbdt-avail-odds (opponent-adjusted iterative Poisson team ratings, availability-aware Set-A HistGBDT minutes + h56 horizon GBDT blended pre-normalization, returning-regular restoration, shipped MID residual, optional h=1 sharp-weighted bookmaker odds blend [${matchedOddsCount > 0 && oddsWeight > 0 ? `active w=${oddsWeight} across ${matchedOddsCount} fx` : 'w=0 / Dixon-Coles only'}], and exact discrete analytic scenario-mixture PMFs).`,
         'Discrete analytic PMF [p10, p90] spans ~85–90% empirical coverage due to integer point mass (DGWs combined by exact discrete convolution; offline 10k match MC reserved for diagnostics).',
         'Card penalty is strictly ≤0, GKP def-con is fixed at 0, and analytical (C, VC) pair EV ranks captains identically in live serving and backtests.',
         archive.unmatchedWarning ?? '2025/26 defensive contributions rebuilt directly from raw CBIT (DEF) / CBIRT (MID/FWD) actions.',

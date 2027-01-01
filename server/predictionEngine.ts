@@ -2536,7 +2536,7 @@ export function recomputeFromMinutes(
     fv.xGExpected = fv.xGPer90 * minsFrac * rules.goalPoints[position] * fv.attackMatchupMult * finMult * goalMult;
     fv.xAExpected = fv.xAPer90 * minsFrac * rules.assistPoints * fv.attackMatchupMult * fv.assistMult;
     fv.cardsExpected =
-      minsFrac * (fv.yellowPer90 * rules.yellowCardPoints + fv.redPer90 * rules.redCardPoints);
+      -Math.abs(minsFrac * (fv.yellowPer90 * Math.abs(rules.yellowCardPoints) + fv.redPer90 * Math.abs(rules.redCardPoints)));
     fv.otherEv = -Math.abs(minsFrac * 0.008 * Math.abs(rules.ownGoalPoints));
   }
 

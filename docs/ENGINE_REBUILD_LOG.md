@@ -413,3 +413,11 @@ Availability lookup hit rate: **`100.0%`** on both seasons (`25/26`: `14,077/14,
   - Hard-rejects any snapshot where `isPreDeadline !== true` or `capturedAt >= deadline`.
   - Scores finalized (`finished === true`) GWs only: `Playable`/`AllAvailable` `h1` RMSE, `pPlay/pStart/p60+/CS` Brier, Top-30/pos Spearman, Captain & Top-11 pts/GW, and paired GW-clustered 95% bootstrap CI comparing `with-odds` vs `no-odds`.
 - **Verification:** `npm test` **`113/113` passing** (`+4` new tests in `server/oddsModel.test.ts`); `npm run lint` exits `0`; `npm run build` succeeds (`500ms`).
+
+#### Line-by-Line Audit Fixes (v6.1)
+1. **Snapshot cron quota leak (CRITICAL, `scripts/snapshot-gw.ts`):** Moved lightweight `bootstrap-static` check + `shouldCapturePreDeadlineSnapshot` gate *before* `getDashboardPayload(SNAPSHOT_WINDOW, true)` so the 30-min cron spends **0 Odds API credits** outside the T-90m window or when a GW snapshot already exists (and eliminated the duplicate `bootstrap-static` fetch).
+2. **Odds API cooldown, timeout & empty-header guard (CRITICAL, `server/oddsService.ts`):** Added 15-min `forceRefresh` cooldown (`shouldReuseCachedOdds`), `AbortSignal.timeout(8000)`, and `parseCreditsRemainingHeader` (`"" → null` instead of `0`).
+3. **Holdout manifest SHA-256 tamper guard & code-first join (HIGH, `scripts/score-holdout.ts`):** Added `verifySnapshotManifest` against `snapshots/manifest.json`, prioritized persistent `code` over element `id` on actuals lookup, and fixed `pathToFileURL` CLI guard.
+4. **Promoted-club alias coverage (MEDIUM, `server/oddsTeamMap.ts`):** Added Championship promotion contender aliases plus ambiguity-safe unique suffix-stripped fallback (verified `"Manchester City"` vs `"Manchester United"` never collide).
+5. **Serving hygiene (`server/fplService.ts`, `server/predictionEngine.ts`):** Included `gbdtHorizonMinutesModel` in the `liveFsIdx` guard, updated `auditNotes[0]` to accurately report `v6.1-physics-gbdt-avail-odds` and live odds blend weight, and defensively clamped `cardsExpected <= 0` in `recomputeFromMinutes`.
+- **Final Verification:** `npm test` **`115/115` passing**; `npm run lint` (`tsc --noEmit`) exits `0`; `npm run build` (`vite build`) succeeds (`486ms`).

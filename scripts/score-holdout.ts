@@ -11,9 +11,26 @@
  * Usage:
  *   npm run score:holdout -- [--dir snapshots] [--out docs/HOLDOUT_2026_27_REPORT.md] [--actuals-file path.json]
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { pairedGwBootstrapRmseDiff, spearmanCorrelation } from '../server/predictionEngine';
+
+export function verifySnapshotManifest(
+  fileName: string,
+  rawBytes: Buffer,
+  manifest: Record<string, { sha256?: string }> | null,
+): string | null {
+  if (!manifest) return null;
+  const expected = manifest[fileName]?.sha256;
+  if (!expected) return null;
+  const actual = crypto.createHash('sha256').update(rawBytes).digest('hex');
+  if (actual !== expected) {
+    return `SHA-256 mismatch against manifest.json (expected ${expected.slice(0, 12)}..., got ${actual.slice(0, 12)}...)`;
+  }
+  return null;
+}
 
 export interface HoldoutSnapshotPlayer {
   id: number;
@@ -140,7 +157,7 @@ export function scoreHoldoutSnapshots(
     const snap = validByGw.get(gw)!.snapshot;
     const actMap = actualsByGw[String(gw)];
     const lookup = (p: HoldoutSnapshotPlayer): HoldoutPlayerActual | undefined =>
-      actMap[String(p.id)] ?? (p.code ? actMap[`code:${p.code}`] : undefined);
+      (p.code ? actMap[`code:${p.code}`] : undefined) ?? actMap[String(p.id)];
 
     const gwWithErr: number[] = [];
     const gwNoErr: number[] = [];
@@ -318,10 +335,24 @@ async function main() {
     .readdirSync(snapDir)
     .filter((f) => f.startsWith('gw') && f.includes('-predeadline-') && f.endsWith('.json'))
     .sort();
-  const entries = files.map((file) => ({
-    file,
-    snapshot: JSON.parse(fs.readFileSync(path.join(snapDir, file), 'utf8')) as HoldoutSnapshot,
-  }));
+  const manifestPath = path.join(snapDir, 'manifest.json');
+  const manifest: Record<string, { sha256?: string }> | null = fs.existsSync(manifestPath)
+    ? JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    : null;
+  const tamperedRejected: Array<{ file: string; reason: string }> = [];
+  const entries: Array<{ file: string; snapshot: HoldoutSnapshot }> = [];
+  for (const file of files) {
+    const rawBytes = fs.readFileSync(path.join(snapDir, file));
+    const tamperErr = verifySnapshotManifest(file, rawBytes, manifest);
+    if (tamperErr) {
+      tamperedRejected.push({ file, reason: tamperErr });
+      continue;
+    }
+    entries.push({
+      file,
+      snapshot: JSON.parse(rawBytes.toString('utf8')) as HoldoutSnapshot,
+    });
+  }
 
   const uniqueGws = Array.from(new Set(entries.map((e) => e.snapshot.targetGW).filter((g) => Number.isFinite(g))));
   const actualsByGw: HoldoutActualsByGw = actualsFile
@@ -329,6 +360,9 @@ async function main() {
     : await fetchFinalizedActualsForGws(uniqueGws);
 
   const summary = scoreHoldoutSnapshots(entries, actualsByGw);
+  if (tamperedRejected.length > 0) {
+    summary.rejectedSnapshots.unshift(...tamperedRejected);
+  }
   const md = formatMarkdown(summary);
   console.log(md);
   if (outPath) {
@@ -338,7 +372,7 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

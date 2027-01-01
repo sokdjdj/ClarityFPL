@@ -37,13 +37,26 @@ const CANONICAL_ALIASES: Record<string, string> = {
   'brighton & hove albion': 'brighton',
   burnley: 'burnley',
   'burnley fc': 'burnley',
+  birmingham: 'birmingham',
+  'birmingham city': 'birmingham',
+  blackburn: 'blackburn',
+  'blackburn rovers': 'blackburn',
+  'bristol city': 'bristol city',
+  charlton: 'charlton',
+  'charlton athletic': 'charlton',
   chelsea: 'chelsea',
   'chelsea fc': 'chelsea',
+  coventry: 'coventry',
+  'coventry city': 'coventry',
   'crystal palace': 'crystal palace',
+  derby: 'derby',
+  'derby county': 'derby',
   everton: 'everton',
   'everton fc': 'everton',
   fulham: 'fulham',
   'fulham fc': 'fulham',
+  hull: 'hull',
+  'hull city': 'hull',
   ipswich: 'ipswich',
   'ipswich town': 'ipswich',
   leeds: 'leeds',
@@ -63,27 +76,53 @@ const CANONICAL_ALIASES: Record<string, string> = {
   'manchester utd': 'manchester united',
   'manchester united': 'manchester united',
   'manchester united fc': 'manchester united',
+  middlesbrough: 'middlesbrough',
+  millwall: 'millwall',
   newcastle: 'newcastle',
   'newcastle united': 'newcastle',
   'newcastle utd': 'newcastle',
+  norwich: 'norwich',
+  'norwich city': 'norwich',
   'nottm forest': 'nottingham forest',
   'nottingham forest': 'nottingham forest',
+  oxford: 'oxford',
+  'oxford united': 'oxford',
+  portsmouth: 'portsmouth',
+  qpr: 'queens park rangers',
+  'queens park rangers': 'queens park rangers',
   'sheffield utd': 'sheffield united',
   'sheffield united': 'sheffield united',
+  'sheffield wednesday': 'sheffield wednesday',
+  'sheffield wed': 'sheffield wednesday',
   southampton: 'southampton',
   'southampton fc': 'southampton',
+  stoke: 'stoke',
+  'stoke city': 'stoke',
   sunderland: 'sunderland',
   'sunderland afc': 'sunderland',
+  swansea: 'swansea',
+  'swansea city': 'swansea',
   spurs: 'tottenham',
   tottenham: 'tottenham',
   'tottenham hotspur': 'tottenham',
+  watford: 'watford',
+  'west brom': 'west bromwich',
+  'west bromwich': 'west bromwich',
+  'west bromwich albion': 'west bromwich',
   'west ham': 'west ham',
   'west ham united': 'west ham',
   'west ham utd': 'west ham',
   wolves: 'wolverhampton',
   wolverhampton: 'wolverhampton',
   'wolverhampton wanderers': 'wolverhampton',
+  wrexham: 'wrexham',
 };
+
+const SUFFIX_RE = /\b(fc|afc|city|united|utd|town|albion|rovers|wanderers|hotspur|athletic|county)\b/g;
+
+function stripClubSuffixes(canon: string): string {
+  return canon.replace(SUFFIX_RE, '').replace(/\s+/g, ' ').trim();
+}
 
 export function normalizeOddsTeamName(raw: string): string {
   const cleaned = String(raw ?? '')
@@ -113,8 +152,16 @@ export function matchOddsFixtureToFpl<T extends OddsFixtureRef>(
   targetFixtures: FplFixtureRef[],
 ): MatchedOddsResult<T> {
   const teamIdByCanon = new Map<string, number>();
+  const strippedCounts = new Map<string, number[]>();
   for (const t of fplTeams) {
-    teamIdByCanon.set(normalizeOddsTeamName(t.name), t.id);
+    const canon = normalizeOddsTeamName(t.name);
+    teamIdByCanon.set(canon, t.id);
+    const stripped = stripClubSuffixes(canon);
+    if (stripped) {
+      const arr = strippedCounts.get(stripped) ?? [];
+      arr.push(t.id);
+      strippedCounts.set(stripped, arr);
+    }
     if (t.shortName) {
       const shortKey = normalizeOddsTeamName(t.shortName);
       if (shortKey && !teamIdByCanon.has(shortKey)) {
@@ -123,16 +170,25 @@ export function matchOddsFixtureToFpl<T extends OddsFixtureRef>(
       }
     }
   }
+  const uniqueStripped = new Map<string, number>();
+  for (const [k, ids] of strippedCounts.entries()) {
+    if (ids.length === 1) uniqueStripped.set(k, ids[0]);
+  }
+  const resolveTeamId = (rawName: string): number | undefined => {
+    const canon = normalizeOddsTeamName(rawName);
+    const direct = teamIdByCanon.get(canon);
+    if (direct !== undefined) return direct;
+    const stripped = stripClubSuffixes(canon);
+    return stripped ? uniqueStripped.get(stripped) : undefined;
+  };
 
   const byFixtureKey = new Map<string, T>();
   const byFixtureId = new Map<number, T>();
   const unmatched = new Set<string>();
 
   for (const odd of oddsFixtures) {
-    const hCanon = normalizeOddsTeamName(odd.homeTeam);
-    const aCanon = normalizeOddsTeamName(odd.awayTeam);
-    const homeId = teamIdByCanon.get(hCanon);
-    const awayId = teamIdByCanon.get(aCanon);
+    const homeId = resolveTeamId(odd.homeTeam);
+    const awayId = resolveTeamId(odd.awayTeam);
     if (homeId === undefined) unmatched.add(odd.homeTeam);
     if (awayId === undefined) unmatched.add(odd.awayTeam);
     if (homeId === undefined || awayId === undefined) continue;

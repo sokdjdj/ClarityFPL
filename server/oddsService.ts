@@ -29,8 +29,29 @@ export interface LiveMarketOddsBundle {
 }
 
 const CACHE_TTL_MS = 4 * 60 * 60_000;
+const FORCE_REFRESH_COOLDOWN_MS = 15 * 60_000;
+const FETCH_TIMEOUT_MS = 8_000;
 const DISK_CACHE_PATH = path.resolve(process.cwd(), '.cache', 'live-odds-cache.json');
 let liveOddsCache: { key: string; fetchedAtMs: number; bundle: LiveMarketOddsBundle } | null = null;
+
+export function shouldReuseCachedOdds(
+  fetchedAtMs: number,
+  nowMs: number,
+  forceRefresh: boolean,
+): boolean {
+  if (!Number.isFinite(fetchedAtMs) || !Number.isFinite(nowMs)) return false;
+  const ageMs = nowMs - fetchedAtMs;
+  if (ageMs < 0) return false;
+  return forceRefresh ? ageMs < FORCE_REFRESH_COOLDOWN_MS : ageMs < CACHE_TTL_MS;
+}
+
+export function parseCreditsRemainingHeader(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
 
 const SHARP_WEIGHTS: Record<string, number> = {
   pinnacle: 3.0,
@@ -151,15 +172,14 @@ export async function fetchLiveEplMarketOdds(forceRefresh = false): Promise<Live
   const sport = process.env.ODDS_API_SPORT?.trim() || 'soccer_epl';
   const cacheKey = `${sport}:${region}`;
 
-  if (!forceRefresh) {
-    if (liveOddsCache && liveOddsCache.key === cacheKey && Date.now() - liveOddsCache.fetchedAtMs < CACHE_TTL_MS) {
-      return liveOddsCache.bundle;
-    }
-    const disk = readDiskCache(cacheKey);
-    if (disk) {
-      liveOddsCache = { key: cacheKey, fetchedAtMs: disk.fetchedAtMs, bundle: disk.bundle };
-      return disk.bundle;
-    }
+  const nowCheckMs = Date.now();
+  if (liveOddsCache && liveOddsCache.key === cacheKey && shouldReuseCachedOdds(liveOddsCache.fetchedAtMs, nowCheckMs, forceRefresh)) {
+    return liveOddsCache.bundle;
+  }
+  const disk = readDiskCache(cacheKey);
+  if (disk && shouldReuseCachedOdds(disk.fetchedAtMs, nowCheckMs, forceRefresh)) {
+    liveOddsCache = { key: cacheKey, fetchedAtMs: disk.fetchedAtMs, bundle: disk.bundle };
+    return disk.bundle;
   }
 
   const url =
@@ -167,10 +187,12 @@ export async function fetchLiveEplMarketOdds(forceRefresh = false): Promise<Live
     `?apiKey=${encodeURIComponent(apiKey)}&regions=${encodeURIComponent(region)}&markets=h2h,totals&oddsFormat=decimal`;
 
   try {
-    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
     if (!res.ok) return null;
-    const remHeader = res.headers.get('x-requests-remaining');
-    const creditsRemaining = remHeader !== null && Number.isFinite(Number(remHeader)) ? Number(remHeader) : null;
+    const creditsRemaining = parseCreditsRemainingHeader(res.headers.get('x-requests-remaining'));
     const raw = (await res.json()) as any[];
     if (!Array.isArray(raw)) return null;
 
