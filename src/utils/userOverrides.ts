@@ -174,28 +174,28 @@ export function applySingleOverrideToPlayer(
   // If the player originally had ~0 projection (e.g., previously injured, now declared fit),
   // compute a clean physics-consistent baseline from their per-90 rates & clean sheet prob.
   const isRecoveringFromZero = p.nextGwXPts <= 0.05 || p.expectedMinutes <= 2;
+  const minsFrac = targetMins / 90;
+  const csPts = p.position === 'GKP' || p.position === 'DEF' ? 4 : p.position === 'MID' ? 1 : 0;
+  const condCsProb =
+    p.p60Plus > 0.05
+      ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
+      : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
+  const defConThresh = p.position === 'DEF' ? 10 : 12;
+  const condDcProb =
+    p.position === 'GKP'
+      ? 0
+      : p.p60Plus > 0.05
+        ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
+        : clamp((p.defConPer90 * minsFrac) / defConThresh * 0.45, 0, 0.75);
+
   let newNext = 0;
   let newBreakdown = { ...p.breakdown };
 
   if (isRecoveringFromZero && !p.isBlankNext) {
-    const minsFrac = targetMins / 90;
     const goalPts = p.position === 'FWD' ? 4 : p.position === 'MID' ? 5 : p.position === 'GKP' ? 10 : 6;
-    const csPts = p.position === 'GKP' || p.position === 'DEF' ? 4 : p.position === 'MID' ? 1 : 0;
     const app = round2(targetPPlay * 1 + targetP60 * 1);
     const xg = round2(p.xGPer90 * minsFrac * goalPts);
     const xa = round2(p.xAPer90 * minsFrac * 3);
-    // Recover conditional CS and Def-Con probabilities rather than multiplying already-zeroed unconditional probs
-    const condCsProb =
-      p.p60Plus > 0.05
-        ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
-        : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
-    const defConThresh = p.position === 'DEF' ? 10 : 12;
-    const condDcProb =
-      p.position === 'GKP'
-        ? 0
-        : p.p60Plus > 0.05
-          ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
-          : clamp((p.defConPer90 * minsFrac) / defConThresh * 0.45, 0, 0.75);
     const xcs = round2(targetP60 * condCsProb * csPts);
     const dc = p.position === 'GKP' ? 0 : round2(targetP60 * condDcProb * 2);
     const savesPer90 = p.position === 'GKP' && p.minutes > 90 ? (p.saves * 90) / p.minutes : p.position === 'GKP' ? 2.6 : 0;
@@ -211,17 +211,25 @@ export function applySingleOverrideToPlayer(
       bonusSaves: bon,
       cardsMomentum: cards,
     };
-    newNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 14.5));
+    newNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 25.0));
   } else {
-    const minsScale = clamp(targetMins / baseMins, 0, 2.5);
+    const minsScaleCap = baseMins < 35 ? Math.min(6.0, 90 / baseMins) : 2.5;
+    const minsScale = clamp(targetMins / baseMins, 0, minsScaleCap);
     const playScale = clamp(targetPPlay / basePPlay, 0, 2.2);
+    const promotedFromCameo = p.p60Plus <= 0.05 && targetP60 > 0.15;
     const app = round2(targetPPlay * 1 + targetP60 * 1);
+    const xCS = promotedFromCameo
+      ? round2(targetP60 * condCsProb * csPts)
+      : round2(p.breakdown.xCS * clamp(targetP60 / Math.max(0.08, p.p60Plus), 0, 2.2));
+    const defCon = promotedFromCameo && p.position !== 'GKP'
+      ? round2(targetP60 * condDcProb * 2)
+      : round2(p.breakdown.defCon * minsScale);
     newBreakdown = {
       appearance: app,
       xG: round2(p.breakdown.xG * minsScale),
       xA: round2(p.breakdown.xA * minsScale),
-      xCS: round2(p.breakdown.xCS * clamp(targetP60 / Math.max(0.08, p.p60Plus), 0, 2.2)),
-      defCon: round2(p.breakdown.defCon * minsScale),
+      xCS,
+      defCon,
       bonusSaves: round2(p.breakdown.bonusSaves * minsScale),
       cardsMomentum: round2(p.breakdown.cardsMomentum * playScale),
     };
@@ -235,7 +243,7 @@ export function applySingleOverrideToPlayer(
           newBreakdown.bonusSaves +
           newBreakdown.cardsMomentum,
         0,
-        14.5,
+        25.0,
       ),
     );
   }

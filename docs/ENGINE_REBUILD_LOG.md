@@ -205,3 +205,138 @@ All experiments were evaluated one at a time on the locked Stage 2 multi-horizon
 - **TypeScript lint:** `tsc --noEmit` exits `0`.
 - **Production build:** `vite build` succeeds (`254ms`).
 - **Bug caught & fixed during Stage 5:** `scripts/replay-manager.ts` initially filtered out `'GK'` rows in `vaastav-2526-gw.csv` (already normalized in `server/historyArchive.ts:181` and `scripts/eval-harness.ts:211`); fixed and re-verified.
+
+---
+
+## Phase 0 — Data Hygiene, Compute De-Bloat, 2026/27 BPS & Joint Chip MILP (STOP FOR REVIEW)
+
+> Standing caveat: **Effective sample size for season-level effects is `n = 2` development seasons (`2024/25`, `2025/26`).** Season-level variance is unquantified until evaluated on clean future pre-deadline `2026/27` snapshots. `snapshots/gw18-predictions-predeadline.json` is explicitly flagged `contaminated: true` and excluded from holdout use.
+
+### Baseline Reproduced Before Phase 0 Changes
+- Unit tests: `82/82` passing (`npm test`).
+- TypeScript check: `tsc --noEmit` exits `0`.
+- `eval-harness.ts --window season_ewma --fast --label phase0-baseline`:
+  - `2025/26 Playable`: `h1` RMSE `2.6060` (Ridge `2.6781`, Bias `0.021`, Slope `1.071`, CRPS `1.1837`, Oracle-Mins gap `0.3495`), `cum1_5` RMSE `7.4530` (Bias `0.093`, Slope `1.068`).
+  - `2024/25 Playable`: `h1` RMSE `2.5452` (Ridge `2.5862`, Bias `0.013`, Slope `1.030`, CRPS `1.1073`, Oracle-Mins gap `0.2835`), `cum1_5` RMSE `7.0766` (Bias `-0.003`, Slope `1.106`).
+
+### Task 0.1 — Eliminate Redundant Heavy Compute
+1. **Baseline / Failure Mode:** Live serving ran the legacy heuristic `solveMultiGwTransferPlans` before HiGHS MILP on every `/api/fpl/manager` & `/api/fpl/squad-analyze` request (`1,348.3 ms` on a 350-player pool), ran dead-unused 10,000-draw live match MC (`890.1 ms` per 10 fixtures), re-ran `runWalkForwardBacktest` on dashboard cache expiry with `O(N^2)` scans, defaulted `server.ts` to `'recent_5'`, and ran an extra shadow-cash MILP solve on every manager profile load. `simulateFixture10k` had zero callers.
+2. **Change Implemented:**
+   - Added `skipTransferSolver?: boolean` to `analyzeSquad` (`server/predictionEngine.ts`); passed `skipTransferSolver: true` and `includeShadowCash: false` in `server/fplService.ts`. Heuristic solver runs only as fallback inside `enhanceRecommendationWithMilp` (`server/optimizer/index.ts`).
+   - Deleted dead `simulateFixture10k` (`server/predictionEngine.ts`). Extended `computeAnalyticPointDistribution` with `pBlank2OrLess`/`pHaul10Plus` and added `convolveAnalyticDistributions` for exact DGW discrete PMF convolution. Removed live `simulateMatchFixture10k` and `jointDrawsCache` from `server/fplService.ts` (offline simulator retained strictly for diagnostics/tests).
+   - Added `walkForwardCache` keyed by `(seasonCacheKey, evalLatestGW, liveAuditGW, window)` in `server/fplService.ts` and replaced `O(N^2)` inner loops in `runWalkForwardBacktest` with `byEventPlayerMap` + incremental `priorAll`.
+   - Changed `parseWindow` default in `server.ts` from `'recent_5'` to `'season_ewma'`.
+3. **Validation Results:**
+   - `analyzeSquad` (350 players, 4 chips): `1,348.3 ms → 0.16 ms` (**8,648× faster** before HiGHS).
+   - 10-fixture distribution quantiles/probs: `890.1 ms` (10k match MC) → `6.24 ms` (analytic PMF, **143× faster**).
+   - `eval-harness.ts --window season_ewma --fast --label phase0-post`: bit-for-bit identical (`2025/26 h1 2.6060 / cum1_5 7.4530`, `2024/25 h1 2.5452 / cum1_5 7.0766`).
+4. **Verdict:** `KEEP` (compute hygiene, zero accuracy regression).
+
+### Task 0.2 — Data Hygiene, 2026/27 BPS Rules & Manual Override Propagation
+1. **Baseline / Failure Mode:**
+   - `parseLiveElementFixtureMatches` (`server/fplService.ts:348`) admitted started/in-play fixtures into `allMatches`, collapsing starters' `pStart` mid-match (e.g., GW18 v5.0 snapshot captured during live MUN v NFO).
+   - `server/scoringConfig.ts` lacked explicit 2026/27 BPS fields (`saveInsideBox: 3`, `saveOutsideBox: 2`, `bigChanceSave: 1`, `cbiPerBps: 3`, `tackledDeduction: 0`) and used flat `save: 2` with un-rebased historical `bpsPer90` priors.
+   - `analyzeCustomSquad` inline manual overrides capped `nextGwXPts` at `14.5`, scaled components linearly, and failed to propagate overrides beyond `w = 0`.
+2. **Change Implemented:**
+   - Restricted `parseLiveElementFixtureMatches` strictly to `fx.finished || fx.finished_provisional` (keeping `liveActivePlayers` derived directly from live GW elements for UI progress). Exported `checkClubPStartHygiene` flagging any club with next-GW outfield `pStart` sum `< 9.0` into `auditNotes`. Marked `snapshots/gw18-predictions-predeadline.json` with `"contaminated": true` and reason metadata.
+   - Updated `FPL_2026_27_RULES.bpsWeights` (`saveInsideBox: 3`, `saveOutsideBox: 2`, `bigChanceSave: 1`, `save: 2.6` blended approximation, `penaltySave: 8`, `cbiPerBps: 3`, `tackledDeduction: 0`). Added `rebaseHistoricalBpsPer90` and `bpsRuleEra` (`'legacy'` for historical `2024/25–2025/26` evaluations; `'2026_27'` for live serving).
+   - Extracted `applyManualOverridesServer` (`server/fplService.ts`): lifts `14.5` cap to `25.0` (aligned in `src/utils/userOverrides.ts`), recomputes components non-linearly, and propagates overrides to `w = 1..H-1` via `0.55^w` recovery attenuation (updating `fiveGwXPts` and captaincy).
+   - *Explicit Historical Data Approximation:* `vaastav`/FPL historical CSVs do not expose inside- vs outside-box saves, big-chance saves, raw tackled counts, or isolated CBI split. `save: 2.6` assumes ~60% inside-box PL save share (`0.60*3 + 0.40*2`), and `rebaseHistoricalBpsPer90` applies conservative positional shifts (`DEF -1.1`, `GKP +1.75`, `MID +0.9`, `FWD +1.05`).
+3. **Validation Results:** Test-first unit tests failed before fix and pass after (`Phase 0.2.1`, `Phase 0.2.2`, `Phase 0.2.3`, `Phase 0.2 BPS weights`). Historical eval harness unchanged (exact `legacy` era parity).
+4. **Verdict:** `KEEP-AS-HYGIENE`.
+
+### Task 0.3 — Joint Multi-Chip MILP Scheduling
+1. **Baseline / Failure Mode:** `enhanceRecommendationWithMilp` evaluated `freehit` and `wildcard` one at a time at `w = 0` only and fell back to legacy heuristics for `bboost`/`tcaptain`, allowing unused H1 chips to expire past GW19.
+2. **Change Implemented:**
+   - Added `mode: 'joint_chips'` (`solveJointChipMilp`) to `server/optimizer/milpSolver.ts` with joint binary chip variables (`wc[w]`, `fh[w]`, `bb[w]`, `tc[w]`), `<= 1` chip per GW, at most once per available chip, no back-to-back Free Hit (including GW19→GW20), FT preservation across WC/FH, automatic FH squad reversion at `w+1`, and opportunity-cost reserves decaying to `0` at GW19 / GW38 expiry.
+   - Wired `solveJointChipMilp` into `server/optimizer/index.ts`, added `chipSchedule` to `MultiGwPlanOption` (`src/types/fpl.ts`), and added `nextGwNumber`, `availableChips`, `lastFreeHitGw` to `buildMilpCacheKey` (`server/optimizer/worker.ts`).
+3. **Validation Results:**
+   - Test `Phase 0.3` (GW17, `['freehit', 'bboost', 'tcaptain']`): scheduled all 3 chips across GW17, GW18, and GW19 (with `fh` preserving FTs and making 0 permanent transfers) in `~1.9s`.
+   - Test `Phase 0.3` (GW17, `['wildcard', 'bboost', 'tcaptain']` + `lastFreeHitGw = 19` at GW20): scheduled all 3 chips across GW17, GW18, GW19 with 0 WC hits, FT preservation, and blocked back-to-back FH at GW20 in `~0.4s`.
+4. **Verdict:** `KEEP`.
+
+### Phase 0 Gate Verification
+- **Unit tests:** `88/88` passing (`npm test`).
+- **TypeScript lint:** `tsc --noEmit` exits `0`.
+- **Production build:** verified with `npm run build` (`vite build`).
+- **Status:** **STOPPED AT PHASE 0 REVIEW GATE** — awaiting approval before Phase 1 (decision-aligned scoreboard, de-vigged bookmaker odds, Understat feature store, all-comp congestion), Phase 2 (penalty decomposition + Python LightGBM minutes & position-specific residual stackers), and Phase 3 (replay-tuned MILP & perturbed-input sensitivity solves).
+
+---
+
+## Phases 1–3 — Decision-Aligned Scoreboard, HistGBDT Models & Perturbed-MILP Sensitivity
+
+> Standing caveat: **Effective sample size for season-level effects is `n = 2` development seasons (`2024/25`, `2025/26`).** All Phase 2 ML models were evaluated strictly **out-of-season** (`2024/25` trained on `2023/24` only; `2025/26` trained on `2023/24 + 2024/25` only) with zero leakage and JSON export parity `< 1.2e-5`. `lightgbm` could not load on this macOS host due to missing `libomp.dylib` (no Homebrew), so `scikit-learn 1.6.1 HistGradientBoostingClassifier / HistGradientBoostingRegressor` (LightGBM-style histogram leaf-wise GBDT with L2 regularization and native missing-value routing) was used and exported to compact JSON for zero-dependency TS inference (`server/gbdtInference.ts`).
+
+### Phase 1 — Decision-Aligned Scoreboard, Odds Pipeline & Feature Store
+1. **Baseline / Failure Mode:** Global RMSE over all playable players hid premium shrinkage and DGW underprediction; no pre-closing odds de-vig pipeline or multi-horizon `1/3/5/10/38` feature store existed.
+2. **Change Implemented:**
+   - **Scoreboard (`scripts/eval-harness.ts`):** Added Top-30/pos `h1` & `cum1_5` RMSE/Spearman, DGW vs SGW calibration, lagged `t-1` price tiers, return tiers, captain/Top-11 pts/GW vs oracle, and paired `--baseline` GW-clustered 95% bootstrap CIs.
+   - **Odds Pipeline (`server/oddsModel.ts`, `server/oddsService.ts`, `.env.example`):** Power & multiplicative de-vigging, bivariate Dixon–Coles `(λ_H, λ_A)` solver, anytime-scorer implied xG (`-ln(1 - p)`), strict pre-closing CSV parser (blocks `*C*` closing cols & Friday kickoffs), and optional live `ODDS_API_KEY` adapter.
+   - **Feature Store (`server/featureStore.ts`):** Strictly lagged (`event < cutoffEvent`) `1/3/5/10/38` rolling player/team/opponent stats, home/away venue splits, `consecutiveGwsMissed`, `minutesSinceReturn`, `daysUntilNextMatch`, `teamManagerRotationIndex`, and `laggedValue`.
+3. **Validation Results (Full GW4–38 `phase1-baseline`):**
+   - `2025/26 Playable`: `h1` RMSE **`2.6526`** (Ridge `2.7141`, CI `[-0.073, -0.048]`), Top-30/pos `3.2833` (Spearman `0.315`), Captain `6.60`/GW (`231`), `£7.0–9.9` bias `-0.272`, DGW bias `-0.097`, Brier `pStart 0.1469 / p60+ 0.1536 / CS 0.1213`.
+   - `2024/25 Playable`: `h1` RMSE **`2.5260`** (Ridge `2.5768`, CI `[-0.060, -0.041]`), Top-30/pos `3.3994` (Spearman `0.354`), Captain `8.71`/GW (`305`), `£7.0–9.9` bias `-0.197`, `>= £10.0` bias `-0.174` (slope `1.367`), DGW bias `-0.527`, Brier `pStart 0.1485 / p60+ 0.1561 / CS 0.1117`.
+   - *Explicit External Data Gaps (Rule 5):* (a) `football-data.co.uk` returned SSL cert error 60 from curl (no cert verification bypass used) — historical odds blend weight kept strictly at `0` by default; (b) `vaastav` Understat exists for `2024/25` only (missing `2025/26`), excluded to avoid asymmetric dev-season training; (c) non-PL cup schedules absent from pinned archives.
+4. **Verdict:** `KEEP` (scoreboard + feature store + live-ready odds adapter with honest `w=0` default).
+
+### Phase 2 — Penalty Decomposition, Triage List & Rule-3-Gated HistGBDT Models
+1. **Baseline / Failure Mode:** Logistic minutes missed non-linear injury-return ramps, manager rotation, and multi-horizon rolling trends; `penaltiesOrder` was unused analytically; no pre-deadline uncertain-starters triage list existed; `MID` suffered premium shrinkage bias.
+2. **Change Implemented:**
+   - **Zero-dependency GBDT inference (`server/gbdtInference.ts`, `server/models/index.ts`)** + dataset exporter (`scripts/export-ml-dataset.ts`: `41,274` strictly pre-deadline rows across `2023/24–2025/26`) + Python trainer (`ml/train_models.py`).
+   - **Penalty decomposition & triage:** Wired live `penaltiesOrder` into `extractPlayerFixtureFeatures` (`server/predictionEngine.ts`) and added `buildUncertainStartersTriage` onto `DashboardPayload` (`server/fplService.ts`).
+   - **HistGBDT Minutes Model (`server/models/gbdt-minutes.json`):** Regularized classifiers (`max_leaf_nodes=15, max_depth=4, min_samples_leaf=80, l2=5.0`) blended with logistic baseline (`started α=0.75`, `played60 α=0.75`, `played α=1.0`).
+   - **Position-Specific Residual Stackers (`server/models/gbdt-residuals.json`):** Regularized regressors (`max_leaf_nodes=12, max_depth=3, min_samples_leaf=120, l2=15.0`) tested independently per position.
+3. **Validation Results (Strict Out-of-Season Full `eval-harness.ts` vs `phase1-baseline`):**
+   - **Minutes Model Only (`exp-gbdt-minutes`):**
+     - `2025/26`: `pStart` Brier `0.1469 → 0.1418`, `p60+` `0.1536 → 0.1483`, `Playable h1` RMSE `2.6526 → 2.6404` (**`-0.0122`**, 95% GW-CI **`[-0.016, -0.008]`**), `cum1_5` **`-0.0308`**, CRPS `1.2030 → 1.1918`.
+     - `2024/25`: `pStart` Brier `0.1485 → 0.1446`, `p60+` `0.1561 → 0.1523`, `Playable h1` RMSE `2.5260 → 2.5172` (**`-0.0088`**, 95% GW-CI **`[-0.012, -0.006]`**), `cum1_5` **`-0.0203`**, CRPS `1.1055 → 1.0972`.
+   - **Position-Specific Residual Stacker (Per-Position Rule 3 Gate):**
+     - `MID (w=0.25)`: `2024/25` `2.4876 → 2.4833` `[-0.0073, -0.0014]`; `2025/26` `2.5542 → 2.5515` `[-0.0045, -0.0010]` → **`KEEP`**.
+     - `GKP`: `24/25 [-0.0038, +0.0013]`, `25/26 [-0.0030, +0.0003]` → **`REVERT` (`w=0`)**.
+     - `DEF`: `24/25 [-0.0024, +0.0020]`, `25/26 [-0.0028, +0.0009]` → **`REVERT` (`w=0`)**.
+     - `FWD`: `24/25 [-0.0019, +0.0013]`, `25/26 [-0.0017, +0.0014]` → **`REVERT` (`w=0`)**.
+   - **Combined Shipped (`exp-gbdt-minutes-plus-mid-res`):**
+     - `2025/26`: `Playable h1` **`2.6526 → 2.6400`** (`-0.0126`, CI **`[-0.017, -0.008]`**), `cum1_5` `-0.0329`, **Captain `6.60 → 6.77`/GW**, **`£7.0–9.9` bias `-0.272 → -0.179`**, **DGW bias `-0.097 → -0.033`** (RMSE `3.7158 → 3.6716`).
+     - `2024/25`: `Playable h1` **`2.5260 → 2.5158`** (`-0.0102`, CI **`[-0.014, -0.007]`**), `cum1_5` `-0.0251`, **Top-30 h1 RMSE `3.3994 → 3.3759` (`-0.0235`)**, **Captain `8.71 → 9.40`/GW (`+0.686`/GW)**, **`£7.0–9.9` bias `-0.197 → -0.047`**, **DGW bias `-0.527 → -0.490`** (RMSE `4.4376 → 4.3999`).
+4. **Verdict:** **`KEEP`** HistGBDT Minutes (`started`/`played60`/`played`) + `MID` Residual (`w=0.25`); **`REVERT`** `GKP`/`DEF`/`FWD` residuals.
+
+### Phase 3 — HiGHS MILP Replay Sweep & Perturbed-Input MILP Sensitivity
+1. **Baseline / Failure Mode:** `decisionLayer.ts` only perturbed 10 already-fixed deterministic plans rather than re-solving the MILP under noise; solver constants (`δ`, `hitMargin`) needed replay verification.
+2. **Change Implemented:**
+   - Added `server/optimizer/sensitivity.ts` running `N = 50` (interactive) true perturbed HiGHS MILP re-solves (team-correlated + idiosyncratic shocks to **both** `xPts` and `pStart/minutes`, `maxPoolSize=60`, `maxAlternatives=1`, `4.2s` hard cap), surfacing `robustnessPct` & `isFragile` on `TransferPackage` and plan labels.
+   - Added off-by-default `differentialMode?: boolean` tie-breaker (`delta <= 0.35`) to `buildCaptainRecommendations`.
+3. **Validation Results:**
+   - **Replay sweep (`NO CHIPS`, GW4–38, HiGHS MILP):**
+     - `2024/25` default (`δ=0.90, β=0.10, hit=2.0`): **`2,126` pts** (2 hits, 37 tr, `318` cap pts, `68.2s` — `+52` vs legacy `SHIPPED 2,074`).
+     - `2024/25` `δ=0.85, β=0.10, hit=2.0`: `2,125` pts (4 hits, 39 tr, `303` cap pts — `-1` pt).
+     - `2024/25` `δ=0.90, β=0.10, hit=2.5`: `2,022` pts (3 hits, 38 tr, `290` cap pts — `-104` pts).
+     - `2025/26` default (`δ=0.90, β=0.10, hit=2.0`, out-of-sample): **`2,090` pts** (8 hits, 43 tr, `258` cap pts, `65.4s` — `+6` vs proxy `2,084`, `+146` vs legacy `1,944`).
+   - **Perturbed-MILP Sensitivity test (`server/optimizer/sensitivity.test.ts`):** `N = 50` full solves completed in **`739 ms`** (6.7× faster than 5s budget); dominant move robustly selected (`>= 70%`), thin edges flagged `isFragile = true`.
+4. **Verdict:** **`KEEP`** default `δ=0.90, β=0.10, hitMargin=2.0` + **`KEEP`** true perturbed-input MILP sensitivity (`server/optimizer/sensitivity.ts`).
+
+### Final Verification (Phases 0–3 Complete)
+- **Unit tests:** `96/96` passing (`npm test`).
+- **TypeScript lint:** `tsc --noEmit` exits `0`.
+- **Production build:** `vite build` succeeds (`669ms`).
+
+---
+
+### Post-Phase-3 Line-by-Line Engine Audit & Fixes
+A line-by-line audit of `git diff main..HEAD` caught and fixed **8 real bugs** (7 live/solver/override bugs + 1 tie-break bug surfaced by the existing `decisionLayer.test.ts` suite), each backed by a test-first regression test:
+
+1. **Live `laggedValue = 0` (`server/featureStore.ts`, `server/fplService.ts`):** `parseLiveElementFixtureMatches` omits `m.value`, blinding both live GBDT models to player price. Added `fallbackValue` on `extractLagFeatures` (used only when historical `m.value` is absent; zero impact on historical evals).
+2. **DGW team-match aggregation (`server/featureStore.ts`):** `buildFeatureStoreIndex` keyed `teamMatchStats` by `${teamId}:${event}`, merging Double Gameweeks into a single summed row. Keyed by `${teamId}:${event}:${opponentId}:${wasHome ? 1 : 0}` and deduplicated `teamCompletedGws`.
+3. **GBDT overwriting FPL injury/doubtful flags (`server/models/index.ts`, `server/fplService.ts`):** Blending `gbdtMinutesModel` (trained without injury flags) onto pre-scaled doubtful probabilities inflated a 50% doubtful starter from `0.45 → 0.79`. Reconstructed healthy-state inputs/features before blending, then re-scaled final probabilities by `availFactor` (and scaled `applyGbdtResidualAdjustment` delta by `availFactor`, with `[0, 4.0]` denominator clamps on `mScale`/`pScale`/`cScale`).
+4. **Cameo-to-starter manual override recovery (`server/fplService.ts`, `src/utils/userOverrides.ts`):** Promoting a 15-minute cameo (`p60Plus = 0`) to an 85-minute starter kept `xCS = 0` and `defCon = 0` and capped `minsScale` at `2.5`. Recomputed `xCS`/`defCon` from conditional probabilities when `p60Plus <= 0.05 && targetP60 > 0.15`, lifted `minsScale` cap for `baseMins < 35`, and lifted non-blank future horizon weeks smoothly when recovering from zero.
+5. **Joint-chip MILP Free Hit `w >= 1` stale selling price (`server/optimizer/milpSolver.ts`):** Players owned at `w = 0` and sold at `w = 0` still paid `saleValueTenths` inside FH at `w >= 1` instead of `marketTenths`. Added `retainFh[k, w]` continuous variables (`retainFh <= sFh[p, w]` and `retainFh <= s[p, w - 1]`) for exact FH budgeting.
+6. **Joint-chip MILP parity & feasibility (`server/optimizer/milpSolver.ts`, `server/optimizer/index.ts`):** Fixed artificial £50m bank cap (`colUpper[bankCol] = 500` → `Math.max(2000, totalBudgetTenths + 500)`), matched terminal bank objective (`beta / 10`), added `bIdx` `-1e-4` tie-breaker, added `hits[w] <= tr[w]` to both normal and joint-chip MILP, raised joint-chip pool cap to `110`, and populated `chipMoves` for Free Hit (`fhSquadIds`).
+7. **Synchronous sensitivity blocking event loop (`server/optimizer/worker.ts`, `server/optimizer/index.ts`):** Added `runMilpSensitivityCached` (worker-thread offload + LRU cache + safe in-process fallback) and replaced synchronous `runMilpSensitivityAnalysis` in `enhanceRecommendationWithMilp`.
+8. **Decision-layer tie-break noise (`server/optimizer/decisionLayer.ts`):** `candidatesForTop.sort` flipped mathematically identical plans (`CostlyEq £0.0m ITB` ahead of `CheaperEq £1.5m ITB`) on noisy MC `stdDev`. Ordered `bankAfter` (`>= 0.1`) before `stdDev` within the `<= 1.0 xPt` tie band and applied `byGainThenBank` to `oneMoves`/`freePkgs`/`hitPkgs`.
+
+#### Final Post-Audit Verification
+- **Unit tests:** `102/102` passing (`npm run verify:all`, `+6` new regression tests).
+- **TypeScript lint:** `tsc --noEmit` exits `0`.
+- **Production build:** `vite build` succeeds (`222ms`).
+- **Full `eval-harness.ts --window season_ewma --gbdt-minutes --gbdt-residuals` vs. `phase1-baseline`:**
+  - `2025/26`: `Playable h1` `2.6526 → 2.6398` (`-0.0128`, 95% GW-CI `[-0.017, -0.009]`), `cum1_5` `7.5570 → 7.5241`, `pStart` Brier `0.1469 → 0.1418`, `p60+` Brier `0.1536 → 0.1482`, `CS` Brier `0.1213 → 0.1207`, `DGW` RMSE `3.7158 → 3.6692` (bias `-0.097 → -0.031`), `£7.0–9.9` bias `-0.272 → -0.179`, Captain `6.60 → 6.771`/GW (`231 → 237`), `CRPS` `1.2030 → 1.1917`.
+  - `2024/25`: `Playable h1` `2.5260 → 2.5157` (`-0.0103`, 95% GW-CI `[-0.014, -0.007]`), `cum1_5` `7.0828 → 7.0577`, `pStart` Brier `0.1485 → 0.1446`, `p60+` Brier `0.1561 → 0.1523`, `CS` Brier `0.1117 → 0.1115`, Top-30/pos `h1` RMSE `3.3994 → 3.3757` (Spearman `0.354 → 0.359`), `DGW` RMSE `4.4376 → 4.3999` (bias `-0.527 → -0.490`), `£7.0–9.9` bias `-0.197 → -0.047`, Captain `8.714 → 9.400`/GW (`305 → 329`), `CRPS` `1.1055 → 1.0971`.

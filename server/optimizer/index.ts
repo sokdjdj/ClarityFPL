@@ -11,12 +11,13 @@ import type {
   SquadRecommendation,
   TransferMove,
   TransferPackage,
+  TransferSuggestion,
   ValueSource,
 } from '../../src/types/fpl';
 import { FPL_2026_27_RULES } from '../scoringConfig';
-import { computeChipOpportunityReserve, scoreSquadForWeek, type FplChipName } from '../transferSolver';
+import { solveMultiGwTransferPlans, type FplChipName } from '../transferSolver';
 import { fromTenths, toTenths } from './money';
-import { solveMilpCached } from './worker';
+import { runMilpSensitivityCached, solveMilpCached } from './worker';
 import { buildDecisionLayer } from './decisionLayer';
 import { getHighsInstance } from './milpSolver';
 
@@ -39,6 +40,8 @@ export interface OptimizeSquadOptions {
   useWorker?: boolean;
   timeLimitSec?: number;
   includeShadowCash?: boolean;
+  includeSensitivity?: boolean;
+  sensitivityDraws?: number;
   scenarioKey?: string;
 }
 
@@ -80,12 +83,38 @@ export async function enhanceRecommendationWithMilp(
       opts.scenarioKey,
     );
 
-    if (milpResult.candidates.length === 0) {
+    const fallbackWithHeuristic = (): SquadRecommendation => {
+      if (baseRec.multiGwPlans.length > 0) {
+        return {
+          ...baseRec,
+          solverEngine: 'heuristic_fallback',
+          horizonGWs: H,
+        };
+      }
+      const solved = solveMultiGwTransferPlans({
+        squadPlayers: opts.squadPlayers,
+        allPlayers: opts.allPlayers,
+        bank: opts.bank,
+        freeTransfers: Math.max(0, Math.min(FPL_2026_27_RULES.maxBankedFreeTransfers, Math.round(opts.freeTransfers))),
+        sellingPrices: opts.sellingPrices,
+        horizonGWs: H,
+        nextGwNumber: opts.nextGwNumber,
+        availableChips: opts.availableChips ?? [],
+        lastFreeHitGw: opts.lastFreeHitGw ?? null,
+      });
       return {
         ...baseRec,
+        transferSuggestions: solved.suggestions,
+        multiGwPlans: solved.plans.slice(0, 4),
+        netGain5GW: solved.plans[0]?.netGain5GW ?? 0,
+        recommendRoll: solved.plans[0]?.moves.length === 0,
         solverEngine: 'heuristic_fallback',
         horizonGWs: H,
       };
+    };
+
+    if (milpResult.candidates.length === 0) {
+      return fallbackWithHeuristic();
     }
 
     const highs = opts.includeShadowCash ? await getHighsInstance().catch(() => undefined) : undefined;
@@ -106,6 +135,38 @@ export async function enhanceRecommendationWithMilp(
       highsForShadow: highs,
     });
 
+    // Phase 3.2: True perturbed-input MILP sensitivity analysis (worker-thread offloaded & cached)
+    if (opts.includeSensitivity !== false && milpResult.candidates.length > 0) {
+      try {
+        const sens = await runMilpSensitivityCached(
+          {
+            squadPlayers: opts.squadPlayers,
+            allPlayers: opts.allPlayers,
+            bankTenths,
+            freeTransfers: opts.freeTransfers,
+            sellingPricesTenths,
+            horizonGWs: Math.min(4, H),
+            discount: opts.discount ?? 0.9,
+            bankValuePerMillion: opts.bankValuePerMillion ?? 0.1,
+          },
+          { draws: opts.sensitivityDraws ?? 50, maxTotalMs: 4200, maxPoolSize: 60 },
+          opts.dataTimestamp,
+          opts.useWorker ?? true,
+          opts.scenarioKey,
+        );
+        for (const pkg of decision.packages) {
+          const bKey = pkg.buys.map((b) => b.playerId).sort((a, b) => a - b).join(',');
+          const sKey = pkg.sells.map((s) => s.playerId).sort((a, b) => a - b).join(',');
+          const w0Key = `B:${bKey}|S:${sKey}`;
+          const pct = sens.actionRobustnessPct.get(w0Key) ?? 0;
+          pkg.robustnessPct = pct;
+          pkg.isFragile = sens.isActionFragile(w0Key, pkg.gainVsRoll);
+        }
+      } catch {
+        // non-fatal if sensitivity times out or fails
+      }
+    }
+
     const playerById = new Map<number, PlayerPrediction>();
     for (const p of opts.allPlayers) playerById.set(p.id, p);
     for (const p of opts.squadPlayers) playerById.set(p.id, p);
@@ -116,105 +177,99 @@ export async function enhanceRecommendationWithMilp(
       packageToMultiGwPlanOption(pkg, idx + 1, playerById, discount),
     );
 
-    // Evaluate available Wildcard / Free Hit chips with sell-price-aware MILP against opportunity reserve
+    // Joint multi-chip MILP scheduling across distinct gameweeks up to GW19 (H1) or GW38 (H2)
     const milpChipPlans: MultiGwPlanOption[] = [];
     const availChips = opts.availableChips ?? [];
     const halfEndGw = opts.nextGwNumber <= 19 ? 19 : 38;
-    if (opts.nextGwNumber <= halfEndGw && (availChips.includes('freehit') || availChips.includes('wildcard'))) {
-      const holdW0 = scoreSquadForWeek(opts.squadPlayers, 0, H, null);
-      let holdSum = 0;
-      for (let w = 0; w < H; w++) holdSum += scoreSquadForWeek(opts.squadPlayers, w, H, null) * Math.pow(discount, w);
+    if (opts.nextGwNumber <= halfEndGw && availChips.length > 0) {
+      try {
+        const jRes = await solveMilpCached(
+          {
+            squadPlayers: opts.squadPlayers,
+            allPlayers: opts.allPlayers,
+            bankTenths,
+            freeTransfers: opts.freeTransfers,
+            sellingPricesTenths,
+            horizonGWs: H,
+            discount,
+            bankValuePerMillion: opts.bankValuePerMillion ?? 0.1,
+            maxAlternatives: 1,
+            timeLimitSec: Math.min(6, opts.timeLimitSec ?? 8),
+            maxPoolSize: 110,
+            mode: 'joint_chips',
+            nextGwNumber: opts.nextGwNumber,
+            availableChips: availChips,
+            lastFreeHitGw: opts.lastFreeHitGw ?? null,
+          },
+          opts.dataTimestamp,
+          opts.useWorker ?? true,
+          opts.scenarioKey,
+        );
+        const top = jRes.candidates[0];
+        const sched = top?.chipSchedule ?? [];
+        const baseObj = milpResult.candidates[0]?.milpObjective ?? 0;
+        if (top && sched.length > 0 && top.milpObjective > baseObj + 0.05) {
+          const gain = Number((top.milpObjective - baseObj).toFixed(2));
+          const chipLabelShort = (c: FplChipName) =>
+            c === 'wildcard' ? 'WC' : c === 'freehit' ? 'FH' : c === 'bboost' ? 'BB' : 'TC';
+          const schedText = sched.map((s) => `${chipLabelShort(s.chip)} GW${s.gw}`).join(' · ');
+          const wp0 = top.weekPlans[0];
+          const w0Chip = wp0?.chipPlayed ?? sched[0].chip;
 
-      const evaluateChip = async (chip: 'freehit' | 'wildcard') => {
-        if (!availChips.includes(chip)) return;
-        if (chip === 'freehit' && opts.lastFreeHitGw != null && opts.nextGwNumber === opts.lastFreeHitGw + 1) return;
-        try {
-          const cRes = await solveMilpCached(
-            {
-              squadPlayers: opts.squadPlayers,
-              allPlayers: opts.allPlayers,
-              bankTenths,
-              freeTransfers: opts.freeTransfers,
-              sellingPricesTenths,
-              horizonGWs: H,
-              discount,
-              bankValuePerMillion: opts.bankValuePerMillion ?? 0.1,
-              maxAlternatives: 1,
-              timeLimitSec: Math.min(4, opts.timeLimitSec ?? 8),
-              maxPoolSize: 120,
-              mode: chip,
-              chipWeek: 0,
-            },
-            opts.dataTimestamp,
-            opts.useWorker ?? true,
-            opts.scenarioKey,
-          );
-          const top = cRes.candidates[0];
-          const wp0 = top?.weekPlans[0];
-          if (!top || !wp0) return;
-          const chipSquad = wp0.squadIds
-            .map((id) => playerById.get(id))
-            .filter((p): p is PlayerPrediction => Boolean(p));
-          if (chipSquad.length < 11) return;
-
-          let gain = 0;
-          if (chip === 'freehit') {
-            gain = scoreSquadForWeek(chipSquad, 0, H, null) - holdW0;
-          } else {
-            let wcSum = 0;
-            for (let w = 0; w < H; w++) wcSum += scoreSquadForWeek(chipSquad, w, H, null) * Math.pow(discount, w);
-            gain = wcSum - holdSum;
-          }
-          const reserve = computeChipOpportunityReserve(chip, opts.nextGwNumber);
-          if (gain - reserve > 0) {
-            const chipIds = new Set(chipSquad.map((p) => p.id));
+          const chipMoves: TransferMove[] = [];
+          const chipTargetIds =
+            wp0?.chipPlayed === 'wildcard'
+              ? wp0.squadIds
+              : wp0?.chipPlayed === 'freehit'
+                ? (wp0.fhSquadIds ?? [])
+                : [];
+          if (wp0 && chipTargetIds.length > 0 && (wp0.chipPlayed === 'wildcard' || wp0.chipPlayed === 'freehit')) {
+            const rationale = wp0.chipPlayed === 'freehit' ? 'Free Hit swap' : 'Wildcard swap';
+            const chipIds = new Set(chipTargetIds);
             const ownedIds = new Set(opts.squadPlayers.map((p) => p.id));
             const outList = opts.squadPlayers.filter((p) => !chipIds.has(p.id));
-            const inList = chipSquad.filter((p) => !ownedIds.has(p.id));
-            const wcMoves: TransferMove[] = [];
-            if (chip === 'wildcard') {
-              for (const outP of outList) {
-                const idx = inList.findIndex((p) => p.position === outP.position);
-                if (idx >= 0) {
-                  const inP = inList.splice(idx, 1)[0];
-                  const sellP = fromTenths(sellingPricesTenths.get(outP.id) ?? toTenths(outP.price));
-                  wcMoves.push({
-                    gw: opts.nextGwNumber,
-                    outPlayer: outP,
-                    inPlayer: inP,
-                    priceDelta: fromTenths(toTenths(inP.price) - toTenths(sellP)),
-                    delta5GwXPts: Number((inP.fiveGwXPts - outP.fiveGwXPts).toFixed(2)),
-                    rationale: `Wildcard swap`,
-                  });
-                }
+            const inList = chipTargetIds
+              .filter((id) => !ownedIds.has(id))
+              .map((id) => playerById.get(id))
+              .filter((p): p is PlayerPrediction => Boolean(p));
+            for (const outP of outList) {
+              const idx = inList.findIndex((p) => p.position === outP.position);
+              if (idx >= 0) {
+                const inP = inList.splice(idx, 1)[0];
+                const sellP = fromTenths(sellingPricesTenths.get(outP.id) ?? toTenths(outP.price));
+                chipMoves.push({
+                  gw: opts.nextGwNumber,
+                  outPlayer: outP,
+                  inPlayer: inP,
+                  priceDelta: fromTenths(toTenths(inP.price) - toTenths(sellP)),
+                  delta5GwXPts: Number((inP.fiveGwXPts - outP.fiveGwXPts).toFixed(2)),
+                  rationale,
+                });
               }
             }
-            milpChipPlans.push({
-              rank: 0,
-              label:
-                chip === 'freehit'
-                  ? `Chip (MILP): Free Hit GW${opts.nextGwNumber} (+${gain.toFixed(1)} net)`
-                  : `Chip (MILP): Wildcard GW${opts.nextGwNumber} (${wcMoves.length} swaps)`,
-              moves: wcMoves,
-              hitsTaken: 0,
-              hitCost: 0,
-              bankRemaining: fromTenths(wp0.bankAfterTenths),
-              freeTransfersUsed: 0,
-              grossGain5GW: Number(gain.toFixed(2)),
-              netGain5GW: Number(gain.toFixed(2)),
-              minutesRiskAvg: 0.1,
-              isLegal: true,
-              horizonGWs: H,
-              chipRecommended: chip,
-            });
           }
-        } catch {
-          // ignore chip MILP failure and fall back to baseRec chip plan below
-        }
-      };
 
-      await evaluateChip('freehit');
-      await evaluateChip('wildcard');
+          milpChipPlans.push({
+            rank: 0,
+            label: `Chip Plan (MILP): ${schedText} (+${gain.toFixed(1)} net)`,
+            moves: chipMoves,
+            hitsTaken: top.weekPlans.reduce((s, wp) => s + wp.hits, 0),
+            hitCost: top.weekPlans.reduce((s, wp) => s + wp.hits * FPL_2026_27_RULES.transferHitCost, 0),
+            bankRemaining: wp0 ? fromTenths(wp0.bankAfterTenths) : fromTenths(bankTenths),
+            freeTransfersUsed: wp0 ? Math.min(opts.freeTransfers, wp0.transfers) : 0,
+            grossGain5GW: gain,
+            netGain5GW: gain,
+            minutesRiskAvg: 0.1,
+            isLegal: true,
+            horizonGWs: H,
+            chipRecommended: w0Chip,
+            chipSchedule: sched,
+            scheduleSummary: `Joint schedule: ${schedText}`,
+          });
+        }
+      } catch {
+        // ignore joint chip MILP failure and preserve normal MILP plans
+      }
     }
 
     const coveredChips = new Set(milpChipPlans.map((p) => p.chipRecommended));
@@ -227,8 +282,25 @@ export async function enhanceRecommendationWithMilp(
     // gainVsRoll already accounts for terminal FT option value, so recommendRoll must stay 100% consistent with bestPkg
     const recommendRoll = bestPkg.buys.length === 0;
 
+    const transferSuggestions: TransferSuggestion[] =
+      baseRec.transferSuggestions.length > 0
+        ? baseRec.transferSuggestions
+        : milpPlans
+            .flatMap((pl) => pl.moves)
+            .slice(0, 6)
+            .map((m, idx) => ({
+              rank: idx + 1,
+              outPlayer: m.outPlayer,
+              inPlayer: m.inPlayer,
+              priceDelta: m.priceDelta,
+              deltaNextGwXPts: Number((m.inPlayer.nextGwXPts - m.outPlayer.nextGwXPts).toFixed(2)),
+              delta5GwXPts: m.delta5GwXPts,
+              rationale: m.rationale,
+            }));
+
     return {
       ...baseRec,
+      transferSuggestions,
       multiGwPlans: mergedPlans,
       netGain5GW: bestPkg.gainVsRoll,
       recommendRoll,
@@ -240,8 +312,30 @@ export async function enhanceRecommendationWithMilp(
       horizonGWs: H,
     };
   } catch {
+    if (baseRec.multiGwPlans.length > 0) {
+      return {
+        ...baseRec,
+        solverEngine: 'heuristic_fallback',
+        horizonGWs: H,
+      };
+    }
+    const solved = solveMultiGwTransferPlans({
+      squadPlayers: opts.squadPlayers,
+      allPlayers: opts.allPlayers,
+      bank: opts.bank,
+      freeTransfers: Math.max(0, Math.min(FPL_2026_27_RULES.maxBankedFreeTransfers, Math.round(opts.freeTransfers))),
+      sellingPrices: opts.sellingPrices,
+      horizonGWs: H,
+      nextGwNumber: opts.nextGwNumber,
+      availableChips: opts.availableChips ?? [],
+      lastFreeHitGw: opts.lastFreeHitGw ?? null,
+    });
     return {
       ...baseRec,
+      transferSuggestions: solved.suggestions,
+      multiGwPlans: solved.plans.slice(0, 4),
+      netGain5GW: solved.plans[0]?.netGain5GW ?? 0,
+      recommendRoll: solved.plans[0]?.moves.length === 0,
       solverEngine: 'heuristic_fallback',
       horizonGWs: H,
     };
@@ -290,6 +384,10 @@ function packageToMultiGwPlanOption(
     );
 
   const gapLabel = pkg.solverGap > 1e-4 ? ` · gap ${(pkg.solverGap * 100).toFixed(1)}%` : '';
+  const robustLabel =
+    pkg.robustnessPct !== undefined
+      ? ` · ${Math.round(pkg.robustnessPct)}% robust${pkg.isFragile ? ' (fragile)' : ''}`
+      : '';
   const winLabel =
     pkg.buys.length > 0 || (pkg.provisionalWeeks?.length ?? 0) > 0
       ? ` · ${Math.round(pkg.winRate * 100)}% win`
@@ -312,7 +410,7 @@ function packageToMultiGwPlanOption(
 
   return {
     rank,
-    label: `${prefix}${winLabel}${gapLabel}`,
+    label: `${prefix}${winLabel}${robustLabel}${gapLabel}`,
     moves,
     hitsTaken: totalHits,
     hitCost: Number(discountedHitCost.toFixed(2)),

@@ -288,6 +288,7 @@ export interface MultiGwPlanOption {
   isLegal: boolean;
   horizonGWs?: number;
   chipRecommended?: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' | null;
+  chipSchedule?: Array<{ gw: number; chip: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' }>;
   scheduleSummary?: string;
 }
 
@@ -346,6 +347,8 @@ export interface TransferPackage {
   priceRiskWarnings: string[];
   explanation: string;
   label: string;
+  robustnessPct?: number; // True perturbed-MILP selection frequency [0..100]
+  isFragile?: boolean;
 }
 
 export interface SquadRecommendation {
@@ -407,6 +410,21 @@ export interface CaptainRecommendationBundle {
   candidates: CaptainCandidate[];
 }
 
+export interface UncertainStarterItem {
+  playerId: number;
+  webName: string;
+  teamShort: string;
+  position: Position;
+  price: number;
+  pStart: number;
+  expectedMinutes: number;
+  nextGwXPts: number;
+  evAt90: number;
+  evGainIfNailed: number;
+  inManagerSquad: boolean;
+  news: string;
+}
+
 export interface DashboardPayload {
   seasonLabel: string;
   scoringConfigVersion: string;
@@ -428,6 +446,7 @@ export interface DashboardPayload {
   teams: TeamStanding[];
   mostTransferredIn: PlayerPrediction[];
   mostTransferredOut: PlayerPrediction[];
+  uncertainStarters?: UncertainStarterItem[];
   model: ModelSummary;
 }
 

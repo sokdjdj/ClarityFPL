@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+.venv/
+.cache/phase*.json
+.cache/ml-*.csv
+.cache/ml-*.json

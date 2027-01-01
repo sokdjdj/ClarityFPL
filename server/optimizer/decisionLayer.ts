@@ -631,16 +631,21 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
   // Never allow a funder-only package to be recommended alone
   const eligibleForRec = evaluated.filter((ev) => !isFunderOnlyPackage(ev.pkg));
 
+  const byGainThenBank = (a: (typeof evaluated)[number], b: (typeof evaluated)[number]) =>
+    Math.abs(b.pkg.gainVsRoll - a.pkg.gainVsRoll) > 1e-6
+      ? b.pkg.gainVsRoll - a.pkg.gainVsRoll
+      : b.pkg.bankAfter - a.pkg.bankAfter;
+
   const rollEntry = evaluated.find((ev) => isTrueHoldPkg(ev.pkg)) ?? evaluated[evaluated.length - 1];
   const oneMoves = eligibleForRec
     .filter((ev) => ev.pkg.buys.length === 1)
-    .sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
+    .sort(byGainThenBank);
   const freePkgs = eligibleForRec
     .filter((ev) => !isTrueHoldPkg(ev.pkg) && totalHitsOf(ev) === 0)
-    .sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
+    .sort(byGainThenBank);
   const hitPkgs = eligibleForRec
     .filter((ev) => totalHitsOf(ev) >= 1)
-    .sort((a, b) => b.pkg.gainVsRoll - a.pkg.gainVsRoll);
+    .sort(byGainThenBank);
 
   const bestOneMove = oneMoves[0]?.pkg ?? null;
   const bestFreePackage = freePkgs[0]?.pkg ?? null;
@@ -656,9 +661,10 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
   });
 
   candidatesForTop.sort((a, b) => {
-    // Prefer steadier plan (higher winRate, lower stdDev) when within 1.0 xPt
+    // Prefer steadier plan (higher winRate, higher bankAfter flexibility, lower stdDev) when within 1.0 xPt
     if (Math.abs(a.pkg.gainVsRoll - b.pkg.gainVsRoll) <= 1.0) {
       if (Math.abs(a.pkg.winRate - b.pkg.winRate) >= 0.03) return b.pkg.winRate - a.pkg.winRate;
+      if (Math.abs(a.pkg.bankAfter - b.pkg.bankAfter) >= 0.1) return b.pkg.bankAfter - a.pkg.bankAfter;
       if (Math.abs(a.stdDev - b.stdDev) >= 0.1) return a.stdDev - b.stdDev;
     }
     return b.pkg.gainVsRoll - a.pkg.gainVsRoll;

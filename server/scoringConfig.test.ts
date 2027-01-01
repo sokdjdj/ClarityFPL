@@ -127,3 +127,14 @@ test('squadLimits.legalFormations contains all 8 official FPL formations includi
     assert.equal(f.def + f.mid + f.fwd, 10);
   }
 });
+
+test('Phase 0.2: 2026/27 BPS weights match official rules (saves, CBI per 3, no tackled deduction)', () => {
+  const bw = FPL_2026_27_RULES.bpsWeights as any;
+  assert.equal(bw.saveInsideBox, 3, 'Save inside the box must award 3 BPS');
+  assert.equal(bw.saveOutsideBox, 2, 'Save outside the box must award 2 BPS');
+  assert.equal(bw.bigChanceSave, 1, 'Big-chance save bonus must be +1 BPS');
+  assert.equal(bw.penaltySave, 8, 'Penalty save must award 8 BPS total');
+  assert.equal(bw.cbiPerBps, 3, 'CBI must award 1 BPS per 3 actions (previously 2)');
+  assert.equal(bw.tackledDeduction, 0, 'Deduction for being tackled must be removed (0)');
+  assert.ok(bw.save >= 2.4 && bw.save <= 2.8, `Blended save BPS (${bw.save}) should reflect inside/outside box mix`);
+});

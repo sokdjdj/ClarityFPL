@@ -13,6 +13,7 @@ import type {
   SnapshotChangesResponse,
   TeamStanding,
   TimeWindow,
+  UncertainStarterItem,
   UpcomingFixture,
   ValueSource,
   WhatIfScheduleMap,
@@ -25,16 +26,15 @@ import {
 } from './optimizer/state';
 import { enhanceRecommendationWithMilp } from './optimizer/index';
 import {
-  aggregatePlayerDraws,
   analyzeSquad,
   buildCaptainRecommendations,
   buildRating10,
   clamp,
-  combinePlayerFixtureDraws,
-  computeFixtureGoalLambdas,
+  computeAnalyticPointDistribution,
   computeTeamRestStats,
   computeTeammatesAheadPosMap,
   computeTeamStrengthsPreDeadline,
+  convolveAnalyticDistributions,
   extractPlayerFixtureFeatures,
   isFixtureComplete,
   isFixtureOfficial,
@@ -44,18 +44,24 @@ import {
   round2,
   runWalkForwardBacktest,
   scoreFixturePrediction,
-  simulateMatchFixture10k,
   type FeatureVector,
   type FixtureRecord,
   type HistoricalPlayerMatch,
-  type JointCaptainDrawSet,
-  type MatchSimPlayerInput,
-  type PlayerDrawDistribution,
   type TeamStrengths,
+  type WalkForwardResult,
 } from './predictionEngine';
 import type { FplChipName } from './transferSolver';
 import { getMultiSeasonPriors, normalizePlayerName, type MultiSeasonPlayerPrior } from './historyArchive';
 import { elementTypeToPosition, FPL_2026_27_RULES } from './scoringConfig';
+import { buildFeatureStoreIndex, extractLagFeatures } from './featureStore';
+import {
+  applyGbdtMinutesBlend,
+  applyGbdtResidualAdjustment,
+  buildMinutesFeatureArray,
+  buildResidualFeatureArray,
+  loadGbdtMinutesModel,
+  loadGbdtResidualsModel,
+} from './models/index';
 
 const FPL_BASE = 'https://fantasy.premierleague.com/api';
 const UA_HEADER = {
@@ -95,7 +101,7 @@ const finalizedGwLiveCache = new Map<string, any>();
 const LIVE_GW_CACHE_DIR = path.resolve(process.cwd(), '.cache', 'live-gw');
 const LIVE_GW_FETCH_BATCH_SIZE = 5;
 const dashboardCache = new Map<TimeWindow, { payload: DashboardPayload; expiresAt: number }>();
-const jointDrawsCache = new Map<TimeWindow, Map<number, JointCaptainDrawSet>>();
+const walkForwardCache = new Map<string, WalkForwardResult>();
 const playerDetailCache = new Map<number, { data: PlayerDetailData; expiresAt: number }>();
 
 /**
@@ -340,12 +346,9 @@ export function parseLiveElementFixtureMatches(
   for (const exp of explainArr) {
     const fx = fixtureById.get(Number(exp?.fixture));
     if (!fx) continue;
-    // Skip fixtures that have not started yet (check per-fixture minutes, not GW total, so live DGWs
-    // don't include an unstarted second fixture when Fixture 1 already finished with st.minutes > 0).
-    const expHasMins =
-      Array.isArray(exp?.stats) &&
-      exp.stats.some((s: any) => s?.identifier === 'minutes' && Number(s?.value ?? 0) > 0);
-    if (!fx.started && !fx.finished && !fx.finished_provisional && !expHasMins) continue;
+    // Phase 0.2.1: Admit ONLY finished or finished_provisional fixtures into historical match data.
+    // Started/in-play fixtures (partial minutes) contaminate rolling minutes models and collapse nailed starters' pStart mid-match.
+    if (!fx.finished && !fx.finished_provisional) continue;
     validExplain.push({ exp, fx });
   }
   if (validExplain.length === 0) return [];
@@ -637,8 +640,11 @@ async function getRawBundle(forceRefresh = false): Promise<FplRawBundle> {
     }
 
     const liveActivePlayerIds = new Set<number>();
-    for (const m of allMatches) {
-      if (m.event === liveGWNumber && m.minutes > 0) liveActivePlayerIds.add(m.playerId);
+    const liveGwData = gwResults.find((r) => r.gw === liveGWNumber)?.data;
+    if (Array.isArray(liveGwData?.elements)) {
+      for (const entry of liveGwData.elements) {
+        if (Number(entry?.stats?.minutes ?? 0) > 0) liveActivePlayerIds.add(Number(entry.id));
+      }
     }
 
     rawBundleCache = {
@@ -908,7 +914,7 @@ export async function getDashboardPayload(
 ): Promise<DashboardPayload> {
   if (retrain) {
     dashboardCache.clear();
-    jointDrawsCache.clear();
+    walkForwardCache.clear();
     playerDetailCache.clear();
   } else {
     const cached = dashboardCache.get(window);
@@ -978,19 +984,25 @@ export async function getDashboardPayload(
     : Math.max(officialCompletedGW, bundle.completedGW);
   const liveAuditGW =
     bundle.isLiveGWInProgress && bundle.liveGWNumber > evalLatestGW ? bundle.liveGWNumber : null;
-  const wf = runWalkForwardBacktest({
-    allMatches,
-    fixtures: fixtureRecords,
-    playerNames,
-    teamIds,
-    latestGW: Math.max(4, evalLatestGW),
-    isLiveGWInProgress: bundle.isLiveGWInProgress,
-    liveAuditGW,
-    window,
-    multiSeasonPriorsByPlayerId,
-    defConDispersions: archive.defConDispersions,
-    priorSeasonTeamStrengths: priorSeasonTeamStrengthsByTeamId,
-  });
+  const seasonCacheKey = deriveSeasonCacheKey(bootstrap.events ?? []);
+  const wfCacheKey = `${seasonCacheKey}:${Math.max(4, evalLatestGW)}:${liveAuditGW ?? 'none'}:${window}`;
+  let wf = retrain ? undefined : walkForwardCache.get(wfCacheKey);
+  if (!wf) {
+    wf = runWalkForwardBacktest({
+      allMatches,
+      fixtures: fixtureRecords,
+      playerNames,
+      teamIds,
+      latestGW: Math.max(4, evalLatestGW),
+      isLiveGWInProgress: bundle.isLiveGWInProgress,
+      liveAuditGW,
+      window,
+      multiSeasonPriorsByPlayerId,
+      defConDispersions: archive.defConDispersions,
+      priorSeasonTeamStrengths: priorSeasonTeamStrengthsByTeamId,
+    });
+    walkForwardCache.set(wfCacheKey, wf);
+  }
 
   // Compute current pre-nextGW team strengths with prior-season carryover & 65% xG/xGC blend (official-finality gated)
   const liveStrengths = computeTeamStrengthsPreDeadline(
@@ -1142,7 +1154,7 @@ export async function getDashboardPayload(
     else matchesByPlayer.set(m.playerId, [m]);
   }
 
-  // Stage 1: Compute per-fixture inputs and simulate every nextGW fixture ONCE at match level (10,000 linked draws)
+  // Stage 1: Compute per-fixture inputs and exact discrete analytic scenario-mixture PMFs (replaces live 10k MC)
   const nextGwFixtureRecords = fixtureRecords.filter(
     (f) => f.event === bundle.nextGW && !isFixtureComplete(f),
   );
@@ -1163,12 +1175,9 @@ export async function getDashboardPayload(
     msPrior: MultiSeasonPlayerPrior | null;
     prior: HistoricalPlayerMatch[];
   }>();
-  const simInputsByTeam = new Map<string, MatchSimPlayerInput[]>(); // key: `${fixtureId}:${teamId}`
   const fixtureIdByMatchKey = new Map<string, number>();
   for (const fx of nextGwFixtureRecords) {
     fixtureIdByMatchKey.set(`${fx.event}-${fx.teamH}-${fx.teamA}`, fx.id);
-    simInputsByTeam.set(`${fx.id}:${fx.teamH}`, []);
-    simInputsByTeam.set(`${fx.id}:${fx.teamA}`, []);
   }
 
   const teamRestCache = new Map<string, ReturnType<typeof computeTeamRestStats>>();
@@ -1220,7 +1229,8 @@ export async function getDashboardPayload(
           teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: avail.factor,
           multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
-          horizon: 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0,
+          horizon: 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0, bpsRuleEra: '2026_27',
+          penaltiesOrder: el.penalties_order ?? null,
         });
         const homeId = fx.isHome ? teamId : fx.opponentId;
         const awayId = fx.isHome ? fx.opponentId : teamId;
@@ -1265,6 +1275,79 @@ export async function getDashboardPayload(
     normalizeClubStartProbs(clubEntries, FPL_2026_27_RULES);
   }
 
+  // Phase 2.4 & 2.5: Apply Rule-3-validated HistGBDT minutes blend & MID residual stacker on live nextGW
+  const gbdtMinutesModel = loadGbdtMinutesModel();
+  const gbdtResidualsModel = loadGbdtResidualsModel();
+  const liveFsIdx =
+    gbdtMinutesModel || gbdtResidualsModel ? buildFeatureStoreIndex(allMatches, fixtureRecords) : null;
+  if (gbdtMinutesModel && liveFsIdx) {
+    for (const item of pendingPlayers) {
+      const hasRecent = item.prior.some((h) => h.event >= bundle.nextGW - 4 && h.minutes > 0);
+      if (!hasRecent || item.avail.factor <= 0) continue;
+      for (const { fx, fv } of item.nextFxEntries) {
+        const lag = extractLagFeatures(liveFsIdx, {
+          playerId: item.id,
+          teamId: item.teamId,
+          opponentId: fx.opponentId,
+          wasHome: fx.isHome,
+          cutoffEvent: bundle.nextGW,
+          targetKickoffTime: fx.kickoffTime,
+          fallbackValue: round1(Number(item.el.now_cost ?? 40) / 10),
+        });
+        const mf = buildMinutesFeatureArray({
+          position: item.position,
+          wasHome: fx.isHome,
+          logPStart: fv.pStart,
+          logP60: fv.p60Plus,
+          logPPlay: fv.pPlay,
+          expectedMinutes: fv.expectedMinutes,
+          restDays: fv.restDays,
+          teammatesAheadPosMins: teammatesAheadMap.get(item.id) ?? 0,
+          lag,
+        });
+        const oldPlay = Math.max(0.01, fv.pPlay);
+        const old60 = Math.max(0.01, fv.p60Plus);
+        const oldMins = Math.max(1, fv.expectedMinutes);
+        const blended = applyGbdtMinutesBlend(
+          gbdtMinutesModel,
+          mf,
+          { pStart: fv.pStart, p60Plus: fv.p60Plus, pPlay: fv.pPlay },
+          item.position === 'GKP' ? 0.95 : 0.93,
+          item.avail.factor,
+        );
+        const newMins =
+          blended.p60Plus * fv.avgMinsWhen60Plus +
+          Math.max(0, blended.pStart - blended.p60Plus) * 52 +
+          Math.max(0, blended.pPlay - blended.pStart) * 20;
+        const mScale = clamp(newMins / oldMins, 0, 4.0);
+        const pScale = clamp(blended.pPlay / oldPlay, 0, 4.0);
+        const cScale = clamp(blended.p60Plus / old60, 0, 4.0);
+        fv.pPlay = blended.pPlay;
+        fv.pStart = blended.pStart;
+        fv.p60Plus = blended.p60Plus;
+        fv.expectedMinutes = newMins;
+        fv.appExpected =
+          blended.pPlay * FPL_2026_27_RULES.appearanceUnder60 +
+          blended.p60Plus * (FPL_2026_27_RULES.appearance60Plus - FPL_2026_27_RULES.appearanceUnder60);
+        fv.xGExpected *= mScale;
+        fv.xAExpected *= mScale;
+        fv.xCSExpected *= cScale;
+        fv.cleanSheetProb = clamp(fv.cleanSheetProb * cScale, 0, 0.95);
+        fv.defConExpected *= cScale;
+        fv.defConProb = clamp(fv.defConProb * cScale, 0, 0.98);
+        fv.savesExpected *= cScale;
+        fv.bonusExpected *= mScale;
+        fv.bonusSavesExpected = fv.bonusExpected + fv.savesExpected;
+        fv.cardsExpected *= pScale;
+        fv.otherEv = (fv.otherEv ?? 0) * mScale;
+        fv.componentSum =
+          fv.appExpected + fv.xGExpected + fv.xAExpected + fv.xCSExpected +
+          fv.defConExpected + fv.savesExpected + fv.bonusExpected +
+          fv.cardsExpected + (fv.otherEv ?? 0);
+      }
+    }
+  }
+
   // Pass C: Score normalized nextGW projections, populate 10k match-sim inputs, and build normalized 6-GW horizon
   const refIso = bundle.nextGWDeadline ?? new Date(bundle.fetchedAt).toISOString();
   const horizonFvByPlayer = new Map<number, Array<FeatureVector[]>>();
@@ -1287,7 +1370,8 @@ export async function getDashboardPayload(
           teamStrengths: liveStrengths, fixtures: fixtureRecords, window, liveAvailabilityFactor: futureAvail,
           multiSeasonPrior: msPrior, defConDispersions: archive.defConDispersions,
           physicsScales: wf.physicsScales, minutesModel: wf.minutesModel, teamRestCache,
-          horizon: offset + 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0,
+          horizon: offset + 1, teammatesAheadPosMins: teammatesAheadMap.get(id) ?? 0, bpsRuleEra: '2026_27',
+          penaltiesOrder: el.penalties_order ?? null,
         });
         weekFvs.push(fv);
         if (hasRecentMinutes) {
@@ -1310,8 +1394,9 @@ export async function getDashboardPayload(
   }
 
   // Pass C3: Score normalized nextGW and horizon weeks 1..5
+  const playerNextDistMap = new Map<number, ReturnType<typeof convolveAnalyticDistributions>>();
   for (const item of pendingPlayers) {
-    const { el, id, teamId, position, avail, setPieces, prior, isBlankNext, msPrior, matchMethod, nextFxEntries, baseFv } = item;
+    const { el, id, position, avail, setPieces, prior, isBlankNext, msPrior, matchMethod, nextFxEntries, baseFv } = item;
     const model = wf.models[position];
     perPlayerBaseFv.set(id, baseFv);
 
@@ -1321,9 +1406,36 @@ export async function getDashboardPayload(
     };
 
     if (!isBlankNext) {
-      for (const { fxId, fv } of nextFxEntries) {
+      const fxDists = [];
+      for (const { fx, fv } of nextFxEntries) {
         const pred = scoreFixturePrediction(model, fv);
-        nextGwXPts += pred.expectedPoints;
+        let adjPts = pred.expectedPoints;
+        if (gbdtResidualsModel && liveFsIdx && fv.pPlay > 0.001) {
+          const lag = extractLagFeatures(liveFsIdx, {
+            playerId: id,
+            teamId: item.teamId,
+            opponentId: fx.opponentId,
+            wasHome: fx.isHome,
+            cutoffEvent: bundle.nextGW,
+            targetKickoffTime: fx.kickoffTime,
+            fallbackValue: round1(Number(el.now_cost ?? 40) / 10),
+          });
+          const rf = buildResidualFeatureArray({
+            wasHome: fx.isHome,
+            nFx: nextFxEntries.length,
+            yPhysics: pred.expectedPoints,
+            fv,
+            lag,
+          });
+          adjPts = applyGbdtResidualAdjustment(
+            gbdtResidualsModel,
+            position,
+            pred.expectedPoints,
+            rf,
+            avail.factor,
+          );
+        }
+        nextGwXPts += adjPts;
         combinedBreakdown.appearance += pred.breakdown.appearance;
         combinedBreakdown.xG += pred.breakdown.xG;
         combinedBreakdown.xA += pred.breakdown.xA;
@@ -1331,18 +1443,9 @@ export async function getDashboardPayload(
         combinedBreakdown.defCon += pred.breakdown.defCon;
         combinedBreakdown.bonusSaves += pred.breakdown.bonusSaves;
         combinedBreakdown.cardsMomentum += pred.breakdown.cardsMomentum;
-
-        if (fxId !== undefined) {
-          simInputsByTeam.get(`${fxId}:${teamId}`)?.push({
-            playerId: id,
-            teamId,
-            position,
-            fv,
-            analyticalExpectedPoints: pred.expectedPoints,
-            penaltiesOrder: el.penalties_order ?? null,
-          });
-        }
+        fxDists.push(computeAnalyticPointDistribution(fv, FPL_2026_27_RULES));
       }
+      playerNextDistMap.set(id, convolveAnalyticDistributions(fxDists));
     }
 
     const combineProb = (probs: number[]): number =>
@@ -1397,38 +1500,7 @@ export async function getDashboardPayload(
     });
   }
 
-  // Run one unified 10,000-draw simulation per nextGW fixture and store draws per player (supports DGWs draw-by-draw)
-  const playerDrawLists = new Map<number, PlayerDrawDistribution[]>();
-  for (const fx of nextGwFixtureRecords) {
-    const homePlayers = simInputsByTeam.get(`${fx.id}:${fx.teamH}`) ?? [];
-    const awayPlayers = simInputsByTeam.get(`${fx.id}:${fx.teamA}`) ?? [];
-    if (homePlayers.length === 0 && awayPlayers.length === 0) continue;
-    const { lambdaHome, lambdaAway } = computeFixtureGoalLambdas(
-      liveStrengths.get(fx.teamH),
-      liveStrengths.get(fx.teamA),
-    );
-
-    const simRes = simulateMatchFixture10k({
-      fixtureId: fx.id,
-      homeTeamId: fx.teamH,
-      awayTeamId: fx.teamA,
-      homePlayers,
-      awayPlayers,
-      lambdaHome,
-      lambdaAway,
-      dixonColesRho: wf.dixonColesRho,
-      draws: 10_000,
-      seed: 20261227 + fx.id * 97,
-    });
-
-    for (const [pid, dist] of simRes.players.entries()) {
-      const arr = playerDrawLists.get(pid);
-      if (arr) arr.push(dist);
-      else playerDrawLists.set(pid, [dist]);
-    }
-  }
-
-  // Assemble PlayerPrediction records combining analytical xPts with draw-by-draw match simulation quantiles/probs
+  // Assemble PlayerPrediction records combining analytical xPts with exact convolved discrete PMF quantiles/probs
   const players: PlayerPrediction[] = elementsRaw.map((el) => {
     const id = Number(el.id);
     const teamId = Number(el.team);
@@ -1447,15 +1519,16 @@ export async function getDashboardPayload(
     const ptsPerMillion5GW = price > 0 ? round2(fiveGwXPts / price) : 0;
     const rating10 = buildRating10(nextGwXPts, fiveGwXPts, position);
 
-    const simSummary = isBlankNext || ana.combinedPPlay <= 0.001
-      ? { mean: 0, p10: 0, p90: 0, pBlank2OrLess: 1, pHaul10Plus: 0 }
-      : aggregatePlayerDraws(playerDrawLists.get(id) ?? []);
+    const pmfSummary =
+      isBlankNext || ana.combinedPPlay <= 0.001
+        ? { mean: 0, p10: 0, p90: 0, pBlank2OrLess: 1, pHaul10Plus: 0 }
+        : (playerNextDistMap.get(id) ?? { mean: 0, p10: 0, p90: 0, pBlank2OrLess: 1, pHaul10Plus: 0 });
 
-    const simMeanXPts = simSummary.mean;
-    const intervalLow = simSummary.p10;
-    const intervalHigh = simSummary.p90;
-    const pBlank2OrLess = round2(simSummary.pBlank2OrLess);
-    const pHaul10Plus = round2(simSummary.pHaul10Plus);
+    const simMeanXPts = pmfSummary.mean;
+    const intervalLow = pmfSummary.p10;
+    const intervalHigh = pmfSummary.p90;
+    const pBlank2OrLess = round2(pmfSummary.pBlank2OrLess);
+    const pHaul10Plus = round2(pmfSummary.pHaul10Plus);
 
     const teamFit = teamFitnessById.get(teamId) ?? 82;
     const oppShort = primaryFixture?.opponentShort ?? '—';
@@ -1545,6 +1618,22 @@ export async function getDashboardPayload(
 
   players.sort((a, b) => b.nextGwXPts - a.nextGwXPts);
 
+  // Phase 0.2.1: Data-hygiene assertion flagging any club with next-GW outfield pStart sum < 9.0
+  const hygieneWarnings = checkClubPStartHygiene(
+    players.filter((p) => !p.isBlankNext).map((p) => ({
+      teamId: p.teamId,
+      teamShort: p.teamShort,
+      position: p.position,
+      pStart: p.pStart,
+    })),
+    9.0,
+  );
+  if (hygieneWarnings.length > 0) {
+    for (const hw of hygieneWarnings) {
+      console.warn(`[ClarityFPL Hygiene] ${hw.message}`);
+    }
+  }
+
   const mostTransferredIn = [...players]
     .sort((a, b) => b.transfersInEvent - a.transfersInEvent)
     .slice(0, 6);
@@ -1553,11 +1642,6 @@ export async function getDashboardPayload(
     .slice(0, 6);
 
   const lastSyncedAt = new Date(bundle.fetchedAt).toISOString();
-  const jointDrawsByPlayer = new Map<number, JointCaptainDrawSet>();
-  for (const [pid, dList] of playerDrawLists.entries()) {
-    if (dList.length > 0) jointDrawsByPlayer.set(pid, combinePlayerFixtureDraws(dList));
-  }
-  jointDrawsCache.set(window, jointDrawsByPlayer);
 
   const payload: DashboardPayload = {
     seasonLabel: FPL_2026_27_RULES.season,
@@ -1580,6 +1664,7 @@ export async function getDashboardPayload(
     teams,
     mostTransferredIn,
     mostTransferredOut,
+    uncertainStarters: buildUncertainStartersTriage(players),
     model: {
       ...wf.summary,
       window,
@@ -1605,10 +1690,11 @@ export async function getDashboardPayload(
         defConMismatchFixed: c.defConMismatchFixed,
       })),
       auditNotes: [
-        'Primary production model: v5-physics-logistic-dc (opponent-adjusted iterative Poisson team ratings, 18-feature blank-GW-aware logistic minutes with club-level pStart normalization, full-season metric-specific EWMA with opponent-adjusted & spike-damped xG/xA, GKP penalty-save EV, and Dixon–Coles match simulation).',
-        'Discrete simulation [p10, p90] spans ~85–88% empirical coverage due to integer point mass; remaining MSE reflects variance not explained by this model.',
+        'Primary production model: v5-physics-logistic-dc (opponent-adjusted iterative Poisson team ratings, per-horizon logistic minutes with club-level pStart normalization, full-season metric-specific EWMA with opponent-adjusted & spike-damped xG/xA, GKP penalty-save EV, and exact discrete analytic scenario-mixture PMFs).',
+        'Discrete analytic PMF [p10, p90] spans ~85–90% empirical coverage due to integer point mass (DGWs combined by exact discrete convolution; offline 10k match MC reserved for diagnostics).',
         'Card penalty is strictly ≤0, GKP def-con is fixed at 0, and analytical (C, VC) pair EV ranks captains identically in live serving and backtests.',
         archive.unmatchedWarning ?? '2025/26 defensive contributions rebuilt directly from raw CBIT (DEF) / CBIRT (MID/FWD) actions.',
+        ...hygieneWarnings.map((hw) => hw.message),
       ],
     },
   };
@@ -1944,7 +2030,6 @@ export async function getManagerProfile(
   // Derive remaining unused chips for the manager in the current half-season (GW1-19 vs GW20-38)
   const availableChips = deriveAvailableChips(chipsUsed, dash.nextGW);
 
-  const jointDraws = jointDrawsCache.get(window);
   const baseRecommendation = analyzeSquad({
     squadPlayers,
     allPlayers: dash.players,
@@ -1953,9 +2038,9 @@ export async function getManagerProfile(
     sellingPrices,
     availableChips,
     horizonGWs: 6,
-    jointDraws,
     lastFreeHitGw: effective.lastFreeHitGw,
     nextGwNumber: dash.nextGW,
+    skipTransferSolver: true,
   });
 
   const purchasePrices = new Map<number, number>(
@@ -1980,10 +2065,10 @@ export async function getManagerProfile(
     dataTimestamp: dash.lastSyncedAt,
     useWorker: true,
     timeLimitSec: 10,
-    includeShadowCash: true,
+    includeShadowCash: false,
   });
 
-  const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35, jointDraws);
+  const captainsSquad = buildCaptainRecommendations(squadPlayers, 'squad', dash.lastSyncedAt, 0.35);
 
   const classicLeagues = (Array.isArray(entry?.leagues?.classic) ? entry.leagues.classic : [])
     .slice(0, 20)
@@ -2218,6 +2303,262 @@ export async function getSnapshotChanges(): Promise<SnapshotChangesResponse> {
   }
 }
 
+/**
+ * Phase 2.2: Pre-deadline triage list of uncertain high-EV starters (0.20 <= pStart <= 0.85)
+ * among top-40 EV players or the user's squad, ranked by upside EV gap if confirmed nailed (90').
+ */
+export function buildUncertainStartersTriage(
+  players: PlayerPrediction[],
+  squadIds?: Set<number>,
+  limit = 15,
+): UncertainStarterItem[] {
+  const top40Ids = new Set(
+    [...players]
+      .filter((p) => !p.isBlankNext)
+      .sort((a, b) => b.nextGwXPts - a.nextGwXPts)
+      .slice(0, 40)
+      .map((p) => p.id),
+  );
+  const items: UncertainStarterItem[] = [];
+  for (const p of players) {
+    if (p.isBlankNext) continue;
+    if (p.pStart < 0.2 || p.pStart > 0.85) continue;
+    const inSquad = squadIds ? squadIds.has(p.id) : false;
+    if (!inSquad && !top40Ids.has(p.id)) continue;
+    const scale90 = p.expectedMinutes > 10 ? clamp(90 / p.expectedMinutes, 1.0, 2.8) : 1.5;
+    const evAt90 = round2(clamp(p.nextGwXPts * scale90, 0, 25.0));
+    items.push({
+      playerId: p.id,
+      webName: p.webName,
+      teamShort: p.teamShort,
+      position: p.position,
+      price: p.price,
+      pStart: round2(p.pStart),
+      expectedMinutes: round1(p.expectedMinutes),
+      nextGwXPts: round2(p.nextGwXPts),
+      evAt90,
+      evGainIfNailed: round2(Math.max(0, evAt90 - p.nextGwXPts)),
+      inManagerSquad: inSquad,
+      news: p.news ?? '',
+    });
+  }
+  return items
+    .sort((a, b) => Number(b.inManagerSquad) - Number(a.inManagerSquad) || b.evGainIfNailed - a.evGainIfNailed)
+    .slice(0, limit);
+}
+
+export interface ClubPStartHygieneWarning {
+  teamId: number;
+  teamShort: string;
+  outfieldPStartSum: number;
+  gkpPStartSum: number;
+  message: string;
+}
+
+/**
+ * Flags any club whose next-GW outfield pStart sum falls below 9.0 (signaling possible
+ * in-play data contamination, missing starters, or mis-calibrated availability gating).
+ */
+export function checkClubPStartHygiene(
+  entries: Array<{ teamId: number; teamShort: string; position: ReturnType<typeof elementTypeToPosition>; pStart: number }>,
+  minOutfieldSum = 9.0,
+): ClubPStartHygieneWarning[] {
+  const byTeam = new Map<number, { teamShort: string; outfield: number; gkp: number }>();
+  for (const e of entries) {
+    let acc = byTeam.get(e.teamId);
+    if (!acc) {
+      acc = { teamShort: e.teamShort, outfield: 0, gkp: 0 };
+      byTeam.set(e.teamId, acc);
+    }
+    if (e.position === 'GKP') acc.gkp += e.pStart;
+    else acc.outfield += e.pStart;
+  }
+  const warnings: ClubPStartHygieneWarning[] = [];
+  for (const [teamId, acc] of byTeam.entries()) {
+    if (acc.outfield < minOutfieldSum) {
+      warnings.push({
+        teamId,
+        teamShort: acc.teamShort,
+        outfieldPStartSum: round2(acc.outfield),
+        gkpPStartSum: round2(acc.gkp),
+        message: `Data hygiene warning: ${acc.teamShort} next-GW outfield pStart sum is ${acc.outfield.toFixed(2)} (< ${minOutfieldSum.toFixed(1)}). Check for in-play contamination or injury clusters.`,
+      });
+    }
+  }
+  return warnings;
+}
+
+/**
+ * Pure server-side manual override helper:
+ *  - Removes stale 14.5 xPts cap (aligned to 25.0)
+ *  - Recomputes components non-linearly from targetPPlay / targetP60 / expMins
+ *  - Propagates overrides across horizon weeks w = 1..H-1 via smooth recovery attenuation
+ */
+export function applyManualOverridesServer(
+  players: PlayerPrediction[],
+  manualOverrides: Record<number, ManualPlayerOverride>,
+): PlayerPrediction[] {
+  if (!manualOverrides || Object.keys(manualOverrides).length === 0) return players;
+
+  return players.map((p) => {
+    const ov = manualOverrides[p.id];
+    if (!ov || !Number.isFinite(ov.pStart) || !Number.isFinite(ov.expectedMinutes)) return p;
+
+    const defaultHorizon = p.horizonGwXPts
+      ? [...p.horizonGwXPts]
+      : [p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts];
+    const defaultHorizonPPlay = p.horizonPPlay
+      ? [...p.horizonPPlay]
+      : Array.from({ length: defaultHorizon.length }, () => p.pPlay);
+
+    const clone: PlayerPrediction = {
+      ...p,
+      horizonGwXPts: defaultHorizon,
+      horizonPPlay: defaultHorizonPPlay,
+      breakdown: { ...p.breakdown },
+    };
+
+    const pStart = clamp(Number(ov.pStart), 0, 1);
+    const expMins = clamp(Number(ov.expectedMinutes), 0, 90);
+
+    if (pStart <= 0.001 && expMins <= 0.5) {
+      clone.pPlay = 0;
+      clone.pStart = 0;
+      clone.p60Plus = 0;
+      clone.expectedMinutes = 0;
+      clone.nextGwXPts = 0;
+      clone.horizonGwXPts![0] = 0;
+      clone.horizonPPlay![0] = 0;
+      // Propagate smooth injury/availability recovery curve to w >= 1 (never jump straight back to 100%)
+      for (let w = 1; w < clone.horizonGwXPts!.length; w++) {
+        const recFactor = 1 - Math.pow(0.55, w);
+        clone.horizonGwXPts![w] = round2(clone.horizonGwXPts![w] * recFactor);
+        clone.horizonPPlay![w] = round2(clone.horizonPPlay![w] * recFactor);
+      }
+      clone.breakdown = {
+        appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0,
+      };
+      clone.fiveGwXPts = round2(clone.horizonGwXPts!.slice(0, 5).reduce((s, v) => s + v, 0));
+      return clone;
+    }
+
+    const targetPPlay = clamp(
+      Math.max(pStart, expMins >= 10 ? Math.min(0.98, pStart + 0.15) : expMins / 25),
+      0,
+      0.99,
+    );
+    const targetP60 = clamp(
+      pStart * (expMins >= 60 ? clamp(expMins / 84, 0.72, 0.96) : clamp(expMins / 70, 0.15, 0.7)),
+      0,
+      p.position === 'GKP' ? 0.98 : 0.96,
+    );
+    const isRecoveringFromZero = p.nextGwXPts <= 0.05 || p.expectedMinutes <= 2;
+    const minsFrac = expMins / 90;
+    const csPts = FPL_2026_27_RULES.cleanSheetPoints[p.position];
+    const condCsProb =
+      p.p60Plus > 0.05
+        ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
+        : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
+    const defConThresh = FPL_2026_27_RULES.defConThreshold[p.position];
+    const condDcProb =
+      p.position === 'GKP'
+        ? 0
+        : p.p60Plus > 0.05
+          ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
+          : clamp(((p.defConPer90 * minsFrac) / defConThresh) * 0.45, 0, 0.75);
+
+    let adjNext = 0;
+    if (isRecoveringFromZero && !p.isBlankNext) {
+      const goalPts = FPL_2026_27_RULES.goalPoints[p.position];
+      const app = round2(targetPPlay * 1 + targetP60 * 1);
+      const xg = round2(p.xGPer90 * minsFrac * goalPts);
+      const xa = round2(p.xAPer90 * minsFrac * 3);
+      const xcs = round2(targetP60 * condCsProb * csPts);
+      const dc = p.position === 'GKP' ? 0 : round2(targetP60 * condDcProb * FPL_2026_27_RULES.defConPoints);
+      const savesPer90 =
+        p.position === 'GKP' && p.minutes > 90
+          ? (p.saves * 90) / p.minutes
+          : p.position === 'GKP'
+            ? 2.6
+            : 0;
+      const savePts = p.position === 'GKP' ? savesPer90 * minsFrac * (1 / 3) : 0;
+      const bon = round2(clamp((p.bpsPer90 / 28) * targetPPlay * 0.65 + savePts, 0, 2.2));
+      const cards = round2(-0.12 * targetPPlay);
+      clone.breakdown = {
+        appearance: app, xG: xg, xA: xa, xCS: xcs, defCon: dc, bonusSaves: bon, cardsMomentum: cards,
+      };
+      adjNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 25.0));
+    } else {
+      const baseMins = Math.max(8, p.expectedMinutes);
+      const basePPlay = Math.max(0.08, p.pPlay);
+      const baseP60 = Math.max(0.08, p.p60Plus);
+      const minsScaleCap = baseMins < 35 ? Math.min(6.0, 90 / baseMins) : 2.5;
+      const minsScale = clamp(expMins / baseMins, 0, minsScaleCap);
+      const playScale = clamp(targetPPlay / basePPlay, 0, 2.2);
+      const p60Scale = clamp(targetP60 / baseP60, 0, 2.2);
+      const promotedFromCameo = p.p60Plus <= 0.05 && targetP60 > 0.15;
+      const app = round2(targetPPlay * 1 + targetP60 * 1);
+      const xCS = promotedFromCameo
+        ? round2(targetP60 * condCsProb * csPts)
+        : round2(p.breakdown.xCS * p60Scale);
+      const defCon = promotedFromCameo && p.position !== 'GKP'
+        ? round2(targetP60 * condDcProb * FPL_2026_27_RULES.defConPoints)
+        : round2(p.breakdown.defCon * p60Scale);
+      clone.breakdown = {
+        appearance: app,
+        xG: round2(p.breakdown.xG * minsScale),
+        xA: round2(p.breakdown.xA * minsScale),
+        xCS,
+        defCon,
+        bonusSaves: round2(p.breakdown.bonusSaves * minsScale),
+        cardsMomentum: round2(p.breakdown.cardsMomentum * playScale),
+      };
+      const compSum =
+        clone.breakdown.appearance +
+        clone.breakdown.xG +
+        clone.breakdown.xA +
+        clone.breakdown.xCS +
+        clone.breakdown.defCon +
+        clone.breakdown.bonusSaves +
+        clone.breakdown.cardsMomentum;
+      adjNext = round2(clamp(compSum, 0, 25.0));
+    }
+
+    // Propagate override delta to future horizon weeks with decaying weight (0.55^w)
+    const ratio = p.nextGwXPts > 0.05 ? clamp(adjNext / p.nextGwXPts, 0, 2.0) : 1;
+    const pPlayDelta = targetPPlay - p.pPlay;
+    clone.pStart = round2(pStart);
+    clone.pPlay = round2(targetPPlay);
+    clone.p60Plus = round2(targetP60);
+    clone.expectedMinutes = round1(expMins);
+    clone.nextGwXPts = adjNext;
+    clone.horizonGwXPts![0] = adjNext;
+    clone.horizonPPlay![0] = round2(targetPPlay);
+    if (isRecoveringFromZero) {
+      for (let w = 1; w < clone.horizonGwXPts!.length; w++) {
+        const hw = clone.horizonGwXPts![w];
+        if (hw > 0.05 && hw < adjNext) {
+          const decay = Math.pow(0.55, w);
+          clone.horizonGwXPts![w] = round2(clamp(hw + (adjNext - hw) * decay, 0, 25.0));
+          const hp = clone.horizonPPlay![w];
+          if (hp < targetPPlay) {
+            clone.horizonPPlay![w] = round2(clamp(hp + (targetPPlay - hp) * decay, 0, 0.99));
+          }
+        }
+      }
+    } else if (Math.abs(ratio - 1) > 0.02) {
+      for (let w = 1; w < clone.horizonGwXPts!.length; w++) {
+        const decay = Math.pow(0.55, w);
+        const wkMult = 1 + (ratio - 1) * decay;
+        clone.horizonGwXPts![w] = round2(clamp(clone.horizonGwXPts![w] * wkMult, 0, 25.0));
+        clone.horizonPPlay![w] = round2(clamp(clone.horizonPPlay![w] + pPlayDelta * decay, 0, 0.99));
+      }
+    }
+    clone.fiveGwXPts = round2(clone.horizonGwXPts!.slice(0, 5).reduce((s, v) => s + v, 0));
+    return clone;
+  });
+}
+
 export async function analyzeCustomSquad(
   playerIds: number[],
   bank: number,
@@ -2248,146 +2589,66 @@ export async function analyzeCustomSquad(
   const hasOverrides = Object.keys(manualOv).length > 0;
 
   // Strictly stateless in-memory clone: NEVER mutates dash.players, dashboardCache, or training data
-  const workingPlayers: PlayerPrediction[] =
-    hasWhatIf || hasOverrides
-      ? dash.players.map((p) => {
-          const defaultHorizon = p.horizonGwXPts
-            ? [...p.horizonGwXPts]
-            : [p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts];
-          const defaultHorizonPPlay = p.horizonPPlay
-            ? [...p.horizonPPlay]
-            : Array.from({ length: defaultHorizon.length }, () => p.pPlay);
+  const afterOverrides = hasOverrides ? applyManualOverridesServer(dash.players, manualOv) : dash.players;
+  const workingPlayers: PlayerPrediction[] = hasWhatIf
+    ? afterOverrides.map((p) => {
+        const defaultHorizon = p.horizonGwXPts
+          ? [...p.horizonGwXPts]
+          : [p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts, p.nextGwXPts];
+        const defaultHorizonPPlay = p.horizonPPlay
+          ? [...p.horizonPPlay]
+          : Array.from({ length: defaultHorizon.length }, () => p.pPlay);
 
-          let clone: PlayerPrediction = {
-            ...p,
-            horizonGwXPts: defaultHorizon,
-            horizonPPlay: defaultHorizonPPlay,
-            breakdown: { ...p.breakdown },
-          };
+        const clone: PlayerPrediction = {
+          ...p,
+          horizonGwXPts: defaultHorizon,
+          horizonPPlay: defaultHorizonPPlay,
+          breakdown: { ...p.breakdown },
+        };
 
-          const ov = manualOv[p.id];
-          if (ov && Number.isFinite(ov.pStart) && Number.isFinite(ov.expectedMinutes)) {
-            const pStart = clamp(Number(ov.pStart), 0, 1);
-            const expMins = clamp(Number(ov.expectedMinutes), 0, 90);
-            if (pStart <= 0.001 && expMins <= 0.5) {
+        const nonZeroPts = clone.horizonGwXPts!.filter((v) => v > 0.1);
+        const avgNonZero =
+          nonZeroPts.reduce((s, v) => s + v, 0) / Math.max(1, nonZeroPts.length);
+        const nonZeroPlay = (clone.horizonPPlay ?? []).filter((v) => v > 0.05);
+        const avgNonZeroPlay =
+          nonZeroPlay.length > 0
+            ? nonZeroPlay.reduce((s, v) => s + v, 0) / nonZeroPlay.length
+            : clone.pPlay;
+        for (let offset = 0; offset < clone.horizonGwXPts!.length; offset++) {
+          const gw = dash.nextGW + offset;
+          const mode = whatIf[`${p.teamId}:${gw}`];
+          if (mode === 'blank') {
+            clone.horizonGwXPts![offset] = 0;
+            if (clone.horizonPPlay) clone.horizonPPlay[offset] = 0;
+            if (offset === 0) {
+              clone.isBlankNext = true;
+              clone.isDgwNext = false;
               clone.pPlay = 0;
               clone.pStart = 0;
               clone.p60Plus = 0;
               clone.expectedMinutes = 0;
-              clone.nextGwXPts = 0;
-              clone.horizonGwXPts![0] = 0;
-              clone.horizonPPlay![0] = 0;
-              clone.breakdown = {
-                appearance: 0, xG: 0, xA: 0, xCS: 0, defCon: 0, bonusSaves: 0, cardsMomentum: 0,
-              };
-            } else {
-              const targetPPlay = clamp(
-                Math.max(pStart, expMins >= 10 ? Math.min(0.98, pStart + 0.15) : expMins / 25),
-                0,
-                0.99,
-              );
-              const targetP60 = clamp(
-                pStart * (expMins >= 60 ? clamp(expMins / 84, 0.72, 0.96) : clamp(expMins / 70, 0.15, 0.7)),
-                0,
-                p.position === 'GKP' ? 0.98 : 0.96,
-              );
-              const isRecoveringFromZero = p.nextGwXPts <= 0.05 || p.expectedMinutes <= 2;
-              let adjNext = 0;
-              if (isRecoveringFromZero && !p.isBlankNext) {
-                const minsFrac = expMins / 90;
-                const goalPts = FPL_2026_27_RULES.goalPoints[p.position];
-                const csPts = FPL_2026_27_RULES.cleanSheetPoints[p.position];
-                const app = round2(targetPPlay * 1 + targetP60 * 1);
-                const xg = round2(p.xGPer90 * minsFrac * goalPts);
-                const xa = round2(p.xAPer90 * minsFrac * 3);
-                const condCsProb =
-                  p.p60Plus > 0.05
-                    ? clamp(p.cleanSheetProb / p.p60Plus, 0, 0.75)
-                    : clamp(Math.exp(-Math.max(0.6, p.xGCPer90 > 0 ? p.xGCPer90 : 1.35)), 0.08, 0.55);
-                const defConThresh = FPL_2026_27_RULES.defConThreshold[p.position];
-                const condDcProb =
-                  p.position === 'GKP'
-                    ? 0
-                    : p.p60Plus > 0.05
-                      ? clamp(p.defConProb / p.p60Plus, 0, 0.9)
-                      : clamp(((p.defConPer90 * minsFrac) / defConThresh) * 0.45, 0, 0.75);
-                const xcs = round2(targetP60 * condCsProb * csPts);
-                const dc = p.position === 'GKP' ? 0 : round2(targetP60 * condDcProb * FPL_2026_27_RULES.defConPoints);
-                const savesPer90 =
-                  p.position === 'GKP' && p.minutes > 90
-                    ? (p.saves * 90) / p.minutes
-                    : p.position === 'GKP'
-                      ? 2.6
-                      : 0;
-                const savePts = p.position === 'GKP' ? savesPer90 * minsFrac * (1 / 3) : 0;
-                const bon = round2(clamp((p.bpsPer90 / 28) * targetPPlay * 0.65 + savePts, 0, 2.2));
-                const cards = round2(-0.12 * targetPPlay);
-                clone.breakdown = {
-                  appearance: app, xG: xg, xA: xa, xCS: xcs, defCon: dc, bonusSaves: bon, cardsMomentum: cards,
-                };
-                adjNext = round2(clamp(app + xg + xa + xcs + dc + bon + cards, 0, 14.5));
-              } else {
-                const scale = p.expectedMinutes > 2 ? clamp(expMins / p.expectedMinutes, 0, 2.5) : 1;
-                adjNext = round2(clamp(p.nextGwXPts * scale, 0, 14.5));
-              }
-              clone.pStart = round2(pStart);
-              clone.pPlay = round2(targetPPlay);
-              clone.p60Plus = round2(targetP60);
-              clone.expectedMinutes = round1(expMins);
-              clone.nextGwXPts = adjNext;
-              clone.horizonGwXPts![0] = adjNext;
-              clone.horizonPPlay![0] = round2(targetPPlay);
+            }
+          } else if (mode === 'double') {
+            const base = clone.horizonGwXPts![offset] > 0.05 ? clone.horizonGwXPts![offset] : avgNonZero;
+            const basePPlay =
+              clone.horizonPPlay && clone.horizonPPlay[offset] > 0.05
+                ? clone.horizonPPlay[offset]
+                : avgNonZeroPlay;
+            const doubledPlay = round2(1 - Math.pow(1 - clamp(basePPlay, 0, 1), 2));
+            clone.horizonGwXPts![offset] = round2(base * 1.92);
+            if (clone.horizonPPlay) clone.horizonPPlay[offset] = doubledPlay;
+            if (offset === 0) {
+              clone.isBlankNext = false;
+              clone.isDgwNext = true;
+              clone.pPlay = doubledPlay;
             }
           }
-
-          if (hasWhatIf && clone.horizonGwXPts) {
-            const nonZeroPts = clone.horizonGwXPts.filter((v) => v > 0.1);
-            const avgNonZero =
-              nonZeroPts.reduce((s, v) => s + v, 0) / Math.max(1, nonZeroPts.length);
-            const nonZeroPlay = (clone.horizonPPlay ?? []).filter((v) => v > 0.05);
-            const avgNonZeroPlay =
-              nonZeroPlay.length > 0
-                ? nonZeroPlay.reduce((s, v) => s + v, 0) / nonZeroPlay.length
-                : clone.pPlay;
-            for (let offset = 0; offset < clone.horizonGwXPts.length; offset++) {
-              const gw = dash.nextGW + offset;
-              const mode = whatIf[`${p.teamId}:${gw}`];
-              if (mode === 'blank') {
-                clone.horizonGwXPts[offset] = 0;
-                if (clone.horizonPPlay) clone.horizonPPlay[offset] = 0;
-                if (offset === 0) {
-                  clone.isBlankNext = true;
-                  clone.isDgwNext = false;
-                  clone.pPlay = 0;
-                  clone.pStart = 0;
-                  clone.p60Plus = 0;
-                  clone.expectedMinutes = 0;
-                }
-              } else if (mode === 'double') {
-                const base = clone.horizonGwXPts[offset] > 0.05 ? clone.horizonGwXPts[offset] : avgNonZero;
-                const basePPlay =
-                  clone.horizonPPlay && clone.horizonPPlay[offset] > 0.05
-                    ? clone.horizonPPlay[offset]
-                    : avgNonZeroPlay;
-                const doubledPlay = round2(1 - Math.pow(1 - clamp(basePPlay, 0, 1), 2));
-                clone.horizonGwXPts[offset] = round2(base * 1.92);
-                if (clone.horizonPPlay) clone.horizonPPlay[offset] = doubledPlay;
-                if (offset === 0) {
-                  clone.isBlankNext = false;
-                  clone.isDgwNext = true;
-                  clone.pPlay = doubledPlay;
-                }
-              }
-            }
-            clone.nextGwXPts = round2(clone.horizonGwXPts[0] ?? 0);
-            clone.fiveGwXPts = round2(clone.horizonGwXPts.slice(0, 5).reduce((s, v) => s + v, 0));
-          } else if (hasOverrides && clone.horizonGwXPts) {
-            clone.fiveGwXPts = round2(clone.horizonGwXPts.slice(0, 5).reduce((s, v) => s + v, 0));
-          }
-
-          return clone;
-        })
-      : dash.players;
+        }
+        clone.nextGwXPts = round2(clone.horizonGwXPts![0] ?? 0);
+        clone.fiveGwXPts = round2(clone.horizonGwXPts!.slice(0, 5).reduce((s, v) => s + v, 0));
+        return clone;
+      })
+    : afterOverrides;
 
   const byId = new Map(workingPlayers.map((p) => [p.id, p]));
   const uniqueIds = Array.from(new Set(playerIds.map(Number).filter((id) => Number.isFinite(id))));
@@ -2437,6 +2698,7 @@ export async function analyzeCustomSquad(
     availableChips: options?.availableChips,
     horizonGWs: 6,
     nextGwNumber: dash.nextGW,
+    skipTransferSolver: true,
   });
 
   const recommendations = await enhanceRecommendationWithMilp(baseRecommendations, {

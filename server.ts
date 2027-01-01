@@ -21,8 +21,8 @@ const __dirname = path.dirname(__filename);
 const VALID_WINDOWS = new Set<TimeWindow>(['recent_3', 'recent_5', 'recent_8', 'season_ewma']);
 
 function parseWindow(val: unknown): TimeWindow {
-  const s = String(val ?? 'recent_5') as TimeWindow;
-  return VALID_WINDOWS.has(s) ? s : 'recent_5';
+  const s = String(val ?? 'season_ewma') as TimeWindow;
+  return VALID_WINDOWS.has(s) ? s : 'season_ewma';
 }
 
 async function startServer() {

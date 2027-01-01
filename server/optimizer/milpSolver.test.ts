@@ -262,3 +262,174 @@ test('Phase 2 MILP: distinct week-0 alternatives via no-good cuts & no rebuy of 
     }
   }
 });
+
+test('Phase 0.3: joint multi-chip MILP schedules 3 unused chips at GW17 across GW17, GW18, and GW19 (FH/BB/TC)', async () => {
+  const squad = baseSquad();
+  // Realistic GW17-19 chip dilemma:
+  // - 402 is a massive GW17 TC target (12.0 xPts)
+  // - 401, 403-408 are 7 strong GW19 DGW-style targets (cannot be bought with just 4 FTs without hits)
+  //   making Free Hit strictly optimal in GW19, BB optimal in GW18, and TC optimal in GW17.
+  const extras = [
+    mk(402, 'FWD', 17, 10.0, 0, { hPts: [12.0, 4.5, 4.5, 4.5, 4.5, 4.5] }),
+    mk(401, 'MID', 16, 8.5, 0, { hPts: [3.0, 3.0, 10.5, 3.0, 3.0, 3.0] }),
+    mk(403, 'DEF', 18, 5.0, 0, { hPts: [2.5, 2.5, 9.5, 2.5, 2.5, 2.5] }),
+    mk(404, 'MID', 19, 8.0, 0, { hPts: [2.5, 2.5, 10.2, 2.5, 2.5, 2.5] }),
+    mk(405, 'DEF', 20, 4.5, 0, { hPts: [2.0, 2.0, 9.0, 2.0, 2.0, 2.0] }),
+    mk(406, 'FWD', 21, 6.0, 0, { hPts: [2.5, 2.5, 9.8, 2.5, 2.5, 2.5] }),
+    mk(407, 'GKP', 22, 4.5, 0, { hPts: [2.0, 2.0, 8.5, 2.0, 2.0, 2.0] }),
+    mk(408, 'DEF', 23, 4.5, 0, { hPts: [2.0, 2.0, 8.8, 2.0, 2.0, 2.0] }),
+  ];
+  const pool = [...squad, ...extras];
+
+  const res = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bankTenths: 5,
+    freeTransfers: 2,
+    horizonGWs: 3,
+    nextGwNumber: 17,
+    availableChips: ['freehit', 'bboost', 'tcaptain'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 10,
+  });
+
+  assert.ok(res.candidates.length >= 1, `Expected joint chip solution, got status=${res.bestStatus}`);
+  const cand = res.candidates[0] as any;
+  const sched: Array<{ gw: number; chip: string }> = cand.chipSchedule ?? [];
+  assert.equal(sched.length, 3, `Expected all 3 unused chips scheduled across GW17-19, got ${JSON.stringify(sched)}`);
+  assert.deepEqual(
+    sched.map((s) => s.gw).sort((a, b) => a - b),
+    [17, 18, 19],
+    'Each chip must be placed in a distinct gameweek (GW17, GW18, GW19)',
+  );
+  assert.deepEqual(
+    sched.map((s) => s.chip).sort(),
+    ['bboost', 'freehit', 'tcaptain'],
+    'All 3 unused chips must be used instead of expiring',
+  );
+
+  // Verify FH week preserves FTs and permanent squad reverts next week
+  const fhWp = cand.weekPlans.find((wp: any) => wp.chipPlayed === 'freehit');
+  assert.ok(fhWp, 'Expected a week plan tagged with chipPlayed === freehit');
+  assert.equal(fhWp.transfers, 0, 'Free Hit must not make permanent transfers');
+  if (fhWp.weekIdx + 1 < cand.weekPlans.length) {
+    assert.equal(cand.weekPlans[fhWp.weekIdx + 1].ftBefore, fhWp.ftBefore, 'FT count must be preserved through FH');
+  }
+});
+
+test('Phase 0.3: joint multi-chip MILP schedules WC/BB/TC across GW17-19 with 0 WC hits and blocks back-to-back FH at GW20', async () => {
+  const squad = baseSquad();
+  const extras = [
+    mk(501, 'MID', 16, 8.5, 7.0),
+    mk(502, 'FWD', 17, 6.5, 6.0),
+    mk(503, 'DEF', 18, 5.0, 5.5),
+  ];
+  const pool = [...squad, ...extras];
+
+  const wcRes = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bankTenths: 5,
+    freeTransfers: 2,
+    horizonGWs: 3,
+    nextGwNumber: 17,
+    availableChips: ['wildcard', 'bboost', 'tcaptain'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 10,
+  });
+  assert.ok(wcRes.candidates.length >= 1, `Expected WC joint chip solution, got status=${wcRes.bestStatus}`);
+  const wcCand = wcRes.candidates[0] as any;
+  const wcSched: Array<{ gw: number; chip: string }> = wcCand.chipSchedule ?? [];
+  assert.equal(wcSched.length, 3, `Expected 3 chips scheduled, got ${JSON.stringify(wcSched)}`);
+  assert.deepEqual(wcSched.map((s) => s.gw).sort((a, b) => a - b), [17, 18, 19]);
+  assert.deepEqual(wcSched.map((s) => s.chip).sort(), ['bboost', 'tcaptain', 'wildcard']);
+  const wcWp = wcCand.weekPlans.find((wp: any) => wp.chipPlayed === 'wildcard');
+  assert.ok(wcWp);
+  assert.equal(wcWp.hits, 0, 'Wildcard week must incur 0 hits');
+  if (wcWp.weekIdx + 1 < wcCand.weekPlans.length) {
+    assert.equal(wcCand.weekPlans[wcWp.weekIdx + 1].ftBefore, wcWp.ftBefore, 'FT count must be preserved through WC');
+  }
+
+  // No back-to-back FH: lastFreeHitGw=19 must block FH at GW20
+  const fhRes = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: pool,
+    bankTenths: 5,
+    freeTransfers: 1,
+    horizonGWs: 3,
+    nextGwNumber: 20,
+    lastFreeHitGw: 19,
+    availableChips: ['freehit'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 8,
+  });
+  assert.ok(fhRes.candidates.length >= 1);
+  const fhSched: Array<{ gw: number; chip: string }> = (fhRes.candidates[0] as any).chipSchedule ?? [];
+  assert.equal(
+    fhSched.some((s) => s.chip === 'freehit' && s.gw === 20),
+    false,
+    'Free Hit must NOT be scheduled at GW20 immediately after FH at GW19',
+  );
+});
+
+test('Audit Fix: joint_chips FH budget at w>=1 charges market price for players sold at w=0, allows bank>50m, and enforces hits<=transfers', async () => {
+  const squad = baseSquad();
+  // Player #8 is price-risen: market=12.0, sell=10.0. Total budget = 0 + sum(sellPrices).
+  const risen = mk(8, 'MID', 8, 12.0, 0, { hPts: [0.0, 20.0, 20.0, 20.0] });
+  const fhTestSquad = squad.map((p) => (p.id === 8 ? risen : p));
+  // Replacement MID #601 is awesome in w=0, w=2, w=3 and costs 10.0 so selling #8 for #601 is forced at w=0
+  const rep = mk(601, 'MID', 16, 10.0, 0, { hPts: [18.0, 1.0, 18.0, 18.0] });
+  const pool = [...fhTestSquad, rep];
+  const sellingPricesTenths = new Map<number, number>(fhTestSquad.map((p) => [p.id, toTenths(p.price)]));
+  sellingPricesTenths.set(8, 100); // £10.0m sell vs £12.0m market
+
+  const res = await solveFplMilp({
+    squadPlayers: fhTestSquad,
+    allPlayers: pool,
+    bankTenths: 0,
+    freeTransfers: 1,
+    sellingPricesTenths,
+    horizonGWs: 3,
+    nextGwNumber: 17,
+    availableChips: ['freehit'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 10,
+  });
+  assert.ok(res.candidates.length >= 1, `Expected feasible joint_chips solve, got ${res.bestStatus}`);
+  const cand = res.candidates[0];
+  const byId = new Map(pool.map((p) => [p.id, p]));
+  const totalBudget = fhTestSquad.reduce((s, p) => s + (sellingPricesTenths.get(p.id) ?? toTenths(p.price)), 0);
+
+  for (const wp of cand.weekPlans) {
+    assert.ok(wp.hits <= wp.transfers, `hits (${wp.hits}) must never exceed transfers (${wp.transfers})`);
+    if (wp.chipPlayed === 'freehit' && wp.fhSquadIds && wp.weekIdx >= 1) {
+      const prevPermanent = new Set(cand.weekPlans[wp.weekIdx - 1].squadIds);
+      const fhCost = wp.fhSquadIds.reduce((sum, id) => {
+        const p = byId.get(id)!;
+        const unitCost = prevPermanent.has(id) ? (sellingPricesTenths.get(id) ?? toTenths(p.price)) : toTenths(p.price);
+        return sum + unitCost;
+      }, 0);
+      assert.ok(fhCost <= totalBudget, `FH squad at w=${wp.weekIdx} cost ${fhCost} > budget ${totalBudget} (stale sellPrice leaked!)`);
+    }
+  }
+
+  // bank > £50.0m (600 tenths) must remain feasible in joint_chips
+  const highBankRes = await solveFplMilp({
+    squadPlayers: squad,
+    allPlayers: squad,
+    bankTenths: 600,
+    freeTransfers: 1,
+    horizonGWs: 3,
+    nextGwNumber: 17,
+    availableChips: ['tcaptain'],
+    mode: 'joint_chips',
+    maxAlternatives: 1,
+    timeLimitSec: 8,
+  });
+  assert.ok(highBankRes.candidates.length >= 1, `Expected feasible joint_chips with £60m bank, got ${highBankRes.bestStatus}`);
+  assert.equal(highBankRes.candidates[0].weekPlans[0].bankAfterTenths, 600);
+});
