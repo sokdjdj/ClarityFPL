@@ -87,6 +87,7 @@ export interface GameweekAction {
   chipGain: number | null;
   chipSchedule: Array<{ gw: number; chip: FplChipName }>;
   solverEngine: 'milp' | 'heuristic_fallback';
+  fallbackReason?: string;
   solverGap: number;
 }
 
@@ -207,6 +208,7 @@ export function packageToMultiGwPlanOption(
 function buildHeuristicFallbackAction(
   opts: PlanGameweekInput,
   H: number,
+  fallbackReason: string,
 ): { action: GameweekAction; suggestions: TransferSuggestion[]; plans: MultiGwPlanOption[] } {
   const effChips =
     opts.lastFreeHitGw === opts.nextGwNumber - 1
@@ -299,6 +301,7 @@ function buildHeuristicFallbackAction(
       chipGain: null,
       chipSchedule: chip ? [{ gw: opts.nextGwNumber, chip }] : [],
       solverEngine: 'heuristic_fallback',
+      fallbackReason,
       solverGap: 1,
     },
     suggestions: solved.suggestions,
@@ -369,7 +372,9 @@ export async function planGameweekDecision(
     normalMilpMs = Date.now() - tNorm0;
 
     if (milpResult.candidates.length === 0) {
-      const fb = buildHeuristicFallbackAction(opts, H);
+      const reason = `HiGHS MILP returned no feasible candidates (status=${milpResult.bestStatus}, gap=${(milpResult.bestGap * 100).toFixed(1)}%).`;
+      console.error(`[planner] ${reason}`);
+      const fb = buildHeuristicFallbackAction(opts, H, reason);
       return {
         action: fb.action,
         decision: null,
@@ -690,8 +695,9 @@ export async function planGameweekDecision(
       horizonGWs: H,
     };
   } catch (err) {
+    const reason = `HiGHS MILP threw an error: ${err instanceof Error ? err.message : String(err)}`;
     console.error('[planner] normal MILP failed, falling back to heuristic solver:', err);
-    const fb = buildHeuristicFallbackAction(opts, H);
+    const fb = buildHeuristicFallbackAction(opts, H, reason);
     return {
       action: fb.action,
       decision: null,

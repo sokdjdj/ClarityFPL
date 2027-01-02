@@ -191,8 +191,9 @@ export async function solveMilpCached(
   if (useWorker && isMainThread) {
     try {
       result = await runInWorker(params);
-    } catch {
-      // Safe fallback to in-process async WASM solve if tsx worker loader isn't available
+    } catch (err) {
+      // Log and fall back to in-process async WASM solve if tsx worker loader isn't available
+      console.error('[milpWorker] MILP worker failed, falling back to in-process solve:', err);
       result = await solveFplMilp(params);
     }
   } else {
@@ -278,7 +279,8 @@ export async function runMilpSensitivityCached(
   if (useWorker && isMainThread) {
     try {
       ser = await runSensitivityInWorker(params, opts);
-    } catch {
+    } catch (err) {
+      console.error('[milpWorker] sensitivity worker failed, falling back to in-process solve:', err);
       const highs = await getHighsInstance();
       ser = serializeSensitivity(runMilpSensitivityAnalysis(highs, params, opts));
     }

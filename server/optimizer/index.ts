@@ -87,10 +87,13 @@ export async function enhanceRecommendationWithMilp(
   });
 
   if (result.action.solverEngine === 'heuristic_fallback' || !result.decision) {
+    const fallbackReason =
+      result.action.fallbackReason ?? 'HiGHS MILP did not produce a valid decision; used heuristic fallback.';
     if (baseRec.multiGwPlans.length > 0) {
       return {
         ...baseRec,
         solverEngine: 'heuristic_fallback',
+        solverFallbackReason: fallbackReason,
         horizonGWs: result.horizonGWs,
       };
     }
@@ -102,6 +105,7 @@ export async function enhanceRecommendationWithMilp(
       netGain5GW: fb?.plans[0]?.netGain5GW ?? 0,
       recommendRoll: fb?.plans[0]?.moves.length === 0,
       solverEngine: 'heuristic_fallback',
+      solverFallbackReason: fallbackReason,
       horizonGWs: result.horizonGWs,
     };
   }

@@ -852,7 +852,8 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
       if (sh.candidates[0]) {
         shadowBankPlusHalfM = r2(Math.max(0, sh.candidates[0].milpObjective - baseObj));
       }
-    } catch {
+    } catch (err) {
+      console.error('[decisionLayer] shadow cash +£0.5m MILP check failed:', err);
       shadowBankPlusHalfM = null;
     }
   }

@@ -377,6 +377,7 @@ export interface SquadRecommendation {
   shadowBankPlusHalfM?: number | null;
   priceRiskNotes?: string[];
   solverEngine?: 'milp' | 'heuristic_fallback';
+  solverFallbackReason?: string;
   solverGap?: number;
   horizonGWs?: number;
 }

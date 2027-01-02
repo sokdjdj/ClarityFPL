@@ -291,11 +291,11 @@ async function main() {
   const manifestPath = path.join(snapDir, 'manifest.json');
   let manifest: Record<string, { targetGW: number; capturedAt: string; deadline: string; sha256: string }> = {};
   if (fs.existsSync(manifestPath)) {
-    try {
-      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    } catch {
-      manifest = {};
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Corrupt snapshots manifest JSON (expected object): ${manifestPath}`);
     }
+    manifest = parsed;
   }
   manifest[fileName] = {
     targetGW: dash.nextGW,

@@ -290,7 +290,7 @@ test('Phase 1: joint chip MILP produces legal 15-man newSquad for immediate chip
   assert.equal(validateSquadLegality(res.action.newSquad, res.action.newBank).isLegal, true);
 });
 
-test('Phase 1: fallback path returns heuristic_fallback cleanly when pool cannot build MILP', async () => {
+test('Phase 1 & Finding #6: fallback path returns heuristic_fallback with explicit reason when MILP cannot solve', async () => {
   const res = await planGameweekDecision({
     squadPlayers: [],
     allPlayers: [],
@@ -302,8 +302,28 @@ test('Phase 1: fallback path returns heuristic_fallback cleanly when pool cannot
     includeSensitivity: false,
   });
   assert.equal(res.action.solverEngine, 'heuristic_fallback');
+  assert.ok(
+    typeof (res.action as any).fallbackReason === 'string' && (res.action as any).fallbackReason.length > 0,
+    'Expected non-empty fallbackReason when falling back to heuristic solver',
+  );
   assert.deepEqual(res.action.moves, []);
   assert.equal(res.action.chip, null);
+
+  const rec = await enhanceRecommendationWithMilp(emptyBaseRec(), {
+    squadPlayers: [],
+    allPlayers: [],
+    bank: 0,
+    freeTransfers: 1,
+    nextGwNumber: 5,
+    availableChips: [],
+    useWorker: false,
+    includeSensitivity: false,
+  });
+  assert.equal(rec.solverEngine, 'heuristic_fallback');
+  assert.ok(
+    typeof rec.solverFallbackReason === 'string' && rec.solverFallbackReason.length > 0,
+    'Expected solverFallbackReason surfaced on SquadRecommendation',
+  );
 });
 
 test('Phase 2 Finding #1: tcaptain/bboost chip plans preserve and apply week-0 transfers', async () => {
