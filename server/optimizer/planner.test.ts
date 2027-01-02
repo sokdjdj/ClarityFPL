@@ -438,3 +438,21 @@ test('Phase 1: buildDiverseStartingSquads creates 12 legal, deterministic, pairw
     }
   }
 });
+
+test('Phase 3 Commit 3.5: generateFixedSquadHoldoutPlans produces 3 legal pre-deadline holdout planner records', async () => {
+  const { generateFixedSquadHoldoutPlans } = await import('../../scripts/snapshot-gw');
+  const { allPlayers } = buildSyntheticPool();
+  const plans = await generateFixedSquadHoldoutPlans(allPlayers, 20, {
+    count: 3,
+    includeSensitivity: false,
+  });
+  assert.equal(plans.length, 3);
+  for (const pl of plans) {
+    assert.equal(pl.squadIds.length, 15);
+    assert.ok(pl.bankBefore >= -1e-6);
+    assert.equal(pl.solverEngine, 'milp');
+    assert.equal(typeof pl.isCloseCall, 'boolean');
+    assert.ok(Number.isFinite(pl.gainVsRoll));
+    assert.ok(Number.isFinite(pl.solveMs));
+  }
+});
