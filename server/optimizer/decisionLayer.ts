@@ -16,7 +16,7 @@ import type {
   ValueSource,
 } from '../../src/types/fpl';
 import { FPL_2026_27_RULES } from '../scoringConfig';
-import { computeFtOptionValue, scoreSquadForWeek } from '../transferSolver';
+import { computeChipOpportunityReserve, computeFtOptionValue, scoreSquadForWeek, type FplChipName } from '../transferSolver';
 import { fromTenths, toTenths } from './money';
 import type { MilpSolveResult, MilpSolutionCandidate, MilpWeekPlan } from './milpSolver';
 import { solveFplMilpWithInstance } from './milpSolver';
@@ -143,7 +143,12 @@ export function isFunderOnlyPackage(pkg: TransferPackage): boolean {
  * Computes correlated 500-scenario robustness Monte Carlo winRate vs Roll (and std dev of net gain)
  * using shared club-level shock + idiosyncratic player-level shock across the horizon.
  */
-function getWeeklyRoleWeights(sq: PlayerPrediction[], w: number, H: number): Map<number, number> {
+function getWeeklyRoleWeights(
+  sq: PlayerPrediction[],
+  w: number,
+  H: number,
+  chipPlayed: FplChipName | null = null,
+): Map<number, number> {
   const weights = new Map<number, number>();
   const val = (p: PlayerPrediction) => getWeekXPts(p, w, H);
   const byPos = (pos: PlayerPrediction['position']) =>
@@ -177,9 +182,9 @@ function getWeeklyRoleWeights(sq: PlayerPrediction[], w: number, H: number): Map
     }
     weights.set(p.id, 1.0);
   }
-  if (capId >= 0) weights.set(capId, 2.0);
+  if (capId >= 0) weights.set(capId, chipPlayed === 'tcaptain' ? 3.0 : 2.0);
   for (const p of sq) {
-    if (!weights.has(p.id)) weights.set(p.id, 0.1);
+    if (!weights.has(p.id)) weights.set(p.id, chipPlayed === 'bboost' ? 1.0 : 0.1);
   }
   return weights;
 }
@@ -188,10 +193,12 @@ function runRobustnessMc(params: {
   plans: Array<{
     key: string;
     squadByWeek: PlayerPrediction[][];
+    chipByWeek: Array<FplChipName | null>;
     hitsByWeek: number[];
     gainByWeekDeterministic: number[];
     ftTerminalBonus: number;
     bankBonus: number;
+    chipReservePenalty: number;
   }>;
   holdSquad: PlayerPrediction[];
   H: number;
@@ -219,10 +226,12 @@ function runRobustnessMc(params: {
     }
   }
 
-  // Precompute weekly role weights (captain=2x, starter=1x, bench=0.1x) for holdSquad & each plan
-  const holdRoleByWeek = Array.from({ length: H }, (_, w) => getWeeklyRoleWeights(holdSquad, w, H));
+  // Precompute weekly role weights (C=2x or TC=3x, XI=1x, Bench=0.1x or BB=1x) for holdSquad & each plan
+  const holdRoleByWeek = Array.from({ length: H }, (_, w) => getWeeklyRoleWeights(holdSquad, w, H, null));
   const planRoleByWeek = plans.map((pl) =>
-    Array.from({ length: H }, (_, w) => getWeeklyRoleWeights(pl.squadByWeek[w] ?? holdSquad, w, H)),
+    Array.from({ length: H }, (_, w) =>
+      getWeeklyRoleWeights(pl.squadByWeek[w] ?? holdSquad, w, H, pl.chipByWeek[w] ?? null),
+    ),
   );
   const holdById = new Map(holdSquad.map((p) => [p.id, p]));
 
@@ -258,7 +267,7 @@ function runRobustnessMc(params: {
 
     for (let pIdx = 0; pIdx < plans.length; pIdx++) {
       const pl = plans[pIdx];
-      let net = pl.ftTerminalBonus + pl.bankBonus;
+      let net = pl.ftTerminalBonus + pl.bankBonus - pl.chipReservePenalty;
       for (let w = 0; w < H; w++) {
         const disc = Math.pow(delta, w);
         const sq = pl.squadByWeek[w] ?? holdSquad;
@@ -316,8 +325,22 @@ function buildPriceRiskWarnings(pkg: TransferPackage): string[] {
   return warnings;
 }
 
+function chipShort(c: FplChipName): string {
+  return c === 'wildcard' ? 'WC' : c === 'freehit' ? 'FH' : c === 'bboost' ? 'BB' : 'TC';
+}
+
 function buildExplanation(pkg: TransferPackage, H: number, isRecommended: boolean): string {
   const hasFutureMoves = (pkg.provisionalWeeks?.length ?? 0) > 0;
+  const hasChips = (pkg.chipSchedule?.length ?? 0) > 0 || Boolean(pkg.chipPlayed);
+  if (hasChips) {
+    const schedStr = (pkg.chipSchedule ?? (pkg.chipPlayed ? [{ gw: pkg.gw, chip: pkg.chipPlayed }] : []))
+      .map((s) => `${chipShort(s.chip)} GW${s.gw}`)
+      .join(' · ');
+    const actionWord = isRecommended ? 'Recommended' : 'Alternative';
+    const moveNote = pkg.buys.length > 0 ? ` + ${pkg.buys.length} GW${pkg.gw} move${pkg.buys.length > 1 ? 's' : ''}` : '';
+    const winNote = `${Math.round(pkg.winRate * 100)}% win rate vs Roll`;
+    return `${actionWord} chip plan (${schedStr}${moveNote}): ${pkg.gainVsRoll >= 0 ? '+' : ''}${pkg.gainVsRoll.toFixed(1)} net xPts over ${H} GWs (after chip reserve), £${pkg.bankAfter.toFixed(1)}m ITB, ${winNote}.`;
+  }
   if (pkg.buys.length === 0) {
     if (hasFutureMoves) {
       const firstLater = pkg.provisionalWeeks![0];
@@ -358,13 +381,16 @@ function reScoreCandidate(params: {
   H: number;
   delta: number;
   beta: number;
+  ftTable?: number[];
 }): {
   pkg: TransferPackage;
   squadByWeek: PlayerPrediction[][];
+  chipByWeek: Array<FplChipName | null>;
   hitsByWeek: number[];
   gainByWeekDeterministic: number[];
   ftTerminalBonus: number;
   bankBonus: number;
+  chipReservePenalty: number;
   stdDev: number;
 } {
   const {
@@ -381,16 +407,20 @@ function reScoreCandidate(params: {
     H,
     delta,
     beta,
+    ftTable,
   } = params;
   const rules = FPL_2026_27_RULES;
+  const halfEndGw = nextGwNumber <= 19 ? 19 : 38;
+  const horizonEndGw = nextGwNumber + H - 1;
 
-  // Simulate week by week with exact integer-tenths bank & exact hits/FTs
+  // Simulate week by week with exact integer-tenths bank & exact hits/FTs/chips
   let curBankTenths = bankTenths;
   let curFt = freeTransfers;
   let curSquad = [...squadPlayers];
   const ownedInit = new Set(squadPlayers.map((p) => p.id));
 
   const squadByWeek: PlayerPrediction[][] = [];
+  const chipByWeek: Array<FplChipName | null> = [];
   const hitsByWeek: number[] = [];
   const gainByWeekDeterministic: number[] = [];
   const provisionalWeeks: NonNullable<TransferPackage['provisionalWeeks']> = [];
@@ -400,52 +430,104 @@ function reScoreCandidate(params: {
   let w0BankAfter = curBankTenths;
   let w0FreeUsed = 0;
   let w0Hits = 0;
+  let chipReservePenalty = 0;
+  const derivedChipSchedule: Array<{ gw: number; chip: FplChipName }> = [];
 
   for (let w = 0; w < H; w++) {
     const wp: MilpWeekPlan | undefined = cand.weekPlans[w];
-    const buysIds = wp?.buys ?? [];
-    const sellsIds = wp?.sells ?? [];
+    const chipPlayed: FplChipName | null = wp?.chipPlayed ?? null;
+    if (chipPlayed) {
+      derivedChipSchedule.push({ gw: nextGwNumber + w, chip: chipPlayed });
+      if (horizonEndGw < halfEndGw) {
+        chipReservePenalty += computeChipOpportunityReserve(chipPlayed, horizonEndGw);
+      }
+    }
 
     const sells: TransferPackageSell[] = [];
     const buys: TransferPackageBuy[] = [];
-    for (const sId of sellsIds) {
-      const p = playerById.get(sId);
-      if (!p) continue;
-      const mktT = toTenths(p.price);
-      const sellT = ownedInit.has(sId) ? (sellingPricesTenths.get(sId) ?? mktT) : mktT;
-      const buyT = ownedInit.has(sId) ? (purchasePricesTenths.get(sId) ?? mktT) : mktT;
-      curBankTenths += sellT;
-      curSquad = curSquad.filter((q) => q.id !== sId);
-      ownedInit.delete(sId);
-      sells.push({
-        playerId: sId,
-        purchasePrice: fromTenths(buyT),
-        marketPrice: fromTenths(mktT),
-        sellPrice: fromTenths(sellT),
-        source: priceSources.get(sId) ?? 'reconstructed',
-      });
-    }
-    for (const bId of buysIds) {
-      const p = playerById.get(bId);
-      if (!p) continue;
-      const mktT = toTenths(p.price);
-      curBankTenths = Math.max(0, curBankTenths - mktT);
-      curSquad.push(p);
-      buys.push({
-        playerId: bId,
-        price: fromTenths(mktT),
-      });
+    let activeSquad: PlayerPrediction[] = curSquad;
+    let transfers = 0;
+    let hits = 0;
+    let freeUsed = 0;
+
+    if (chipPlayed === 'freehit') {
+      // Permanent squad, bank, and FTs stay frozen across Free Hit week
+      const fhPlayers = (wp?.fhSquadIds ?? [])
+        .map((id) => playerById.get(id))
+        .filter((p): p is PlayerPrediction => Boolean(p));
+      if (fhPlayers.length === 15) {
+        activeSquad = fhPlayers;
+      }
+      if (w === 0 && fhPlayers.length === 15) {
+        const fhSet = new Set(fhPlayers.map((p) => p.id));
+        const curSet = new Set(curSquad.map((p) => p.id));
+        for (const outP of curSquad) {
+          if (fhSet.has(outP.id)) continue;
+          const mktT = toTenths(outP.price);
+          const sellT = ownedInit.has(outP.id) ? (sellingPricesTenths.get(outP.id) ?? mktT) : mktT;
+          const buyT = ownedInit.has(outP.id) ? (purchasePricesTenths.get(outP.id) ?? mktT) : mktT;
+          sells.push({
+            playerId: outP.id,
+            purchasePrice: fromTenths(buyT),
+            marketPrice: fromTenths(mktT),
+            sellPrice: fromTenths(sellT),
+            source: priceSources.get(outP.id) ?? 'reconstructed',
+          });
+        }
+        for (const inP of fhPlayers) {
+          if (curSet.has(inP.id)) continue;
+          buys.push({ playerId: inP.id, price: fromTenths(toTenths(inP.price)) });
+        }
+      }
+    } else {
+      const buysIds = wp?.buys ?? [];
+      const sellsIds = wp?.sells ?? [];
+      for (const sId of sellsIds) {
+        const p = playerById.get(sId);
+        if (!p) continue;
+        const mktT = toTenths(p.price);
+        const sellT = ownedInit.has(sId) ? (sellingPricesTenths.get(sId) ?? mktT) : mktT;
+        const buyT = ownedInit.has(sId) ? (purchasePricesTenths.get(sId) ?? mktT) : mktT;
+        curBankTenths += sellT;
+        curSquad = curSquad.filter((q) => q.id !== sId);
+        ownedInit.delete(sId);
+        sells.push({
+          playerId: sId,
+          purchasePrice: fromTenths(buyT),
+          marketPrice: fromTenths(mktT),
+          sellPrice: fromTenths(sellT),
+          source: priceSources.get(sId) ?? 'reconstructed',
+        });
+      }
+      for (const bId of buysIds) {
+        const p = playerById.get(bId);
+        if (!p) continue;
+        const mktT = toTenths(p.price);
+        curBankTenths = Math.max(0, curBankTenths - mktT);
+        curSquad.push(p);
+        buys.push({
+          playerId: bId,
+          price: fromTenths(mktT),
+        });
+      }
+      activeSquad = curSquad;
+      transfers = buys.length;
+      if (chipPlayed === 'wildcard') {
+        hits = 0;
+        freeUsed = 0;
+        // FTs unchanged through Wildcard (do not gain +1)
+      } else {
+        hits = Math.max(0, transfers - curFt);
+        freeUsed = Math.min(transfers, curFt);
+        curFt = Math.min(rules.maxBankedFreeTransfers, Math.max(0, curFt - transfers) + 1);
+      }
     }
 
-    const transfers = buys.length;
-    const hits = Math.max(0, transfers - curFt);
-    const freeUsed = Math.min(transfers, curFt);
-    curFt = Math.min(rules.maxBankedFreeTransfers, Math.max(0, curFt - transfers) + 1);
-
-    const exactScore = scoreSquadForWeek(curSquad, w, H, null);
+    const exactScore = scoreSquadForWeek(activeSquad, w, H, chipPlayed);
     const gain = r2(exactScore - holdWeeklyExact[w]);
 
-    squadByWeek.push([...curSquad]);
+    squadByWeek.push([...activeSquad]);
+    chipByWeek.push(chipPlayed);
     hitsByWeek.push(hits);
     gainByWeekDeterministic.push(gain);
 
@@ -465,13 +547,14 @@ function reScoreCandidate(params: {
   for (let w = 0; w < H; w++) rollFtEnd = Math.min(rules.maxBankedFreeTransfers, rollFtEnd + 1);
   const sumFtTable = (f: number) => {
     let s = 0;
-    for (let k = 0; k < f; k++) s += computeFtOptionValue(k);
+    for (let k = 0; k < f; k++) s += ftTable ? (ftTable[k] ?? 0) : computeFtOptionValue(k);
     return s;
   };
   const ftTerminalBonus = r2(Math.pow(delta, H) * (sumFtTable(curFt) - sumFtTable(rollFtEnd)));
   const bankBonus = r2((beta / 10) * (curBankTenths - bankTenths));
+  chipReservePenalty = r2(chipReservePenalty);
 
-  let totalNet = ftTerminalBonus + bankBonus;
+  let totalNet = ftTerminalBonus + bankBonus - chipReservePenalty;
   for (let w = 0; w < H; w++) {
     totalNet += Math.pow(delta, w) * (gainByWeekDeterministic[w] - hitsByWeek[w] * rules.transferHitCost);
   }
@@ -479,13 +562,17 @@ function reScoreCandidate(params: {
 
   const moveRoles = buildMoveRoles(w0Sells, w0Buys, playerById, H, delta);
   const totalHitsAllWeeks = hitsByWeek.reduce((s, h) => s + h, 0);
+  const w0Chip = cand.weekPlans[0]?.chipPlayed ?? null;
+  const chipSchedule = cand.chipSchedule && cand.chipSchedule.length > 0 ? cand.chipSchedule : derivedChipSchedule;
 
   const label =
-    w0Buys.length === 0
-      ? provisionalWeeks.length > 0
-        ? `Roll GW${nextGwNumber} → GW${provisionalWeeks[0].gw} moves${totalHitsAllWeeks > 0 ? ` (${totalHitsAllWeeks} hit${totalHitsAllWeeks > 1 ? 's' : ''} later)` : ' (free)'}`
-        : `Roll FT (bank → ${Math.min(rules.maxBankedFreeTransfers, freeTransfers + 1)} FTs)`
-      : `${w0Buys.length}-Move${w0Hits > 0 ? ` (-${w0Hits * 4} hit)` : ' (free)'}${totalHitsAllWeeks > w0Hits ? ` · +${totalHitsAllWeeks - w0Hits} later` : ''}`;
+    chipSchedule.length > 0
+      ? `Chip Plan: ${chipSchedule.map((s) => `${chipShort(s.chip)} GW${s.gw}`).join(' · ')}${w0Buys.length > 0 && w0Chip !== 'wildcard' && w0Chip !== 'freehit' ? ` + ${w0Buys.length} move${w0Buys.length > 1 ? 's' : ''}` : ''}`
+      : w0Buys.length === 0
+        ? provisionalWeeks.length > 0
+          ? `Roll GW${nextGwNumber} → GW${provisionalWeeks[0].gw} moves${totalHitsAllWeeks > 0 ? ` (${totalHitsAllWeeks} hit${totalHitsAllWeeks > 1 ? 's' : ''} later)` : ' (free)'}`
+          : `Roll FT (bank → ${Math.min(rules.maxBankedFreeTransfers, freeTransfers + 1)} FTs)`
+        : `${w0Buys.length}-Move${w0Hits > 0 ? ` (-${w0Hits * 4} hit)` : ' (free)'}${totalHitsAllWeeks > w0Hits ? ` · +${totalHitsAllWeeks - w0Hits} later` : ''}`;
 
   const pkg: TransferPackage = {
     gw: nextGwNumber,
@@ -506,18 +593,60 @@ function reScoreCandidate(params: {
     priceRiskWarnings: [],
     explanation: '',
     label,
+    chipPlayed: w0Chip,
+    chipSchedule: chipSchedule.length > 0 ? chipSchedule : undefined,
   };
   pkg.priceRiskWarnings = buildPriceRiskWarnings(pkg);
 
   return {
     pkg,
     squadByWeek,
+    chipByWeek,
     hitsByWeek,
     gainByWeekDeterministic,
     ftTerminalBonus,
     bankBonus,
+    chipReservePenalty,
     stdDev: 0,
   };
+}
+
+export interface RankableCandidate {
+  pkg: TransferPackage;
+  stdDev: number;
+}
+
+/**
+ * Strictly transitive scalar utility + total-order tie-breakers so ranking
+ * never depends on input array ordering (replaces the old ±1.0 tie cycle).
+ */
+export function decisionCandidateSignature(pkg: TransferPackage): string {
+  const b = pkg.buys.map((x) => x.playerId).sort((x, y) => x - y).join(',');
+  const s = pkg.sells.map((x) => x.playerId).sort((x, y) => x - y).join(',');
+  const pw = (pkg.provisionalWeeks ?? [])
+    .map(
+      (w) =>
+        `${w.gw}:B${w.buys.map((x) => x.playerId).sort((x, y) => x - y).join(',')}/S${w.sells.map((x) => x.playerId).sort((x, y) => x - y).join(',')}`,
+    )
+    .join(';');
+  const cs = (pkg.chipSchedule ?? []).map((c) => `${c.chip}@${c.gw}`).join(',');
+  return `${pkg.chipPlayed ?? ''}|${cs}|${pkg.label}|B:${b}|S:${s}|P:${pw}`;
+}
+
+export function decisionCandidateUtility(ev: RankableCandidate): number {
+  return ev.pkg.gainVsRoll + 0.5 * (ev.pkg.winRate - 0.5) - 0.02 * ev.stdDev;
+}
+
+export function rankDecisionCandidates<T extends RankableCandidate>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const uDiff = decisionCandidateUtility(b) - decisionCandidateUtility(a);
+    if (Math.abs(uDiff) > 1e-9) return uDiff;
+    if (Math.abs(b.pkg.gainVsRoll - a.pkg.gainVsRoll) > 1e-9) return b.pkg.gainVsRoll - a.pkg.gainVsRoll;
+    if (Math.abs(b.pkg.winRate - a.pkg.winRate) > 1e-9) return b.pkg.winRate - a.pkg.winRate;
+    if (Math.abs(b.pkg.bankAfter - a.pkg.bankAfter) > 1e-9) return b.pkg.bankAfter - a.pkg.bankAfter;
+    if (Math.abs(a.stdDev - b.stdDev) > 1e-9) return a.stdDev - b.stdDev;
+    return decisionCandidateSignature(a.pkg).localeCompare(decisionCandidateSignature(b.pkg));
+  });
 }
 
 export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOutput {
@@ -572,7 +701,9 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     solveMs: 0,
   };
 
-  const isTrueHoldCand = (c: MilpSolutionCandidate) => c.weekPlans.every((wp) => wp.buys.length === 0);
+  const isTrueHoldCand = (c: MilpSolutionCandidate) =>
+    c.weekPlans.every((wp) => wp.buys.length === 0 && !wp.chipPlayed) &&
+    (c.chipSchedule?.length ?? 0) === 0;
   const hasTrueHold = milpResult.candidates.some(isTrueHoldCand);
   const allCands = hasTrueHold ? milpResult.candidates : [...milpResult.candidates, rollCand];
 
@@ -591,6 +722,7 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
       H,
       delta: discount,
       beta: bankValuePerMillion,
+      ftTable: params.ftTable,
     }),
   );
 
@@ -599,10 +731,12 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     plans: evaluated.map((ev, idx) => ({
       key: `${idx}:${ev.pkg.buys.map((b) => b.playerId).join(',')}`,
       squadByWeek: ev.squadByWeek,
+      chipByWeek: ev.chipByWeek,
       hitsByWeek: ev.hitsByWeek,
       gainByWeekDeterministic: ev.gainByWeekDeterministic,
       ftTerminalBonus: ev.ftTerminalBonus,
       bankBonus: ev.bankBonus,
+      chipReservePenalty: ev.chipReservePenalty,
     })),
     holdSquad: squadPlayers,
     H,
@@ -612,7 +746,10 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
   });
 
   const isTrueHoldPkg = (pkg: TransferPackage) =>
-    pkg.buys.length === 0 && (pkg.provisionalWeeks?.length ?? 0) === 0;
+    pkg.buys.length === 0 &&
+    (pkg.provisionalWeeks?.length ?? 0) === 0 &&
+    !pkg.chipPlayed &&
+    (pkg.chipSchedule?.length ?? 0) === 0;
   const totalHitsOf = (ev: (typeof evaluated)[number]) => ev.hitsByWeek.reduce((s, h) => s + h, 0);
 
   evaluated.forEach((ev, idx) => {
@@ -660,17 +797,18 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     return true;
   });
 
-  candidatesForTop.sort((a, b) => {
-    // Prefer steadier plan (higher winRate, higher bankAfter flexibility, lower stdDev) when within 1.0 xPt
-    if (Math.abs(a.pkg.gainVsRoll - b.pkg.gainVsRoll) <= 1.0) {
-      if (Math.abs(a.pkg.winRate - b.pkg.winRate) >= 0.03) return b.pkg.winRate - a.pkg.winRate;
-      if (Math.abs(a.pkg.bankAfter - b.pkg.bankAfter) >= 0.1) return b.pkg.bankAfter - a.pkg.bankAfter;
-      if (Math.abs(a.stdDev - b.stdDev) >= 0.1) return a.stdDev - b.stdDev;
-    }
-    return b.pkg.gainVsRoll - a.pkg.gainVsRoll;
-  });
-
-  const recommended = candidatesForTop[0]?.pkg ?? rollEntry.pkg;
+  const rankedForTop = rankDecisionCandidates(candidatesForTop);
+  const recommended = rankedForTop[0]?.pkg ?? rollEntry.pkg;
+  const runnerUp = rankedForTop[1]?.pkg ?? null;
+  if (runnerUp) {
+    const margin = r2(recommended.gainVsRoll - runnerUp.gainVsRoll);
+    recommended.closeCallMargin = margin;
+    recommended.isCloseCall =
+      Math.abs(margin) < 0.75 || recommended.winRate < 0.55 || recommended.isFragile === true;
+  } else {
+    recommended.closeCallMargin = undefined;
+    recommended.isCloseCall = recommended.isFragile === true;
+  }
 
   // Sort final comparison list with recommended first, then Roll / best 1-move / free / hit / remaining
   const deduped: TransferPackage[] = [];
@@ -680,7 +818,8 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     const provSig = (pkg.provisionalWeeks ?? [])
       .map((pw) => `${pw.gw}:B${pw.buys.map((b) => b.playerId).sort((x, y) => x - y).join(',')}/S${pw.sells.map((s) => s.playerId).sort((x, y) => x - y).join(',')}`)
       .join(';');
-    const sig = `${pkg.buys.map((b) => b.playerId).sort((x, y) => x - y).join(',')}|${pkg.sells.map((s) => s.playerId).sort((x, y) => x - y).join(',')}|${provSig}`;
+    const chipSig = (pkg.chipSchedule ?? []).map((c) => `${c.chip}@${c.gw}`).join(',');
+    const sig = `${pkg.chipPlayed ?? ''}|${chipSig}|${pkg.buys.map((b) => b.playerId).sort((x, y) => x - y).join(',')}|${pkg.sells.map((s) => s.playerId).sort((x, y) => x - y).join(',')}|${provSig}`;
     if (seenSig.has(sig)) return;
     seenSig.add(sig);
     pkg.explanation = buildExplanation(pkg, H, pkg === recommended);
@@ -716,7 +855,8 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
       if (sh.candidates[0]) {
         shadowBankPlusHalfM = r2(Math.max(0, sh.candidates[0].milpObjective - baseObj));
       }
-    } catch {
+    } catch (err) {
+      console.error('[decisionLayer] shadow cash +£0.5m MILP check failed:', err);
       shadowBankPlusHalfM = null;
     }
   }

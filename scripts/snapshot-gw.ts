@@ -5,6 +5,84 @@ import { execSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { getDashboardPayload } from '../server/fplService';
 import { buildCaptainRecommendations } from '../server/predictionEngine';
+import { getHighsInstance } from '../server/optimizer/milpSolver';
+import { planGameweekDecision } from '../server/optimizer/planner';
+import type { PlayerPrediction } from '../src/types/fpl';
+import { buildDiverseStartingSquads } from './replay-manager';
+
+export interface HoldoutPlannerSquadRecord {
+  squadName: string;
+  squadIds: number[];
+  bankBefore: number;
+  freeTransfers: number;
+  chip: string | null;
+  chipSchedule: Array<{ gw: number; chip: string }>;
+  moves: Array<{ outId: number; inId: number; outName: string; inName: string }>;
+  hits: number;
+  gainVsRoll: number;
+  isCloseCall: boolean;
+  closeCallMargin: number | null;
+  robustnessPct: number | null;
+  solverEngine: 'milp' | 'heuristic_fallback';
+  fallbackReason: string | null;
+  solverGap: number;
+  solveMs: number;
+}
+
+/**
+ * Generates canonical pre-deadline plans for 3 fixed diverse squads so the
+ * transfer planner can be scored strictly out-of-sample on unseen 2026/27 GWs.
+ */
+export async function generateFixedSquadHoldoutPlans(
+  players: PlayerPrediction[],
+  nextGW: number,
+  opts?: { count?: number; includeSensitivity?: boolean },
+): Promise<HoldoutPlannerSquadRecord[]> {
+  const count = opts?.count ?? 3;
+  const fixedSquads = buildDiverseStartingSquads(players, count);
+  const highs = await getHighsInstance();
+  const out: HoldoutPlannerSquadRecord[] = [];
+  for (let i = 0; i < fixedSquads.length; i++) {
+    const fs = fixedSquads[i];
+    const plan = await planGameweekDecision({
+      squadPlayers: fs.squad,
+      allPlayers: players,
+      bank: fs.bank,
+      freeTransfers: 1,
+      nextGwNumber: nextGW,
+      availableChips: ['wildcard', 'freehit', 'bboost', 'tcaptain'],
+      useWorker: false,
+      highsInstance: highs,
+      includeSensitivity: opts?.includeSensitivity ?? true,
+      seed: 202627 + i * 97 + nextGW * 13,
+    });
+    const topPkg = plan.decision?.recommendedPackage ?? null;
+    out.push({
+      squadName: fs.name,
+      squadIds: fs.squad.map((p) => p.id),
+      bankBefore: fs.bank,
+      freeTransfers: 1,
+      chip: plan.action.chip,
+      chipSchedule: plan.action.chipSchedule,
+      moves: plan.action.moves.map((m) => ({
+        outId: m.outPlayer.id,
+        inId: m.inPlayer.id,
+        outName: m.outPlayer.webName,
+        inName: m.inPlayer.webName,
+      })),
+      hits: plan.action.hits,
+      gainVsRoll: plan.action.gainVsRoll,
+      isCloseCall: topPkg?.isCloseCall ?? false,
+      closeCallMargin: topPkg?.closeCallMargin ?? null,
+      robustnessPct: topPkg?.robustnessPct ?? null,
+      solverEngine: plan.action.solverEngine,
+      fallbackReason: plan.action.fallbackReason ?? null,
+      solverGap: plan.action.solverGap,
+      solveMs: plan.timingsMs.totalMs,
+    });
+  }
+  return out;
+}
 
 export const SNAPSHOT_WINDOW = 'season_ewma' as const;
 const SHADOW_ODDS_WEIGHT = 0.5;
@@ -213,6 +291,12 @@ async function main() {
   }
 
   const captainBundle = buildCaptainRecommendations(dash.players, 'all', dash.lastSyncedAt);
+  const plannerHoldoutPlans = gate.isPreDeadline
+    ? await generateFixedSquadHoldoutPlans(dash.players, dash.nextGW, {
+        count: 3,
+        includeSensitivity: true,
+      })
+    : [];
 
   const snapshot = {
     tag: 'v6.1-immutable',
@@ -232,6 +316,7 @@ async function main() {
     oddsStatus: dash.oddsStatus ?? null,
     shadowOddsWeight: shadowOddsWeightUsed,
     oddsFixtures: dash.oddsFixtures ?? [],
+    plannerHoldoutPlans,
     captainRecommendation: {
       captainId: captainBundle.captain?.player.id ?? null,
       captainName: captainBundle.captain?.player.webName ?? null,
@@ -291,11 +376,11 @@ async function main() {
   const manifestPath = path.join(snapDir, 'manifest.json');
   let manifest: Record<string, { targetGW: number; capturedAt: string; deadline: string; sha256: string }> = {};
   if (fs.existsSync(manifestPath)) {
-    try {
-      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-    } catch {
-      manifest = {};
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`Corrupt snapshots manifest JSON (expected object): ${manifestPath}`);
     }
+    manifest = parsed;
   }
   manifest[fileName] = {
     targetGW: dash.nextGW,

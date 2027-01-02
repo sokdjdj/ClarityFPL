@@ -349,6 +349,10 @@ export interface TransferPackage {
   label: string;
   robustnessPct?: number; // True perturbed-MILP selection frequency [0..100]
   isFragile?: boolean;
+  isCloseCall?: boolean;
+  closeCallMargin?: number;
+  chipPlayed?: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' | null;
+  chipSchedule?: Array<{ gw: number; chip: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' }>;
 }
 
 export interface SquadRecommendation {
@@ -373,6 +377,7 @@ export interface SquadRecommendation {
   shadowBankPlusHalfM?: number | null;
   priceRiskNotes?: string[];
   solverEngine?: 'milp' | 'heuristic_fallback';
+  solverFallbackReason?: string;
   solverGap?: number;
   horizonGWs?: number;
 }

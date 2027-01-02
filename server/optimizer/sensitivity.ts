@@ -16,6 +16,8 @@ export interface MilpSensitivityResult {
   drawsCompleted: number;
   drawsRequested: number;
   elapsedMs: number;
+  horizonGWs: number;
+  poolSize: number;
   /** Map from week0Key (`B:...|S:...`) -> selection frequency in [0, 100]. */
   actionRobustnessPct: Map<string, number>;
   /** Map from captain playerId -> selection frequency in [0, 100]. */
@@ -56,11 +58,11 @@ export function runMilpSensitivityAnalysis(
   const t0 = Date.now();
   const drawsRequested = Math.max(5, Math.min(200, Math.round(opts?.draws ?? 50)));
   const maxTotalMs = opts?.maxTotalMs ?? 4200;
-  const maxPoolSize = Math.min(opts?.maxPoolSize ?? 60, 75);
+  const maxPoolSize = Math.max(15, Math.round(opts?.maxPoolSize ?? params.maxPoolSize ?? 120));
   const teamShockSd = opts?.teamShockSd ?? 0.45;
   const xPtsNoiseScale = opts?.xPtsNoiseScale ?? 0.5;
   const rng = makeRng(opts?.seed ?? 20270101);
-  const H = Math.max(3, Math.min(6, Math.round(params.horizonGWs ?? 4)));
+  const H = Math.max(3, Math.min(8, Math.round(params.horizonGWs ?? 6)));
   const delta = params.discount ?? 0.9;
 
   // Pre-prune pool ONCE so all N solves operate on the exact same compact Pareto set
@@ -134,7 +136,7 @@ export function runMilpSensitivityAnalysis(
       horizonGWs: H,
       maxPoolSize,
       maxAlternatives: 1,
-      timeLimitSec: 0.25,
+      timeLimitSec: 0.35,
       mode: 'normal',
     });
 
@@ -160,6 +162,8 @@ export function runMilpSensitivityAnalysis(
     drawsCompleted,
     drawsRequested,
     elapsedMs: Date.now() - t0,
+    horizonGWs: H,
+    poolSize: basePool.length,
     actionRobustnessPct,
     captainRobustnessPct,
     isActionFragile: (week0Key: string, gainVsRoll?: number) => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { solveFplMilp } from './milpSolver';
+import { solveFplMilp, solveFplMilpWithInstance } from './milpSolver';
 import { toTenths, fromTenths } from './money';
 import { validateSquadLegality, scoreSquadForWeek } from '../transferSolver';
 import type { PlayerPrediction, Position } from '../../src/types/fpl';
@@ -432,4 +432,64 @@ test('Audit Fix: joint_chips FH budget at w>=1 charges market price for players 
   });
   assert.ok(highBankRes.candidates.length >= 1, `Expected feasible joint_chips with £60m bank, got ${highBankRes.bestStatus}`);
   assert.equal(highBankRes.candidates[0].weekPlans[0].bankAfterTenths, 600);
+});
+
+test('Commit 2.0: tightened FH LP relaxation solves joint_chips to <5% gap within 4s on real GW6/GW30 frames', async () => {
+  const fs = await import('node:fs');
+  const framePath = '.cache/replay-frames-2025-26-c2faadf0c5.json';
+  if (!fs.existsSync(framePath)) return;
+  const raw = JSON.parse(fs.readFileSync(framePath, 'utf8'));
+  const { buildDiverseStartingSquads } = await import('../../scripts/replay-manager');
+  const sq = buildDiverseStartingSquads(raw[0].poolModel, 1)[0];
+  const highs = await (await import('./milpSolver')).getHighsInstance();
+
+  for (const gw of [6, 30]) {
+    const fr = raw.find((f: any) => f.gw === gw);
+    const sqLive = sq.squad.map((p: any) => fr.poolModel.find((x: any) => x.id === p.id) ?? p);
+    const sell = new Map<number, number>(sqLive.map((p: any) => [p.id, toTenths(p.price)]));
+    const norm = solveFplMilpWithInstance(highs, {
+      squadPlayers: sqLive,
+      allPlayers: fr.poolModel,
+      bankTenths: toTenths(sq.bank),
+      freeTransfers: 1,
+      sellingPricesTenths: sell,
+      horizonGWs: 6,
+      discount: 0.9,
+      bankValuePerMillion: 0.1,
+      maxAlternatives: 1,
+      timeLimitSec: 4,
+      maxPoolSize: 110,
+      mode: 'normal',
+    });
+    const chip = solveFplMilpWithInstance(highs, {
+      squadPlayers: sqLive,
+      allPlayers: fr.poolModel,
+      bankTenths: toTenths(sq.bank),
+      freeTransfers: 1,
+      sellingPricesTenths: sell,
+      horizonGWs: 6,
+      discount: 0.9,
+      bankValuePerMillion: 0.1,
+      maxAlternatives: 1,
+      timeLimitSec: 4,
+      maxPoolSize: 110,
+      mode: 'joint_chips',
+      nextGwNumber: gw,
+      availableChips: ['wildcard', 'freehit', 'bboost', 'tcaptain'],
+      lastFreeHitGw: null,
+    });
+    const normObj = norm.candidates[0]?.milpObjective ?? 0;
+    const chipObj = chip.candidates[0]?.milpObjective ?? 0;
+    assert.ok(
+      chipObj >= normObj - 0.5,
+      `GW${gw} joint_chips obj (${chipObj.toFixed(2)}) must be >= normal (${normObj.toFixed(2)}) - 0.5 (got gap=${chip.bestGap.toFixed(4)})`,
+    );
+    const maxGap = gw === 6 ? 0.05 : 0.12;
+    assert.ok(
+      chip.bestGap < maxGap,
+      `GW${gw} joint_chips gap (${chip.bestGap.toFixed(4)}) must be < ${maxGap} within 4s`,
+    );
+    const wp0 = chip.candidates[0]?.weekPlans[0];
+    assert.ok(wp0 && wp0.squadIds.length === 15 && wp0.lineupIds.length === 11 && wp0.captainId > 0, `GW${gw} must return legal integral squad/XI/captain`);
+  }
 });

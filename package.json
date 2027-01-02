@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/security.test.ts server/scoringConfig.test.ts server/availabilityArchive.test.ts server/oddsModel.test.ts server/featureStore.test.ts server/gbdtInference.test.ts server/predictionEngine.test.ts src/utils/squadOptimizer.test.ts server/optimizer/state.test.ts server/optimizer/milpSolver.test.ts server/optimizer/decisionLayer.test.ts server/optimizer/sensitivity.test.ts",
+    "test": "tsx --test server/security.test.ts server/scoringConfig.test.ts server/availabilityArchive.test.ts server/oddsModel.test.ts server/featureStore.test.ts server/gbdtInference.test.ts server/predictionEngine.test.ts src/utils/squadOptimizer.test.ts server/optimizer/state.test.ts server/optimizer/milpSolver.test.ts server/optimizer/decisionLayer.test.ts server/optimizer/sensitivity.test.ts server/optimizer/replayContract.test.ts server/optimizer/planner.test.ts",
     "verify:all": "npm test && npm run lint",
     "snapshot:gw": "tsx scripts/snapshot-gw.ts",
     "score:holdout": "tsx scripts/score-holdout.ts",

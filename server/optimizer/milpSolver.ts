@@ -309,19 +309,19 @@ export function solveFplMilpWithInstance(highs: Highs, params: MilpParams): Milp
       colCost[si] = disc * benchWeight * xp;
       colLower[si] = 0;
       colUpper[si] = 1;
-      integrality[si] = INT_INT;
+      integrality[si] = INT_CONT; // Implied-integral via s[p,w] = s[p,w-1] + b[p,w] - x[p,w]
 
       const li = lIdx(p, w);
       colCost[li] = disc * (1 - benchWeight) * xp;
       colLower[li] = 0;
       colUpper[li] = 1;
-      integrality[li] = INT_INT;
+      integrality[li] = INT_CONT; // Totally unimodular lineup selection given integral s
 
       const ci = cIdx(p, w);
       colCost[ci] = disc * xp;
       colLower[ci] = 0;
       colUpper[ci] = 1;
-      integrality[ci] = INT_INT;
+      integrality[ci] = INT_CONT; // Totally unimodular captain selection given integral l
 
       const bi = bIdx(p, w);
       // Tiny tie-breaker against pointless churn of identical players
@@ -558,7 +558,8 @@ export function solveFplMilpWithInstance(highs: Highs, params: MilpParams): Milp
       }
 
       const iterStart = Date.now();
-      model.options.set('time_limit', iter === 0 ? Math.min(remainingSec, timeLimitSec * 0.55) : Math.min(remainingSec, 4.0));
+      model.options.set('mip_rel_gap', iter === 0 ? 0.001 : 0.003);
+      model.options.set('time_limit', iter === 0 ? Math.min(remainingSec, timeLimitSec * 0.6) : Math.min(remainingSec, 1.5));
 
       const runRes = model.run();
       const rawGap = Number(model.info.get('mip_gap') ?? NaN);
@@ -637,6 +638,11 @@ export function solveFplMilpWithInstance(highs: Highs, params: MilpParams): Milp
           status,
           solveMs: Date.now() - iterStart,
         });
+      }
+
+      // Stop enumerating clearly dominated alternatives once we have >= 4 options
+      if (iter >= 3 && results.length >= 4 && results[0].milpObjective - obj > 3.0) {
+        break;
       }
 
       // Add no-good cut on week-0 action (buys + sells) so next iteration finds a distinct week-0 move set
@@ -1000,11 +1006,11 @@ function solveJointChipMilp(
     for (let p = 0; p < P; p++) {
       const xp = getPlayerWeekXPts(pool[p], w, H);
 
-      // Permanent squad binary
+      // Permanent squad variable (implied-integral via s = s_prev + b - x)
       colCost[sIdx(p, w)] = 0;
       colLower[sIdx(p, w)] = 0;
       colUpper[sIdx(p, w)] = 1;
-      integrality[sIdx(p, w)] = INT_INT;
+      integrality[sIdx(p, w)] = INT_CONT;
 
       // Buy / sell binaries (tiny tie-breaker against pointless churn of identical players)
       colCost[bIdx(p, w)] = -1e-4;
@@ -1032,16 +1038,16 @@ function solveJointChipMilp(
         colCost[sIdx(p, w)] = disc * benchWeight * xp;
       }
 
-      // Starting XI & Captain binaries
+      // Starting XI & Captain variables (totally unimodular given integral squad)
       colCost[lIdx(p, w)] = disc * (1 - benchWeight) * xp;
       colLower[lIdx(p, w)] = 0;
       colUpper[lIdx(p, w)] = 1;
-      integrality[lIdx(p, w)] = INT_INT;
+      integrality[lIdx(p, w)] = INT_CONT;
 
       colCost[cIdx(p, w)] = disc * xp;
       colLower[cIdx(p, w)] = 0;
       colUpper[cIdx(p, w)] = 1;
-      integrality[cIdx(p, w)] = INT_INT;
+      integrality[cIdx(p, w)] = INT_CONT;
 
       // Bench Boost active continuous [0, 1]
       colCost[baIdx(p, w)] = disc * (1 - benchWeight) * xp;
@@ -1175,11 +1181,19 @@ function solveJointChipMilp(
       }
 
       if (fhEligibleWeek[w]) {
-        // playSquad == s when fh=0; playSquad == sFh when fh=1 (paired with sum playSquad == 15)
+        // Tight Free Hit linking: sFh <= fhCol[w], sFh <= ps, ps <= s + sFh, ps <= sFh + (1 - fhCol[w])
+        csc.addRow(-INF, 0, [
+          [sFhIdx(p, w), 1],
+          [fhCol[w], -1],
+        ]);
+        csc.addRow(-INF, 0, [
+          [sFhIdx(p, w), 1],
+          [psIdx(p, w), -1],
+        ]);
         csc.addRow(-INF, 0, [
           [psIdx(p, w), 1],
           [sIdx(p, w), -1],
-          [fhCol[w], -1],
+          [sFhIdx(p, w), -1],
         ]);
         csc.addRow(-INF, 1, [
           [psIdx(p, w), 1],
@@ -1220,6 +1234,14 @@ function solveJointChipMilp(
     const tcEntries: Array<[number, number]> = [[tcCol[w], -1]];
     for (let p = 0; p < P; p++) tcEntries.push([tcCapIdx(p, w), 1]);
     csc.addRow(0, 0, tcEntries);
+
+    // Tight Bench Boost cardinality cut: sum_p ba[p,w] == 4 * bb[w]
+    // (cuts off fractional bb[w] collecting 4.0 bench-boost units while paying only bb[w] * reserve)
+    if (canUseChipAt('bboost', w)) {
+      const bbEntries: Array<[number, number]> = [[bbCol[w], -4]];
+      for (let p = 0; p < P; p++) bbEntries.push([baIdx(p, w), 1]);
+      csc.addRow(0, 0, bbEntries);
+    }
 
     // Free Hit temporary squad constraints
     if (fhEligibleWeek[w]) {
@@ -1308,10 +1330,14 @@ function solveJointChipMilp(
       [wcCol[w], 15],
     ]);
 
-    // hits[w] <= tr[w] (prevent phantom hits)
+    // hits[w] <= tr[w] (prevent phantom hits) and hits[w] <= 15 * (1 - wc[w]) (tighten fractional WC)
     csc.addRow(-INF, 0, [
       [hitsCol[w], 1],
       [trCol[w], -1],
+    ]);
+    csc.addRow(-INF, 15, [
+      [hitsCol[w], 1],
+      [wcCol[w], 15],
     ]);
 
     // Normal FT carry-over: ft[w+1] <= ft[w] - tr[w] + hits[w] + 1 + 15 * (wc[w] + fh[w])
@@ -1375,7 +1401,8 @@ function solveJointChipMilp(
     (model) => {
       model.options.set('output_flag', false);
       model.options.set('time_limit', Math.min(timeLimitSec, 10));
-      model.options.set('mip_rel_gap', 0.002);
+      model.options.set('mip_rel_gap', 0.005);
+      model.options.set('mip_heuristic_effort', 0.15);
       const runRes = model.run();
       const rawGap = Number(model.info.get('mip_gap') ?? NaN);
       gap = Number.isFinite(rawGap) ? Math.max(0, rawGap) : (runRes.modelStatus === 7 ? 0 : 1);
