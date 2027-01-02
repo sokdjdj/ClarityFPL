@@ -349,6 +349,8 @@ export interface TransferPackage {
   label: string;
   robustnessPct?: number; // True perturbed-MILP selection frequency [0..100]
   isFragile?: boolean;
+  isCloseCall?: boolean;
+  closeCallMargin?: number;
 }
 
 export interface SquadRecommendation {

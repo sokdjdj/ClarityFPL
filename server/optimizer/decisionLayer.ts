@@ -520,6 +520,43 @@ function reScoreCandidate(params: {
   };
 }
 
+export interface RankableCandidate {
+  pkg: TransferPackage;
+  stdDev: number;
+}
+
+/**
+ * Strictly transitive scalar utility + total-order tie-breakers so ranking
+ * never depends on input array ordering (replaces the old ±1.0 tie cycle).
+ */
+export function decisionCandidateSignature(pkg: TransferPackage): string {
+  const b = pkg.buys.map((x) => x.playerId).sort((x, y) => x - y).join(',');
+  const s = pkg.sells.map((x) => x.playerId).sort((x, y) => x - y).join(',');
+  const pw = (pkg.provisionalWeeks ?? [])
+    .map(
+      (w) =>
+        `${w.gw}:B${w.buys.map((x) => x.playerId).sort((x, y) => x - y).join(',')}/S${w.sells.map((x) => x.playerId).sort((x, y) => x - y).join(',')}`,
+    )
+    .join(';');
+  return `${pkg.label}|B:${b}|S:${s}|P:${pw}`;
+}
+
+export function decisionCandidateUtility(ev: RankableCandidate): number {
+  return ev.pkg.gainVsRoll + 0.5 * (ev.pkg.winRate - 0.5) - 0.02 * ev.stdDev;
+}
+
+export function rankDecisionCandidates<T extends RankableCandidate>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const uDiff = decisionCandidateUtility(b) - decisionCandidateUtility(a);
+    if (Math.abs(uDiff) > 1e-9) return uDiff;
+    if (Math.abs(b.pkg.gainVsRoll - a.pkg.gainVsRoll) > 1e-9) return b.pkg.gainVsRoll - a.pkg.gainVsRoll;
+    if (Math.abs(b.pkg.winRate - a.pkg.winRate) > 1e-9) return b.pkg.winRate - a.pkg.winRate;
+    if (Math.abs(b.pkg.bankAfter - a.pkg.bankAfter) > 1e-9) return b.pkg.bankAfter - a.pkg.bankAfter;
+    if (Math.abs(a.stdDev - b.stdDev) > 1e-9) return a.stdDev - b.stdDev;
+    return decisionCandidateSignature(a.pkg).localeCompare(decisionCandidateSignature(b.pkg));
+  });
+}
+
 export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOutput {
   const {
     squadPlayers,
@@ -660,17 +697,18 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
     return true;
   });
 
-  candidatesForTop.sort((a, b) => {
-    // Prefer steadier plan (higher winRate, higher bankAfter flexibility, lower stdDev) when within 1.0 xPt
-    if (Math.abs(a.pkg.gainVsRoll - b.pkg.gainVsRoll) <= 1.0) {
-      if (Math.abs(a.pkg.winRate - b.pkg.winRate) >= 0.03) return b.pkg.winRate - a.pkg.winRate;
-      if (Math.abs(a.pkg.bankAfter - b.pkg.bankAfter) >= 0.1) return b.pkg.bankAfter - a.pkg.bankAfter;
-      if (Math.abs(a.stdDev - b.stdDev) >= 0.1) return a.stdDev - b.stdDev;
-    }
-    return b.pkg.gainVsRoll - a.pkg.gainVsRoll;
-  });
-
-  const recommended = candidatesForTop[0]?.pkg ?? rollEntry.pkg;
+  const rankedForTop = rankDecisionCandidates(candidatesForTop);
+  const recommended = rankedForTop[0]?.pkg ?? rollEntry.pkg;
+  const runnerUp = rankedForTop[1]?.pkg ?? null;
+  if (runnerUp) {
+    const margin = r2(recommended.gainVsRoll - runnerUp.gainVsRoll);
+    recommended.closeCallMargin = margin;
+    recommended.isCloseCall =
+      Math.abs(margin) < 0.75 || recommended.winRate < 0.55 || recommended.isFragile === true;
+  } else {
+    recommended.closeCallMargin = undefined;
+    recommended.isCloseCall = recommended.isFragile === true;
+  }
 
   // Sort final comparison list with recommended first, then Roll / best 1-move / free / hit / remaining
   const deduped: TransferPackage[] = [];

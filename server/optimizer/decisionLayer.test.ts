@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDecisionLayer, isFunderOnlyPackage } from './decisionLayer';
+import { buildDecisionLayer, isFunderOnlyPackage, rankDecisionCandidates } from './decisionLayer';
 import { solveFplMilp, type MilpSolutionCandidate } from './milpSolver';
 import { buildMilpCacheKey } from './worker';
 import { enhanceRecommendationWithMilp } from './index';
@@ -321,4 +321,37 @@ test('Regression: scoreSquadForWeek handles incomplete squads without -Infinity 
   const mini = [mk(1, 'GKP', 1, 5.0, 4.0), mk(2, 'DEF', 2, 5.0, 4.5)];
   const sc = scoreSquadForWeek(mini, 0, 5, null);
   assert.ok(Number.isFinite(sc) && sc > 0, `Expected positive finite score, got ${sc}`);
+});
+
+test('Phase 2 Finding #4: rankDecisionCandidates is strictly transitive across all 6 permutations of A/B/C cycle', () => {
+  // Non-transitive under old ±1.0 tie-break comparator:
+  //   A(5.0, win 0.50) vs B(4.3, win 0.65): within 1.0 -> B beats A
+  //   B(4.3, win 0.65) vs C(3.6, win 0.80): within 1.0 -> C beats B
+  //   C(3.6, win 0.80) vs A(5.0, win 0.50): diff 1.4 > 1.0 -> A beats C!
+  const mkEv = (sig: string, gainVsRoll: number, winRate: number, bankAfter = 0.5, stdDev = 2.0) => ({
+    pkg: {
+      gw: 10, sells: [], buys: [{ playerId: Number(sig.charCodeAt(0)), price: 5.0 }],
+      bankBefore: 0.5, bankAfter, freeUsed: 1, hits: 0, gainVsRollByGw: [gainVsRoll],
+      gainVsRoll, winRate, solverGap: 0, moveRoles: [], horizonGWs: 6,
+      solverStatus: 'optimal' as const, priceRiskWarnings: [], explanation: '', label: sig,
+    },
+    stdDev,
+  });
+  const A = mkEv('A', 5.0, 0.5);
+  const B = mkEv('B', 4.3, 0.65);
+  const C = mkEv('C', 3.6, 0.8);
+  const perms = [
+    [A, B, C], [A, C, B],
+    [B, A, C], [B, C, A],
+    [C, A, B], [C, B, A],
+  ];
+  const winners = new Set<string>();
+  const orders = new Set<string>();
+  for (const p of perms) {
+    const ranked = rankDecisionCandidates(p);
+    winners.add(ranked[0].pkg.label);
+    orders.add(ranked.map((x) => x.pkg.label).join(','));
+  }
+  assert.equal(winners.size, 1, `Winner must be identical across all permutations, got ${[...winners].join(',')}`);
+  assert.equal(orders.size, 1, `Full ranking order must be identical across all permutations, got ${[...orders].join(' | ')}`);
 });
