@@ -351,6 +351,8 @@ export interface TransferPackage {
   isFragile?: boolean;
   isCloseCall?: boolean;
   closeCallMargin?: number;
+  chipPlayed?: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' | null;
+  chipSchedule?: Array<{ gw: number; chip: 'wildcard' | 'freehit' | 'bboost' | 'tcaptain' }>;
 }
 
 export interface SquadRecommendation {

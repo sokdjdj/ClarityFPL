@@ -175,11 +175,15 @@ export function packageToMultiGwPlanOption(
         }`;
 
   const scheduleSummary =
-    pkg.provisionalWeeks && pkg.provisionalWeeks.length > 0
-      ? `Provisional: ${pkg.provisionalWeeks
-          .map((pw) => `GW${pw.gw} (${pw.buys.length} move${pw.buys.length === 1 ? '' : 's'})`)
+    pkg.chipSchedule && pkg.chipSchedule.length > 0
+      ? `Joint schedule: ${pkg.chipSchedule
+          .map((s) => `${s.chip === 'wildcard' ? 'WC' : s.chip === 'freehit' ? 'FH' : s.chip === 'bboost' ? 'BB' : 'TC'} GW${s.gw}`)
           .join(' · ')}`
-      : undefined;
+      : pkg.provisionalWeeks && pkg.provisionalWeeks.length > 0
+        ? `Provisional: ${pkg.provisionalWeeks
+            .map((pw) => `GW${pw.gw} (${pw.buys.length} move${pw.buys.length === 1 ? '' : 's'})`)
+            .join(' · ')}`
+        : undefined;
 
   return {
     rank,
@@ -194,7 +198,8 @@ export function packageToMultiGwPlanOption(
     minutesRiskAvg: 0.1,
     isLegal: true,
     horizonGWs: pkg.horizonGWs,
-    chipRecommended: null,
+    chipRecommended: pkg.chipPlayed ?? null,
+    chipSchedule: pkg.chipSchedule,
     scheduleSummary,
   };
 }
@@ -382,6 +387,50 @@ export async function planGameweekDecision(
       };
     }
 
+    const playerById = new Map<number, PlayerPrediction>();
+    for (const p of opts.allPlayers) playerById.set(p.id, p);
+    for (const p of opts.squadPlayers) playerById.set(p.id, p);
+
+    // Joint multi-chip MILP scheduling across distinct gameweeks up to GW19 (H1) or GW38 (H2)
+    // Runs BEFORE buildDecisionLayer so chips, transfers, and Roll compete in ONE unified ranking (Finding #2 fix).
+    const availChips = opts.availableChips ?? [];
+    const halfEndGw = opts.nextGwNumber <= 19 ? 19 : 38;
+    const jointChipCandidates: MilpSolveResult['candidates'] = [];
+    if (opts.nextGwNumber <= halfEndGw && availChips.length > 0) {
+      const tChip0 = Date.now();
+      try {
+        const jRes = await runMilp({
+          squadPlayers: opts.squadPlayers,
+          allPlayers: opts.allPlayers,
+          bankTenths,
+          freeTransfers: opts.freeTransfers,
+          sellingPricesTenths,
+          horizonGWs: H,
+          discount,
+          bankValuePerMillion,
+          maxAlternatives: 1,
+          timeLimitSec: chipTimeLimitSec,
+          maxPoolSize: chipMaxPoolSize,
+          mode: 'joint_chips',
+          nextGwNumber: opts.nextGwNumber,
+          availableChips: availChips,
+          lastFreeHitGw: opts.lastFreeHitGw ?? null,
+        });
+        const top = jRes.candidates[0];
+        if (top && ((top.chipSchedule?.length ?? 0) > 0 || top.weekPlans.some((wp) => wp.chipPlayed))) {
+          jointChipCandidates.push(top);
+        }
+      } catch (err) {
+        console.error('[planner] joint_chips MILP failed (preserving normal MILP plans):', err);
+      }
+      jointChipMilpMs = Date.now() - tChip0;
+    }
+
+    const unifiedMilpResult: MilpSolveResult = {
+      ...milpResult,
+      candidates: [...milpResult.candidates, ...jointChipCandidates],
+    };
+
     const tDec0 = Date.now();
     const highsForShadow = opts.includeShadowCash
       ? (opts.highsInstance ?? (await getHighsInstance().catch((err) => {
@@ -398,7 +447,7 @@ export async function planGameweekDecision(
       sellingPricesTenths,
       purchasePricesTenths,
       priceSources,
-      milpResult,
+      milpResult: unifiedMilpResult,
       discount,
       bankValuePerMillion,
       hitMargin,
@@ -440,6 +489,7 @@ export async function planGameweekDecision(
           const w0Key = `B:${bKey}|S:${sKey}`;
           pkg.robustnessPct = sens.actionRobustnessPct.get(w0Key) ?? 0;
           pkg.isFragile = sens.isActionFragile(w0Key, pkg.gainVsRoll);
+          if (pkg.isFragile) pkg.isCloseCall = true;
         }
       } catch (err) {
         console.error('[planner] sensitivity analysis failed (non-fatal):', err);
@@ -447,299 +497,86 @@ export async function planGameweekDecision(
       sensitivityMs = Date.now() - tSens0;
     }
 
-    const playerById = new Map<number, PlayerPrediction>();
-    for (const p of opts.allPlayers) playerById.set(p.id, p);
-    for (const p of opts.squadPlayers) playerById.set(p.id, p);
-
     const milpPlans: MultiGwPlanOption[] = decision.packages
       .slice(0, 4)
       .map((pkg, idx) => packageToMultiGwPlanOption(pkg, idx + 1, playerById, discount));
 
-    // Joint multi-chip MILP scheduling across distinct gameweeks up to GW19 (H1) or GW38 (H2)
-    const milpChipPlans: MultiGwPlanOption[] = [];
-    const availChips = opts.availableChips ?? [];
-    const halfEndGw = opts.nextGwNumber <= 19 ? 19 : 38;
-    let week0Chip: FplChipName | null = null;
-    let week0ChipGain: number | null = null;
-    let week0ChipHits = 0;
-    let week0ChipMoves: TransferMove[] = [];
-    let week0ChipSquad: PlayerPrediction[] | null = null;
-    let week0ChipBank: number | null = null;
-    let chipSchedule: Array<{ gw: number; chip: FplChipName }> = [];
+    const milpChipPlans: MultiGwPlanOption[] = decision.packages
+      .filter((pkg) => Boolean(pkg.chipPlayed || (pkg.chipSchedule?.length ?? 0) > 0))
+      .slice(0, 2)
+      .map((pkg, idx) => packageToMultiGwPlanOption(pkg, idx + 1, playerById, discount));
 
-    if (opts.nextGwNumber <= halfEndGw && availChips.length > 0) {
-      const tChip0 = Date.now();
-      try {
-        const jRes = await runMilp({
-          squadPlayers: opts.squadPlayers,
-          allPlayers: opts.allPlayers,
-          bankTenths,
-          freeTransfers: opts.freeTransfers,
-          sellingPricesTenths,
-          horizonGWs: H,
-          discount,
-          bankValuePerMillion,
-          maxAlternatives: 1,
-          timeLimitSec: chipTimeLimitSec,
-          maxPoolSize: chipMaxPoolSize,
-          mode: 'joint_chips',
-          nextGwNumber: opts.nextGwNumber,
-          availableChips: availChips,
-          lastFreeHitGw: opts.lastFreeHitGw ?? null,
-        });
-        const top = jRes.candidates[0];
-        const sched = top?.chipSchedule ?? [];
-        const baseObj = milpResult.candidates[0]?.milpObjective ?? 0;
-        if (top && sched.length > 0 && top.milpObjective > baseObj + 0.05) {
-          const gain = Number((top.milpObjective - baseObj).toFixed(2));
-          chipSchedule = sched;
-          const chipLabelShort = (c: FplChipName) =>
-            c === 'wildcard' ? 'WC' : c === 'freehit' ? 'FH' : c === 'bboost' ? 'BB' : 'TC';
-          const schedText = sched.map((s) => `${chipLabelShort(s.chip)} GW${s.gw}`).join(' · ');
-          const wp0 = top.weekPlans[0];
-          const w0Chip = wp0?.chipPlayed ?? sched[0].chip;
-
-          const chipMoves: TransferMove[] = [];
-          const pairMovesByPos = (
-            outList: PlayerPrediction[],
-            inListSrc: PlayerPrediction[],
-            rationale: string,
-          ) => {
-            const inList = [...inListSrc];
-            for (const outP of outList) {
-              const idx = inList.findIndex((p) => p.position === outP.position);
-              if (idx >= 0) {
-                const inP = inList.splice(idx, 1)[0];
-                const sellP = fromTenths(sellingPricesTenths.get(outP.id) ?? toTenths(outP.price));
-                chipMoves.push({
-                  gw: opts.nextGwNumber,
-                  outPlayer: outP,
-                  inPlayer: inP,
-                  priceDelta: fromTenths(toTenths(inP.price) - toTenths(sellP)),
-                  delta5GwXPts: Number((inP.fiveGwXPts - outP.fiveGwXPts).toFixed(2)),
-                  rationale,
-                });
-              }
-            }
-          };
-
-          if (wp0 && (wp0.chipPlayed === 'wildcard' || wp0.chipPlayed === 'freehit')) {
-            const chipTargetIds =
-              wp0.chipPlayed === 'wildcard' ? wp0.squadIds : (wp0.fhSquadIds ?? []);
-            if (chipTargetIds.length > 0) {
-              const rationale = wp0.chipPlayed === 'freehit' ? 'Free Hit swap' : 'Wildcard swap';
-              const chipIds = new Set(chipTargetIds);
-              const ownedIds = new Set(opts.squadPlayers.map((p) => p.id));
-              const outList = opts.squadPlayers.filter((p) => !chipIds.has(p.id));
-              const inList = chipTargetIds
-                .filter((id) => !ownedIds.has(id))
-                .map((id) => playerById.get(id))
-                .filter((p): p is PlayerPrediction => Boolean(p));
-              pairMovesByPos(outList, inList, rationale);
-            }
-          } else if (wp0 && wp0.buys.length > 0) {
-            const outList = wp0.sells
-              .map((id) => playerById.get(id))
-              .filter((p): p is PlayerPrediction => Boolean(p));
-            const inList = wp0.buys
-              .map((id) => playerById.get(id))
-              .filter((p): p is PlayerPrediction => Boolean(p));
-            pairMovesByPos(
-              outList,
-              inList,
-              wp0.chipPlayed ? `Chip-week transfer (${wp0.chipPlayed})` : 'Chip-plan week-0 transfer',
-            );
-          }
-
-          milpChipPlans.push({
-            rank: 0,
-            label: `Chip Plan (MILP): ${schedText} (+${gain.toFixed(1)} net)`,
-            moves: chipMoves,
-            hitsTaken: top.weekPlans.reduce((s, wp) => s + wp.hits, 0),
-            hitCost: top.weekPlans.reduce(
-              (s, wp) => s + wp.hits * FPL_2026_27_RULES.transferHitCost,
-              0,
-            ),
-            bankRemaining: wp0 ? fromTenths(wp0.bankAfterTenths) : fromTenths(bankTenths),
-            freeTransfersUsed: wp0 ? Math.min(opts.freeTransfers, wp0.transfers) : 0,
-            grossGain5GW: gain,
-            netGain5GW: gain,
-            minutesRiskAvg: 0.1,
-            isLegal: true,
-            horizonGWs: H,
-            chipRecommended: w0Chip,
-            chipSchedule: sched,
-            scheduleSummary: `Joint schedule: ${schedText}`,
-          });
-
-          // Faithful Phase 1 action extraction: execute week-0 chip when wp0.chipPlayed is non-null.
-          // (Phase 2 Finding #1 will test & fix dropped wp0.buys on BB/TC weeks.)
-          if (wp0?.chipPlayed) {
-            if (wp0.chipPlayed === 'wildcard') {
-              const candSq = wp0.squadIds
-                .map((id) => playerById.get(id))
-                .filter((p): p is PlayerPrediction => Boolean(p));
-              const candBank = fromTenths(wp0.bankAfterTenths);
-              if (candSq.length === 15 && validateSquadLegality(candSq, candBank).isLegal) {
-                week0Chip = 'wildcard';
-                week0ChipGain = gain;
-                week0ChipHits = 0;
-                week0ChipMoves = chipMoves;
-                week0ChipSquad = candSq;
-                week0ChipBank = candBank;
-              } else {
-                console.error(
-                  `[planner] joint_chips returned invalid WC squad at GW${opts.nextGwNumber} (len=${candSq.length}, bank=${candBank}); falling back to no-chip action.`,
-                );
-              }
-            } else if (wp0.chipPlayed === 'freehit') {
-              const candSq = (wp0.fhSquadIds ?? [])
-                .map((id) => playerById.get(id))
-                .filter((p): p is PlayerPrediction => Boolean(p));
-              if (candSq.length === 15 && validateSquadLegality(candSq, opts.bank).isLegal) {
-                week0Chip = 'freehit';
-                week0ChipGain = gain;
-                week0ChipHits = 0;
-                week0ChipMoves = chipMoves;
-                week0ChipSquad = candSq;
-                week0ChipBank = opts.bank;
-              } else {
-                console.error(
-                  `[planner] joint_chips returned invalid FH squad at GW${opts.nextGwNumber} (len=${candSq.length}); falling back to no-chip action.`,
-                );
-              }
-            } else {
-              // 'bboost' or 'tcaptain': preserve and legally apply any week-0 transfers (Finding #1 fix)
-              if (wp0.buys.length > 0) {
-                const sellSet = new Set(wp0.sells);
-                const candSq = opts.squadPlayers.filter((p) => !sellSet.has(p.id));
-                let candBankTenths = bankTenths;
-                for (const sId of wp0.sells) {
-                  const sp = playerById.get(sId);
-                  candBankTenths += sellingPricesTenths.get(sId) ?? (sp ? toTenths(sp.price) : 0);
-                }
-                for (const bId of wp0.buys) {
-                  const bp = playerById.get(bId);
-                  if (!bp) continue;
-                  candSq.push(bp);
-                  candBankTenths -= toTenths(bp.price);
-                }
-                const candBank = fromTenths(candBankTenths);
-                if (candBankTenths >= 0 && candSq.length === 15 && validateSquadLegality(candSq, candBank).isLegal) {
-                  week0Chip = wp0.chipPlayed;
-                  week0ChipGain = gain;
-                  week0ChipHits = Math.max(0, wp0.hits);
-                  week0ChipMoves = chipMoves;
-                  week0ChipSquad = candSq;
-                  week0ChipBank = candBank;
-                } else {
-                  console.error(
-                    `[planner] joint_chips ${wp0.chipPlayed} week-0 transfers produced invalid squad at GW${opts.nextGwNumber} (len=${candSq.length}, bankTenths=${candBankTenths}); keeping current squad with chip.`,
-                  );
-                  week0Chip = wp0.chipPlayed;
-                  week0ChipGain = gain;
-                  week0ChipHits = 0;
-                  week0ChipMoves = [];
-                  week0ChipSquad = opts.squadPlayers;
-                  week0ChipBank = opts.bank;
-                }
-              } else {
-                week0Chip = wp0.chipPlayed;
-                week0ChipGain = gain;
-                week0ChipHits = 0;
-                week0ChipMoves = [];
-                week0ChipSquad = opts.squadPlayers;
-                week0ChipBank = opts.bank;
-              }
-            }
-          }
-        }
-      } catch (err) {
-        console.error('[planner] joint_chips MILP failed (preserving normal MILP plans):', err);
-      }
-      jointChipMilpMs = Date.now() - tChip0;
-    }
-
+    // Derive executable week-0 action directly from the single unified winner (bestPkg)
     const bestPkg = decision.recommendedPackage;
-    let action: GameweekAction;
+    const chipSchedule = bestPkg.chipSchedule ?? [];
+    const buildMovesFromPkg = (pkg: TransferPackage, rationaleOverride?: string): TransferMove[] => {
+      const moves: TransferMove[] = [];
+      for (const mr of pkg.moveRoles) {
+        const outP = playerById.get(mr.outPlayerId);
+        const inP = playerById.get(mr.inPlayerId);
+        if (!outP || !inP) continue;
+        const sellP = fromTenths(sellingPricesTenths.get(outP.id) ?? toTenths(outP.price));
+        moves.push({
+          gw: opts.nextGwNumber,
+          outPlayer: outP,
+          inPlayer: inP,
+          priceDelta: fromTenths(toTenths(inP.price) - toTenths(sellP)),
+          delta5GwXPts: mr.xPtsDelta,
+          rationale:
+            rationaleOverride ??
+            (mr.role === 'funder'
+              ? `Funder: frees £${Math.max(0, mr.cashFreed).toFixed(1)}m`
+              : mr.role === 'upgrade'
+                ? `Upgrade: ${mr.xPtsDelta >= 0 ? '+' : ''}${mr.xPtsDelta.toFixed(1)} xPts`
+                : `Even swap`),
+        });
+      }
+      return moves;
+    };
 
-    if (week0Chip && week0ChipSquad) {
-      action = {
-        chip: week0Chip,
-        moves: week0ChipMoves,
-        hits: week0ChipHits,
-        newSquad: week0ChipSquad,
-        newBank: week0ChipBank ?? opts.bank,
-        gainVsRoll: bestPkg.gainVsRoll,
-        chipGain: week0ChipGain,
-        chipSchedule,
-        solverEngine: 'milp',
-        solverGap: bestPkg.solverGap,
-      };
-    } else if (bestPkg.buys.length === 0) {
-      action = {
-        chip: null,
-        moves: [],
-        hits: 0,
-        newSquad: opts.squadPlayers,
-        newBank: opts.bank,
-        gainVsRoll: bestPkg.gainVsRoll,
-        chipGain: null,
-        chipSchedule,
-        solverEngine: 'milp',
-        solverGap: bestPkg.solverGap,
-      };
-    } else {
+    const applyMovesToSquad = (
+      pkg: TransferPackage,
+    ): { squad: PlayerPrediction[]; bank: number; bankTenths: number; legal: boolean } => {
       let curSq = [...opts.squadPlayers];
       let curBankTenths = bankTenths;
-      const sellSet = new Set(bestPkg.sells.map((s) => s.playerId));
+      const sellSet = new Set(pkg.sells.map((s) => s.playerId));
       curSq = curSq.filter((p) => !sellSet.has(p.id));
-      for (const s of bestPkg.sells) {
+      for (const s of pkg.sells) {
         curBankTenths += sellingPricesTenths.get(s.playerId) ?? toTenths(s.sellPrice);
       }
-      for (const b of bestPkg.buys) {
+      for (const b of pkg.buys) {
         const inP = playerById.get(b.playerId);
         if (!inP) continue;
         curSq.push(inP);
         curBankTenths -= toTenths(inP.price);
       }
       const nextBank = fromTenths(curBankTenths);
-      if (curBankTenths >= 0 && curSq.length === 15 && validateSquadLegality(curSq, nextBank).isLegal) {
-        const moves: TransferMove[] = [];
-        for (const mr of bestPkg.moveRoles) {
-          const outP = playerById.get(mr.outPlayerId);
-          const inP = playerById.get(mr.inPlayerId);
-          if (!outP || !inP) continue;
-          const sellP = fromTenths(sellingPricesTenths.get(outP.id) ?? toTenths(outP.price));
-          moves.push({
-            gw: opts.nextGwNumber,
-            outPlayer: outP,
-            inPlayer: inP,
-            priceDelta: fromTenths(toTenths(inP.price) - toTenths(sellP)),
-            delta5GwXPts: mr.xPtsDelta,
-            rationale:
-              mr.role === 'funder'
-                ? `Funder: frees £${Math.max(0, mr.cashFreed).toFixed(1)}m`
-                : mr.role === 'upgrade'
-                  ? `Upgrade: ${mr.xPtsDelta >= 0 ? '+' : ''}${mr.xPtsDelta.toFixed(1)} xPts`
-                  : `Even swap`,
-          });
-        }
+      const legal = curBankTenths >= 0 && curSq.length === 15 && validateSquadLegality(curSq, nextBank).isLegal;
+      return { squad: curSq, bank: nextBank, bankTenths: curBankTenths, legal };
+    };
+
+    let action: GameweekAction;
+    if (bestPkg.chipPlayed === 'freehit') {
+      const fhCand = jointChipCandidates.find((c) => c.weekPlans[0]?.chipPlayed === 'freehit');
+      const fhPlayers = (fhCand?.weekPlans[0]?.fhSquadIds ?? [])
+        .map((id) => playerById.get(id))
+        .filter((p): p is PlayerPrediction => Boolean(p));
+      if (fhPlayers.length === 15 && validateSquadLegality(fhPlayers, opts.bank).isLegal) {
         action = {
-          chip: null,
-          moves,
-          hits: Math.max(0, bestPkg.buys.length - opts.freeTransfers),
-          newSquad: curSq,
-          newBank: nextBank,
+          chip: 'freehit',
+          moves: buildMovesFromPkg(bestPkg, 'Free Hit swap'),
+          hits: 0,
+          newSquad: fhPlayers,
+          newBank: opts.bank,
           gainVsRoll: bestPkg.gainVsRoll,
-          chipGain: null,
+          chipGain: bestPkg.gainVsRoll,
           chipSchedule,
           solverEngine: 'milp',
           solverGap: bestPkg.solverGap,
         };
       } else {
         console.error(
-          `[planner] recommendedPackage produced invalid squad at GW${opts.nextGwNumber} (len=${curSq.length}, bankTenths=${curBankTenths}); holding current squad.`,
+          `[planner] unified recommendedPackage FH squad invalid at GW${opts.nextGwNumber} (len=${fhPlayers.length}); holding current squad.`,
         );
         action = {
           chip: null,
@@ -749,6 +586,86 @@ export async function planGameweekDecision(
           newBank: opts.bank,
           gainVsRoll: bestPkg.gainVsRoll,
           chipGain: null,
+          chipSchedule,
+          solverEngine: 'milp',
+          solverGap: bestPkg.solverGap,
+        };
+      }
+    } else if (bestPkg.chipPlayed === 'wildcard') {
+      const applied = applyMovesToSquad(bestPkg);
+      if (applied.legal) {
+        action = {
+          chip: 'wildcard',
+          moves: buildMovesFromPkg(bestPkg, 'Wildcard swap'),
+          hits: 0,
+          newSquad: applied.squad,
+          newBank: applied.bank,
+          gainVsRoll: bestPkg.gainVsRoll,
+          chipGain: bestPkg.gainVsRoll,
+          chipSchedule,
+          solverEngine: 'milp',
+          solverGap: bestPkg.solverGap,
+        };
+      } else {
+        console.error(
+          `[planner] unified recommendedPackage WC squad invalid at GW${opts.nextGwNumber} (len=${applied.squad.length}, bankTenths=${applied.bankTenths}); holding current squad.`,
+        );
+        action = {
+          chip: null,
+          moves: [],
+          hits: 0,
+          newSquad: opts.squadPlayers,
+          newBank: opts.bank,
+          gainVsRoll: bestPkg.gainVsRoll,
+          chipGain: null,
+          chipSchedule,
+          solverEngine: 'milp',
+          solverGap: bestPkg.solverGap,
+        };
+      }
+    } else if (bestPkg.buys.length === 0) {
+      action = {
+        chip: bestPkg.chipPlayed ?? null,
+        moves: [],
+        hits: 0,
+        newSquad: opts.squadPlayers,
+        newBank: opts.bank,
+        gainVsRoll: bestPkg.gainVsRoll,
+        chipGain: bestPkg.chipPlayed ? bestPkg.gainVsRoll : null,
+        chipSchedule,
+        solverEngine: 'milp',
+        solverGap: bestPkg.solverGap,
+      };
+    } else {
+      const applied = applyMovesToSquad(bestPkg);
+      if (applied.legal) {
+        action = {
+          chip: bestPkg.chipPlayed ?? null,
+          moves: buildMovesFromPkg(
+            bestPkg,
+            bestPkg.chipPlayed ? `Chip-week transfer (${bestPkg.chipPlayed})` : undefined,
+          ),
+          hits: Math.max(0, bestPkg.hits),
+          newSquad: applied.squad,
+          newBank: applied.bank,
+          gainVsRoll: bestPkg.gainVsRoll,
+          chipGain: bestPkg.chipPlayed ? bestPkg.gainVsRoll : null,
+          chipSchedule,
+          solverEngine: 'milp',
+          solverGap: bestPkg.solverGap,
+        };
+      } else {
+        console.error(
+          `[planner] recommendedPackage produced invalid squad at GW${opts.nextGwNumber} (len=${applied.squad.length}, bankTenths=${applied.bankTenths}); holding current squad.`,
+        );
+        action = {
+          chip: bestPkg.chipPlayed ?? null,
+          moves: [],
+          hits: 0,
+          newSquad: opts.squadPlayers,
+          newBank: opts.bank,
+          gainVsRoll: bestPkg.gainVsRoll,
+          chipGain: bestPkg.chipPlayed ? bestPkg.gainVsRoll : null,
           chipSchedule,
           solverEngine: 'milp',
           solverGap: bestPkg.solverGap,

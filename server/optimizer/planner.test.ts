@@ -338,6 +338,52 @@ test('Phase 2 Finding #1: tcaptain/bboost chip plans preserve and apply week-0 t
   );
 });
 
+test('Phase 2 Finding #2: transferPackages[0] and action share one unified ranked decision across chips and transfers', async () => {
+  const { squad, allPlayers } = buildCompactMilpPool();
+  const boostedAll = allPlayers.map((p) =>
+    p.id === 28
+      ? mkPlayer(28, 'MID', 3, 12.0, [14.0, 5.0, 5.0, 5.0, 5.0, 5.0])
+      : p,
+  );
+  const highs = await getHighsInstance();
+  const res = await planGameweekDecision({
+    squadPlayers: squad,
+    allPlayers: boostedAll,
+    bank: 3.0,
+    freeTransfers: 1,
+    nextGwNumber: 19,
+    availableChips: ['tcaptain'],
+    useWorker: false,
+    highsInstance: highs,
+    includeSensitivity: false,
+    seed: 19,
+  });
+  const topPkg = res.decision?.recommendedPackage;
+  assert.ok(topPkg, 'Expected recommendedPackage');
+  assert.equal(
+    (topPkg as any).chipPlayed,
+    'tcaptain',
+    'Expiring GW19 TC beats no-chip plan and MUST appear directly on transferPackages[0]',
+  );
+  assert.equal(res.action.chip, (topPkg as any).chipPlayed);
+
+  const rec = await enhanceRecommendationWithMilp(emptyBaseRec(), {
+    squadPlayers: squad,
+    allPlayers: boostedAll,
+    bank: 3.0,
+    freeTransfers: 1,
+    nextGwNumber: 19,
+    availableChips: ['tcaptain'],
+    useWorker: false,
+    includeSensitivity: false,
+    dataTimestamp: 'finding2-unified',
+    seed: 19,
+  });
+  assert.equal((rec.transferPackages?.[0] as any)?.chipPlayed, 'tcaptain');
+  assert.equal(rec.recommendRoll, false);
+  assert.equal(rec.netGain5GW, rec.transferPackages?.[0]?.gainVsRoll);
+});
+
 test('Phase 1: buildDiverseStartingSquads creates 12 legal, deterministic, pairwise-distinct squads', () => {
   const { allPlayers } = buildSyntheticPool();
   // Add a few extra players across positions so 12 distinct <=£100m squads are achievable

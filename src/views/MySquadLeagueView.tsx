@@ -1214,7 +1214,7 @@ export function MySquadLeagueView({
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span
                             className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${
                               isTop ? 'bg-[#37003C] text-[#00FF87]' : 'bg-slate-200 text-slate-700'
@@ -1222,6 +1222,16 @@ export function MySquadLeagueView({
                           >
                             {isTop ? 'Recommended' : `Option ${idx + 1}`}
                           </span>
+                          {pkg.chipPlayed && (
+                            <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800">
+                              {pkg.chipPlayed === 'wildcard' ? 'WC' : pkg.chipPlayed === 'freehit' ? 'FH' : pkg.chipPlayed === 'bboost' ? 'BB' : 'TC'}
+                            </span>
+                          )}
+                          {pkg.isCloseCall && (
+                            <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                              Close call
+                            </span>
+                          )}
                           <span className="font-mono text-[10px] text-slate-500">{gapTag}</span>
                         </div>
                         <span
@@ -1276,6 +1286,7 @@ export function MySquadLeagueView({
 
                       <div className="font-mono text-[10px] text-slate-500 tabular-nums">
                         FT: {pkg.freeUsed} · Hits: {pkg.hits > 0 ? `-${pkg.hits * 4}` : '0'} · Bank: £{pkg.bankBefore.toFixed(1)}m → £{pkg.bankAfter.toFixed(1)}m · Win: {Math.round(pkg.winRate * 100)}%
+                        {pkg.robustnessPct !== undefined ? ` · Robust: ${Math.round(pkg.robustnessPct)}%` : ''}
                       </div>
 
                       <p className="text-[11px] text-slate-600 leading-snug">{pkg.explanation}</p>

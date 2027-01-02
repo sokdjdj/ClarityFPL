@@ -113,8 +113,8 @@ export async function enhanceRecommendationWithMilp(
   const mergedPlans = [...result.milpPlans, ...result.milpChipPlans, ...baseChipPlans].slice(0, 5);
 
   const bestPkg = result.decision.recommendedPackage;
-  // gainVsRoll already accounts for terminal FT option value, so recommendRoll stays consistent with bestPkg
-  const recommendRoll = bestPkg.buys.length === 0;
+  // gainVsRoll already accounts for terminal FT option value & chip reserve, so recommendRoll stays consistent with bestPkg
+  const recommendRoll = bestPkg.buys.length === 0 && !bestPkg.chipPlayed;
 
   const transferSuggestions: TransferSuggestion[] =
     baseRec.transferSuggestions.length > 0
