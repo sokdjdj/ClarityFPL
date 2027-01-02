@@ -433,3 +433,48 @@ Availability lookup hit rate: **`100.0%`** on both seasons (`25/26`: `14,077/14,
 5. **Portable Rebuild Scripts & `README.md` (`ml/fetch_fplcache.py`, `ml/train_models.py`, `README.md`):** Removed hardcoded Mac `GH_BIN` path (now auto-detects `shutil.which("gh")` with Python stdlib HTTPS fallback), added `--dataset-tag` (no `=` required; `--dataset-suffix` kept compatible), and added a complete root `README.md`.
 6. **Honest DGW Metric Wording (`scripts/eval-harness.ts`, `docs/PHASE_0_TO_5_EXECUTION_REPORT.md`):** Clearly labeled `h1..h6` as per-fixture rows (DGW scored separately), corrected `PHASE_0_TO_5_EXECUTION_REPORT.md`, and added `h1_gw_sum` (summed per player-GW).
 - **Verification:** `npm ci` exits `0` (1s, zero peer conflicts); `npm test` **`118/118` passing** (`+3` new security tests); `npm run lint` exits `0`; `npm run build` succeeds (`dist/` 502ms + `server.js` 10ms; `dist/assets/aistudio` absent); `npm start` smoke test returns `HEALTH={"ok":true}` and `AI_UNAUTH_STATUS=401`; `eval-harness.ts` loud failure confirmed (`EXIT_CODE=1`).
+
+---
+
+## ClarityFPL Transfer Planner — Phase 0 to Phase 3 Upgrade Report
+
+> **Standing Caveat (`dev-season only`):** `2024/25` and `2025/26` are development seasons; `2026/27` GW20+ is untouched holdout and was never tuned on. Points and minutes models were held fixed (`v6-h6` frames, `100.0%` pre-deadline availability hit rate: `14,258/14,258` in `2024/25`, `14,077/14,077` in `2025/26`). All gate comparisons use **paired GW-clustered 95% bootstrap CIs** (`scripts/planner-gate.ts`, 10,000 draws, 12 pairwise-distinct starting squads).
+
+### Commit & Keep / Revert Summary
+
+| Phase / Item | Commit | Evidence / Measured Result (dev-season only) | Solve Time (Awake) | Verdict |
+| :--- | :--- | :--- | :--- | :---: |
+| **Phase 0** (Runnable, loud-fail, per-season frame cache hash) | `d03d45a` | Fixed 5 audit bugs (`cacheDir` propagation, isolated `computeSeasonModelHash`, strict `--season` & flag checks, `2526`→`2425` CSV check, `--v6-compare` precondition). `MISSING_CACHE_EXIT=1`, `BAD_SEASON_EXIT=1`, cached reload `0.19s` | — | **KEEP** |
+| **Phase 1** (Canonical `planGameweekDecision` + 12-squad baseline) | `8679d21` | Live (`enhanceRecommendationWithMilp`) & replay share one function; frames upgraded to horizon 6 (`replay-frames-v6-h6`). Baseline: `24/25 no_chips 2145.33`, `24/25 with_chips 2178.67`, `25/26 no_chips 2056.25`, `25/26 with_chips 2061.42`; **16 fallbacks**; `45–46/96` chips expired unused | Core p50 `15,848ms` (no-chips `10.1s`, with-chips `16.2s`); live+sens p95 `20,592ms` | **KEEP (baseline)** |
+| **Stage 0** (GW-clustered bootstrap gate) | `065cd03` | Added `scripts/planner-gate.ts` with deterministic 10k-draw GW-clustered 95% bootstrap CI & awake-latency filter | — | **KEEP** |
+| **Phase 2.0** (Tighten FH/BB/WC LP relaxation & speed) | `550f539` | Added `sFh <= fh`, `sFh <= ps`, `ps <= s + sFh`, `sum(ba) == 4*bb` (root cause of 13.8% BB gap), `hits <= 15(1 - wc)`, relaxed implied-integral `s/l/c` to `INT_CONT`. Real frames: **GW6** `86.07` (`221.87%`) → **`254.50` (`0.59%`)**; **GW18** `270.34` (`7.16%`) → **`271.79` (`0.32%`)**; **GW30** `101.52` (`206.35%`) → **`264.14` (`9.08%`)**. Unit `WC/BB/TC`: `620ms → 75.8ms` (**8.2× faster**) | See Phase 2 gate | **KEEP** |
+| **Phase 2.1 / Finding #4** (Transitive ranking + coin-flip flag) | `73c018e` | Replaced non-transitive `±1.0` tie comparator with transitive scalar utility `gainVsRoll + 0.5*(winRate - 0.5) - 0.02*stdDev` + total-order tie-breakers + `isCloseCall`/`closeCallMargin`. Verified identical winner & order across all 6 permutations of A/B/C cycle | — | **KEEP (bug fix)** |
+| **Phase 2.2 / Finding #1** (Preserve week-0 moves on all chip plans) | `bbd13ec` | Extracted & legally applied `wp0.sells`/`wp0.buys` on `bboost`/`tcaptain`/future-chip weeks too (previously dropped) | — | **KEEP (bug fix)** |
+| **Phase 2.3 / Finding #3** (Identical pool & time limit) | `39338c7` | Unified normal & joint-chip MILP to identical `maxPoolSize: 120`, `timeLimitSec: 5` (was `150/10s` vs `110/6s`) and canonical `fplService.ts` calls | ~2× faster no-chips, ~1.6× faster with-chips | **KEEP (bug fix)** |
+| **Phase 2.4 / Finding #2** (Single unified ranked decision) | `b82e5bd` | Joint-chip candidates now enter `buildDecisionLayer` with exact `scoreSquadForWeek` & chip role weights (`TC=3×, BB=1×`); `transferPackages[0]` IS the headline decision across Roll, transfers, and chips + UI chip/close-call/robustness badges | — | **KEEP (bug fix)** |
+| **Phase 2.5 / Finding #5** (Sensitivity horizon/pool parity) | `826c7cf` | Removed `Math.min(4, H)` & `60/75` clamps in `sensitivity.ts` and `planner.ts`; exposes `horizonGWs` & `poolSize` on `MilpSensitivityResult` | Live+sens p95 **`14,609ms`** (`-6.0s` vs Phase 1!) | **KEEP (bug fix)** |
+| **Phase 2.6 / Finding #6** (Log solver errors & fallback notice) | `1d90833` | Zero silent `catch` blocks; explicit `fallbackReason` / `solverFallbackReason` + amber UI banner; manifest JSON fails loudly on corruption. Side catch: logged dev-mode `worker.ts` `ERR_UNKNOWN_FILE_EXTENSION` fallback | — | **KEEP (bug fix)** |
+| **Phase 3 Exp 3.3** (Bench/VC approximation error diagnostic) | `a543df8` | Across 40 sampled states (`20` per season): `iter=0` misses exact best in top-10 **`5/40` (`12.5%`, mean regret `0.10`, p95 `0.72` xPts)**; top-10 misses better exact 1-FT Pareto move **`0/40` (`0.0%`, regret `0.00` xPts)** | — | **DIAGNOSTIC KEPT (no solver change needed)** |
+| **Phase 3 Exp 3.1** (Dynamic lowered `playGw` DGW/BGW chip reserves) | *(reverted)* | Lowering reserves (`TC=5.5, BB=9.5, FH=8.0, WC=11.0`) discounted by `δ^w` made all 4 chips marginal in SGWs: **GW6** `obj 241.93` (`-9.16` vs normal, gap `7.93%`); **GW30** `obj 200.13` (`-44.81` vs normal, gap `42.79%`) | Regressed | **REVERT** |
+| **Phase 3 Exp 3.2** (Constants sweep; select `24/25`, validate `25/26`) | `d94fda8` *(ftTable fix + flags only)* | `24/25 no_chips` vs `2154.83`: `ft_low 2138.17 (-16.66)`, `ft_high 2157.17 (+2.34)`, `hit=3.0 2142.00 (-12.83)`, `δ=0.85 2166.58 (+11.75)`. Validated `δ=0.85` on untouched `25/26`: **`2066.58 (-8.75, [-45.17, 23.83])`**, pooled `+1.50 [-22.04, 23.92]`. Kept defaults (`δ=0.90, hit=2.0, FT=[2.0,1.5,1.0,0.55,0.25]`) | p95 `5,156ms` vs `5,191ms` | **REVERT constants (defaults gate-tested)** |
+| **Phase 3 Exp 3.4** (`minutes_scenarios` 200-draw CRN ranking) | *(reverted)* | `no_chips` vs Phase 2: `24/25 +9.00 [-16.83, 35.50]`, **`25/26 -41.50 [-82.08, -4.58]`** (CI strictly `< 0`), pooled `-16.25 [-41.25, 7.67]`, hits rose `3.58 → 5.42` in `25/26` | p95 regressed `5,191 → 5,286ms` | **REVERT** |
+| **Phase 3.5** (Fixed-squad holdout plans in immutable snapshots) | `020bbdd` | `generateFixedSquadHoldoutPlans()` saves 3 fixed diverse squads' canonical pre-deadline plans inside every `gw{N}-predictions-predeadline-*.json` snapshot | — | **KEEP** |
+
+### Phase 2 vs. Phase 1 Full 12-Squad Correctness Gate (`scripts/planner-gate.ts`)
+
+| Season | Mode | Squads | Phase 1 Mean | Phase 2 Mean | Δ [95% GW-CI] | Chips (P1→P2) | Fallbacks (P1→P2) | Awake p50 (P1→P2) | Awake p95 (P1→P2) |
+| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- | :--- |
+| `2024/25` | `no_chips` | 12 | `2145.33` | **`2154.83`** | `+9.50 [-23.00, 42.83]` | `0→0` | `6→0` | `10,087→5,073ms` | `10,312→5,147ms` |
+| `2024/25` | `with_chips` | 12 | `2178.67` | `2167.33` | `-11.33 [-42.33, 20.83]` | `51→43` | `3→0` | `16,148→10,210ms` | `16,465→11,089ms` |
+| `2025/26` | `no_chips` | 12 | `2056.25` | **`2075.33`** | `+19.08 [-15.25, 52.67]` | `0→0` | `1→0` | `10,063→5,066ms` | `10,191→5,269ms` |
+| `2025/26` | `with_chips` | 12 | `2061.42` | **`2071.17`** | `+9.75 [-26.83, 48.33]` | `50→48` | `6→0` | `16,145→10,160ms` | `16,443→10,453ms` |
+
+- **Pooled mean delta:** **`+6.75 pts [-10.83, 24.11]`** | **Fallbacks:** **`16 → 0`** | **Pooled awake p95:** **`16,334ms → 10,514ms`** | **Verdict: `PASS (KEEP)`**.
+- **Live-with-sensitivity end-to-end sample (`n=12`):** Phase 1 `p50=14,487ms / p95=20,592ms` → Phase 2 **`p50=9,563ms / p95=14,609ms`**.
+
+### Unverified / Known Open Items
+- `2026/27` GW20+ holdout remains completely untouched (zero tuning performed on it).
+- Chip reserve benchmarks (`TC=8.5, BB=14.5, FH=14.0, WC=18.0` evaluated at `horizonEndGw`) remain structural heuristics — Phase 2 `with_chips` still utilized only `43–48/96` chip instances (`25/26` `with_chips 2071.17` vs `no_chips 2075.33`). Future work should test higher/calibrated `playGw` reserves **without** lowering SGW thresholds that trigger branch-and-bound symmetry explosion.
+- Dev-mode `tsx` worker threads throw `ERR_UNKNOWN_FILE_EXTENSION` for `.ts` workers and safely log + fall back to in-process WASM solving (production `node server.js` is bundled ESM).
+- Live HTTP endpoints against the real FPL API were not exercised inside the offline sandbox.
+- `scripts/replay-manager.ts --baseline` slice checkpoint reuse checks schema validity only; pass `--no-cache` or a new `--slice-dir` after changing planner logic.
