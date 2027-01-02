@@ -381,6 +381,7 @@ function reScoreCandidate(params: {
   H: number;
   delta: number;
   beta: number;
+  ftTable?: number[];
 }): {
   pkg: TransferPackage;
   squadByWeek: PlayerPrediction[][];
@@ -406,6 +407,7 @@ function reScoreCandidate(params: {
     H,
     delta,
     beta,
+    ftTable,
   } = params;
   const rules = FPL_2026_27_RULES;
   const halfEndGw = nextGwNumber <= 19 ? 19 : 38;
@@ -545,7 +547,7 @@ function reScoreCandidate(params: {
   for (let w = 0; w < H; w++) rollFtEnd = Math.min(rules.maxBankedFreeTransfers, rollFtEnd + 1);
   const sumFtTable = (f: number) => {
     let s = 0;
-    for (let k = 0; k < f; k++) s += computeFtOptionValue(k);
+    for (let k = 0; k < f; k++) s += ftTable ? (ftTable[k] ?? 0) : computeFtOptionValue(k);
     return s;
   };
   const ftTerminalBonus = r2(Math.pow(delta, H) * (sumFtTable(curFt) - sumFtTable(rollFtEnd)));
@@ -720,6 +722,7 @@ export function buildDecisionLayer(params: DecisionLayerParams): DecisionLayerOu
       H,
       delta: discount,
       beta: bankValuePerMillion,
+      ftTable: params.ftTable,
     }),
   );
 

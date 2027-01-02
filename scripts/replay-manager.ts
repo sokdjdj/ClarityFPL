@@ -1364,7 +1364,7 @@ async function runReplay(
   customInitSquad?: PlayerPrediction[],
   customInitBank?: number,
   milpOpts?: { highs: Highs; discount: number; beta: number; hitMargin: number; maxAlternatives?: number; maxPoolSize?: number; timeLimitSec?: number },
-  canonicalOpts?: { highs: Highs; seedBase?: number },
+  canonicalOpts?: { highs: Highs; seedBase?: number; discount?: number; hitMargin?: number; ftTable?: number[] },
 ): Promise<ReplaySummary> {
   const firstPool = useModel === 'model' ? frames[0].poolModel : frames[0].poolRidge;
   const init = customInitSquad
@@ -1424,6 +1424,9 @@ async function runReplay(
           useWorker: false,
           highsInstance: canonicalOpts.highs,
           includeSensitivity: false,
+          discount: canonicalOpts.discount,
+          hitMargin: canonicalOpts.hitMargin,
+          ftTable: canonicalOpts.ftTable,
           seed: (canonicalOpts.seedBase ?? 1000) + fr.gw * 17,
         });
         usedFallback = planRes.action.solverEngine === 'heuristic_fallback';
@@ -1743,6 +1746,14 @@ async function main() {
   const milpDiscount = numArg('--discount', 0.9);
   const milpBeta = numArg('--beta', 0.1);
   const milpHitMargin = numArg('--hit-margin', 2.0);
+  const ftTableArg = requireFlagValue('--ft-table');
+  const parsedFtTable = ftTableArg
+    ? ftTableArg.split(',').map((v) => {
+        const n = Number(v.trim());
+        if (!Number.isFinite(n) || n < 0) throw new Error(`Invalid --ft-table entry "${v}"`);
+        return n;
+      })
+    : undefined;
   const milpMaxAlts = Math.max(1, Math.round(numArg('--alts', 4)));
   const milpMaxPool = Math.max(40, Math.round(numArg('--pool', 90)));
   const milpTimeLimit = Math.max(0.5, numArg('--time-limit', 3.0));
@@ -1800,7 +1811,13 @@ async function main() {
       chosen.squad,
       chosen.bank,
       undefined,
-      { highs: highsSlice, seedBase: 5000 + squadIdx * 1000 + (withChips ? 500 : 0) },
+      {
+        highs: highsSlice,
+        seedBase: 5000 + squadIdx * 1000 + (withChips ? 500 : 0),
+        discount: milpDiscount,
+        hitMargin: milpHitMargin,
+        ftTable: parsedFtTable,
+      },
     );
     fs.writeFileSync(
       outPath,
@@ -1931,11 +1948,16 @@ async function main() {
       new Promise<void>((resolve, reject) => {
         const tSlice0 = Date.now();
         const spec = `${task.season}|${task.chipMode}|${task.squadIdx}|${squadCount}|${task.outPath}`;
-        const child = spawn(
-          tsxBin,
-          [scriptPath, '--cache-dir', cacheDir, '--season', task.season, '--worker-slice', spec],
-          { stdio: ['ignore', 'pipe', 'pipe'] },
-        );
+        const childArgs = [
+          scriptPath,
+          '--cache-dir', cacheDir,
+          '--season', task.season,
+          '--worker-slice', spec,
+          '--discount', String(milpDiscount),
+          '--hit-margin', String(milpHitMargin),
+        ];
+        if (ftTableArg) childArgs.push('--ft-table', ftTableArg);
+        const child = spawn(tsxBin, childArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         let stderr = '';
         child.stderr.on('data', (chunk) => {
           stderr += String(chunk);

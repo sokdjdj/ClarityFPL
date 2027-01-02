@@ -61,6 +61,7 @@ export interface PlanGameweekInput {
   discount?: number;
   bankValuePerMillion?: number;
   hitMargin?: number;
+  ftTable?: number[];
   maxAlternatives?: number;
   maxPoolSize?: number;
   timeLimitSec?: number;
@@ -364,6 +365,7 @@ export async function planGameweekDecision(
       horizonGWs: H,
       discount,
       bankValuePerMillion,
+      ftMarginals: opts.ftTable,
       maxAlternatives,
       timeLimitSec,
       maxPoolSize,
@@ -413,6 +415,7 @@ export async function planGameweekDecision(
           horizonGWs: H,
           discount,
           bankValuePerMillion,
+          ftMarginals: opts.ftTable,
           maxAlternatives: 1,
           timeLimitSec: chipTimeLimitSec,
           maxPoolSize: chipMaxPoolSize,
@@ -456,6 +459,7 @@ export async function planGameweekDecision(
       discount,
       bankValuePerMillion,
       hitMargin,
+      ftTable: opts.ftTable,
       monteCarloDraws: opts.monteCarloDraws ?? D.monteCarloDraws,
       seed: opts.seed,
       highsForShadow,
