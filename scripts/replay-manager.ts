@@ -23,6 +23,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { pathToFileURL } from 'node:url';
 import { buildMultiSeasonBundleFromTexts, getSeason202526WalkForwardDataset } from '../server/historyArchive';
 import {
   buildTeamMatchXGIndex,
@@ -82,14 +83,116 @@ import { buildDecisionLayer } from '../server/optimizer/decisionLayer';
 import { fromTenths, toTenths } from '../server/optimizer/money';
 import type { Highs } from 'highs';
 
-const CACHE = path.resolve(process.cwd(), '.cache');
+const DEFAULT_CACHE = path.resolve(process.cwd(), '.cache');
 const POS: Position[] = ['GKP', 'DEF', 'MID', 'FWD'];
 const r1 = (v: number) => Math.round(v * 10) / 10;
 const r2 = (v: number) => Math.round(v * 100) / 100;
 const mean = (a: number[]) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
 
-function readCache(f: string): string | null {
-  const p = path.join(CACHE, f);
+/**
+ * Parses an optional `--season` CLI filter strictly, throwing loudly on any unrecognized value.
+ */
+export function resolveRequestedReplaySeasons(
+  seasonFilter: string | null,
+): Array<'2425' | '2526'> {
+  if (seasonFilter === null) return ['2425', '2526'];
+  const norm = seasonFilter.trim().toLowerCase();
+  const out: Array<'2425' | '2526'> = [];
+  if (norm === '2024/25' || norm === '2024-25' || norm === '2425') out.push('2425');
+  if (norm === '2025/26' || norm === '2025-26' || norm === '2526') out.push('2526');
+  if (out.length === 0) {
+    throw new Error(
+      `Unrecognized --season value "${seasonFilter}". Expected one of: 2024/25, 2024-25, 2425, 2025/26, 2025-26, 2526.`,
+    );
+  }
+  return out;
+}
+
+/**
+ * Verifies every required replay dataset, availability archive, and out-of-season
+ * GBDT eval model exists before running replay (never silently skips or degrades).
+ */
+export function assertRequiredReplayFiles(
+  cacheDir: string,
+  seasonsToLoad: Array<'2425' | '2526'> = ['2425', '2526'],
+  opts?: { includeV5Base?: boolean },
+): void {
+  const required = new Set<string>([
+    'vaastav-2324-gw.csv',
+    'vaastav-2324-players.csv',
+    'vaastav-2324-fixtures.csv',
+    'vaastav-2324-teams.csv',
+  ]);
+  // 2025/26 priors and team strengths require the full 2024/25 CSV set as well.
+  if (seasonsToLoad.includes('2526')) {
+    required.add('vaastav-2425-gw.csv');
+    required.add('vaastav-2425-players.csv');
+    required.add('vaastav-2425-fixtures.csv');
+    required.add('vaastav-2425-teams.csv');
+  }
+  for (const slug of seasonsToLoad) {
+    required.add(`vaastav-${slug}-gw.csv`);
+    required.add(`vaastav-${slug}-players.csv`);
+    required.add(`vaastav-${slug}-fixtures.csv`);
+    required.add(`vaastav-${slug}-teams.csv`);
+    required.add(`fplcache-avail-${slug}.json`);
+    required.add(`ml-minutes-eval${slug}.json`);
+    required.add(`ml-horizon-eval${slug}.json`);
+    required.add(`ml-residuals-eval${slug}.json`);
+    if (opts?.includeV5Base) {
+      required.add(`ml-minutes-v5base-eval${slug}.json`);
+    }
+  }
+  const missing: string[] = [];
+  for (const file of required) {
+    if (!fs.existsSync(path.join(cacheDir, file))) missing.push(file);
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required replay files in ${cacheDir}: ${missing.join(', ')}. ` +
+        `Rebuild with: .venv/bin/python ml/fetch_fplcache.py && npx tsx scripts/export-ml-dataset.ts --out-suffix -v6 && ` +
+        `npx tsx scripts/export-horizon-minutes.ts && .venv/bin/python ml/train_models.py --feature-set setA --dataset-tag v6 --out-tag setA --minutes-only && ` +
+        `.venv/bin/python ml/train_horizon_minutes.py --alpha 0.75 --buckets h56`,
+    );
+  }
+}
+
+/**
+ * Computes a deterministic cache hash isolated to a single season so single-season
+ * (`--season 2025/26`) and two-season runs share identical frame cache keys.
+ */
+export function computeSeasonModelHash(
+  cacheDir: string,
+  slug: '2425' | '2526',
+  versionTag = 'replay-frames-v6',
+): string {
+  const h = crypto.createHash('sha1');
+  h.update(`${versionTag}|${slug}`);
+  for (const rel of [
+    'server/predictionEngine.ts',
+    'server/scoringConfig.ts',
+    'server/availabilityArchive.ts',
+    'server/models/index.ts',
+  ]) {
+    const fp = path.resolve(process.cwd(), rel);
+    if (!fs.existsSync(fp)) throw new Error(`Missing engine source file for cache hash: ${fp}`);
+    h.update(fs.readFileSync(fp));
+  }
+  for (const rel of [
+    `fplcache-avail-${slug}.json`,
+    `ml-minutes-eval${slug}.json`,
+    `ml-horizon-eval${slug}.json`,
+    `ml-residuals-eval${slug}.json`,
+  ]) {
+    const fp = path.join(cacheDir, rel);
+    if (!fs.existsSync(fp)) throw new Error(`Missing cache input for cache hash: ${fp}`);
+    h.update(fs.readFileSync(fp));
+  }
+  return h.digest('hex').slice(0, 12);
+}
+
+function readCache(f: string, cacheDir = DEFAULT_CACHE): string | null {
+  const p = path.join(cacheDir, f);
   return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
 }
 
@@ -106,10 +209,10 @@ function parseCsvLine(line: string): string[] {
   return out;
 }
 
-function loadCsvSeason(gwFile: string, playersFile: string, fixturesFile: string) {
-  const pText = readCache(playersFile);
-  const fText = readCache(fixturesFile);
-  const gText = readCache(gwFile);
+function loadCsvSeason(gwFile: string, playersFile: string, fixturesFile: string, cacheDir = DEFAULT_CACHE) {
+  const pText = readCache(playersFile, cacheDir);
+  const fText = readCache(fixturesFile, cacheDir);
+  const gText = readCache(gwFile, cacheDir);
   if (!pText || !fText || !gText) return null;
 
   const pLines = pText.split(/\r?\n/);
@@ -814,18 +917,20 @@ function buildSeasonFrames(params: {
   minutesModelPath?: string;
   horizonMinutesModelPath?: string;
   residualsModelPath?: string;
+  cacheDir?: string;
 }): ReplayFrame[] {
   const {
     allMatches, fixtures, teamIds, maxGW, priorsById, defConDispersions, priorStrengths,
     seasonSlug, codeByEl, mode = 'legacy_frames',
     minutesModelPath, horizonMinutesModelPath, residualsModelPath,
+    cacheDir = DEFAULT_CACHE,
   } = params;
   const rules = FPL_2026_27_RULES;
   const useAvail = mode !== 'legacy_frames' && seasonSlug !== undefined;
-  const availArchive = useAvail ? loadAvailabilityArchive(seasonSlug!, 'near') : null;
+  const availArchive = useAvail ? loadAvailabilityArchive(seasonSlug!, 'near', cacheDir) : null;
   if (useAvail && !availArchive) {
     throw new Error(
-      `Missing pre-deadline availability archive (.cache/fplcache-avail-${seasonSlug}.json). Run: python3 ml/fetch_fplcache.py`,
+      `Missing pre-deadline availability archive (${path.join(cacheDir, `fplcache-avail-${seasonSlug}.json`)}). Run: python3 ml/fetch_fplcache.py`,
     );
   }
   const gbdtMin = mode !== 'legacy_frames' && minutesModelPath ? loadGbdtMinutesModel(minutesModelPath) : null;
@@ -1303,19 +1408,36 @@ function runOptimalityGapCheck() {
 }
 
 async function main() {
+  const args = process.argv.slice(2);
+  const requireFlagValue = (flag: string): string | null => {
+    const idx = args.indexOf(flag);
+    if (idx < 0) return null;
+    const val = args[idx + 1];
+    if (!val || val.startsWith('--')) {
+      throw new Error(`Flag ${flag} requires a value.`);
+    }
+    return val;
+  };
+  const cacheDirArg = requireFlagValue('--cache-dir');
+  const cacheDir = cacheDirArg ? path.resolve(process.cwd(), cacheDirArg) : DEFAULT_CACHE;
+  const seasonFilterPre = requireFlagValue('--season');
+  const requiredSlugs = resolveRequestedReplaySeasons(seasonFilterPre);
+  const isV6Compare = args.includes('--v6-compare');
+  assertRequiredReplayFiles(cacheDir, requiredSlugs, { includeV5Base: isV6Compare });
+
   console.log('# Stage 5 — Headless GW-by-GW Manager Replay (GW4–38)');
   runOptimalityGapCheck();
 
-  const seasons: Array<{ label: string; csv: any; priorsById: Map<number, any>; priorStrengths?: Map<number, TeamStrengths> }> = [];
-  const t23 = readCache('vaastav-2324-gw.csv');
-  const p23 = readCache('vaastav-2324-players.csv');
-  const f23 = readCache('vaastav-2324-fixtures.csv');
-  const tm23 = readCache('vaastav-2324-teams.csv');
-  const t24 = readCache('vaastav-2425-gw.csv');
-  const p24 = readCache('vaastav-2425-players.csv');
-  const f24 = readCache('vaastav-2425-fixtures.csv');
-  const tm24 = readCache('vaastav-2425-teams.csv');
-  const tm25 = readCache('vaastav-2526-teams.csv');
+  const seasons: Array<{ label: string; slug: '2425' | '2526'; csv: any; priorsById: Map<number, any>; priorStrengths?: Map<number, TeamStrengths> }> = [];
+  const t23 = readCache('vaastav-2324-gw.csv', cacheDir);
+  const p23 = readCache('vaastav-2324-players.csv', cacheDir);
+  const f23 = readCache('vaastav-2324-fixtures.csv', cacheDir);
+  const tm23 = readCache('vaastav-2324-teams.csv', cacheDir);
+  const t24 = readCache('vaastav-2425-gw.csv', cacheDir);
+  const p24 = readCache('vaastav-2425-players.csv', cacheDir);
+  const f24 = readCache('vaastav-2425-fixtures.csv', cacheDir);
+  const tm24 = readCache('vaastav-2425-teams.csv', cacheDir);
+  const tm25 = readCache('vaastav-2526-teams.csv', cacheDir);
 
   const mapPriorsById = (bundle: any, codeByEl: Map<number, number>) => {
     const out = new Map<number, any>();
@@ -1340,64 +1462,61 @@ async function main() {
     return out;
   };
 
-  const csv25 = loadCsvSeason('vaastav-2526-gw.csv', 'vaastav-2526-players.csv', 'vaastav-2526-fixtures.csv');
-  if (csv25 && t23 && p23 && t24 && p24 && f24) {
+  if (requiredSlugs.includes('2526')) {
+    const csv25 = loadCsvSeason('vaastav-2526-gw.csv', 'vaastav-2526-players.csv', 'vaastav-2526-fixtures.csv', cacheDir);
+    if (!csv25 || !t23 || !p23 || !t24 || !p24 || !f24 || !tm24 || !tm25) {
+      throw new Error('Failed to load required 2025/26 replay CSV inputs.');
+    }
     const b25 = buildMultiSeasonBundleFromTexts([
-      { season: '2024/25', seasonWeight: 1.0, gwText: t24, playersText: p24, fixturesText: f24, teamsText: tm24 ?? undefined, computeTeamStrengths: true },
+      { season: '2024/25', seasonWeight: 1.0, gwText: t24, playersText: p24, fixturesText: f24, teamsText: tm24, computeTeamStrengths: true },
       { season: '2023/24', seasonWeight: 0.55, gwText: t23, playersText: p23 },
     ]);
     seasons.push({
       label: '2025/26',
+      slug: '2526',
       csv: csv25,
       priorsById: mapPriorsById(b25, csv25.codeByEl),
       priorStrengths: mapTeamStr(b25, tm25),
     });
   }
-  const csv24 = loadCsvSeason('vaastav-2425-gw.csv', 'vaastav-2425-players.csv', 'vaastav-2425-fixtures.csv');
-  if (csv24 && t23 && p23 && f23) {
+  if (requiredSlugs.includes('2425')) {
+    const csv24 = loadCsvSeason('vaastav-2425-gw.csv', 'vaastav-2425-players.csv', 'vaastav-2425-fixtures.csv', cacheDir);
+    if (!csv24 || !t23 || !p23 || !f23 || !tm23 || !tm24) {
+      throw new Error('Failed to load required 2024/25 replay CSV inputs.');
+    }
     const b24 = buildMultiSeasonBundleFromTexts([
-      { season: '2023/24', seasonWeight: 1.0, gwText: t23, playersText: p23, fixturesText: f23, teamsText: tm23 ?? undefined, computeTeamStrengths: true },
+      { season: '2023/24', seasonWeight: 1.0, gwText: t23, playersText: p23, fixturesText: f23, teamsText: tm23, computeTeamStrengths: true },
     ]);
     seasons.push({
       label: '2024/25',
+      slug: '2425',
       csv: csv24,
       priorsById: mapPriorsById(b24, csv24.codeByEl),
       priorStrengths: mapTeamStr(b24, tm24),
     });
   }
 
-  const csv23 = loadCsvSeason('vaastav-2324-gw.csv', 'vaastav-2324-players.csv', 'vaastav-2324-fixtures.csv');
-  if (csv23) {
-    seasons.push({
-      label: '2023/24',
-      csv: csv23,
-      priorsById: new Map(),
-      priorStrengths: undefined,
-    });
-  }
-
-  const args = process.argv.slice(2);
-  if (args.includes('--v6-compare')) {
+  if (isV6Compare) {
     console.log('\n## v6 vs v5-avail GW4–38 Replay (Shipped Solver, Noisy Evidence — NOT a gate)');
     console.log('| Season | Variant | Net Pts | Hits | Transfers | Cap Pts | Chips Used |');
     console.log('| :--- | :--- | ---: | ---: | ---: | ---: | :--- |');
-    for (const s of seasons.filter((x) => x.label === '2024/25' || x.label === '2025/26')) {
-      const slug: '2425' | '2526' = s.label === '2024/25' ? '2425' : '2526';
+    for (const s of seasons) {
+      const slug = s.slug;
       const tag = slug === '2425' ? 'eval2425' : 'eval2526';
       const beforeFrames = buildSeasonFrames({
         allMatches: s.csv.allMatches, fixtures: s.csv.fixtures, teamIds: s.csv.teamIds, maxGW: s.csv.maxGW,
         priorsById: s.priorsById, defConDispersions: DEFAULT_DEFCON_DISPERSION, priorStrengths: s.priorStrengths,
-        seasonSlug: slug, codeByEl: s.csv.codeByEl, mode: 'v5_avail',
-        minutesModelPath: path.join(CACHE, `ml-minutes-v5base-${tag}.json`),
-        residualsModelPath: path.join(CACHE, `ml-residuals-${tag}.json`),
+        seasonSlug: slug, codeByEl: s.csv.codeByEl, mode: 'v5_avail', cacheDir,
+        minutesModelPath: path.join(cacheDir, `ml-minutes-v5base-${tag}.json`),
+        residualsModelPath: path.join(cacheDir, `ml-residuals-${tag}.json`),
       });
       const afterFrames = buildSeasonFrames({
         allMatches: s.csv.allMatches, fixtures: s.csv.fixtures, teamIds: s.csv.teamIds, maxGW: s.csv.maxGW,
         priorsById: s.priorsById, defConDispersions: DEFAULT_DEFCON_DISPERSION, priorStrengths: s.priorStrengths,
-        seasonSlug: slug, codeByEl: s.csv.codeByEl, mode: 'v6',
-        minutesModelPath: path.join(CACHE, `ml-minutes-eval${slug}.json`),
-        horizonMinutesModelPath: path.join(CACHE, `ml-horizon-eval${slug}.json`),
-        residualsModelPath: path.join(CACHE, `ml-residuals-eval${slug}.json`),
+        seasonSlug: slug, codeByEl: s.csv.codeByEl, mode: 'v6', cacheDir,
+        minutesModelPath: path.join(cacheDir, `ml-minutes-eval${slug}.json`),
+        horizonMinutesModelPath: path.join(cacheDir, `ml-horizon-eval${slug}.json`),
+        residualsModelPath: path.join(cacheDir, `ml-residuals-eval${slug}.json`),
       });
       const bRes = runReplay(beforeFrames, 'model', 'shipped', true);
       const aRes = runReplay(afterFrames, 'model', 'shipped', true);
@@ -1406,8 +1525,7 @@ async function main() {
     }
     return;
   }
-  const seasonIdx = args.indexOf('--season');
-  const seasonFilter = seasonIdx >= 0 && args[seasonIdx + 1] ? args[seasonIdx + 1] : null;
+  const seasonFilter = seasonFilterPre;
   const numArg = (flag: string, def: number) => {
     const i = args.indexOf(flag);
     const v = i >= 0 ? Number(args[i + 1]) : NaN;
@@ -1432,68 +1550,50 @@ async function main() {
   const want = (k: string) => !onlySet || onlySet.has(k);
   const highs = want('milp') ? await getHighsInstance() : null;
 
-  const modelHash = (() => {
-    const h = crypto.createHash('sha1');
-    h.update('replay-frames-v2');
-    for (const rel of ['server/predictionEngine.ts', 'server/scoringConfig.ts']) {
-      const fp = path.resolve(process.cwd(), rel);
-      if (fs.existsSync(fp)) h.update(fs.readFileSync(fp));
-    }
-    return h.digest('hex').slice(0, 12);
-  })();
-
-  const loadCachedFrames = (seasonLabel: string, csv: any, priorsCount: number): ReplayFrame[] | null => {
-    if (!useCache) return null;
+  const frameCacheFile = (seasonLabel: string, seasonSlug: '2425' | '2526', csv: any, priorsCount: number): string => {
     const slug = seasonLabel.replace('/', '-');
+    const seasonModelHash = computeSeasonModelHash(cacheDir, seasonSlug);
     const dataHash = crypto
       .createHash('sha1')
-      .update(`${slug}|${csv.maxGW}|${csv.allMatches.length}|${csv.fixtures.length}|${priorsCount}|${modelHash}`)
+      .update(`${slug}|${csv.maxGW}|${csv.allMatches.length}|${csv.fixtures.length}|${priorsCount}|${seasonModelHash}`)
       .digest('hex')
       .slice(0, 10);
-    const cacheFile = path.join(CACHE, `replay-frames-${slug}-${dataHash}.json`);
-    if (!fs.existsSync(cacheFile)) return null;
-    try {
-      const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-      if (!Array.isArray(raw)) return null;
-      return raw.map((fr: any) => ({
-        gw: fr.gw,
-        poolModel: fr.poolModel,
-        poolRidge: fr.poolRidge,
-        priceById: new Map<number, number>(fr.priceEntries),
-        actualById: new Map<number, { pts: number; mins: number }>(fr.actualEntries),
-      }));
-    } catch {
-      return null;
-    }
+    return path.join(cacheDir, `replay-frames-${slug}-${dataHash}.json`);
   };
 
-  const saveCachedFrames = (seasonLabel: string, csv: any, priorsCount: number, frames: ReplayFrame[]) => {
-    try {
-      const slug = seasonLabel.replace('/', '-');
-      const dataHash = crypto
-        .createHash('sha1')
-        .update(`${slug}|${csv.maxGW}|${csv.allMatches.length}|${csv.fixtures.length}|${priorsCount}|${modelHash}`)
-        .digest('hex')
-        .slice(0, 10);
-      const cacheFile = path.join(CACHE, `replay-frames-${slug}-${dataHash}.json`);
-      const payload = frames.map((fr) => ({
-        gw: fr.gw,
-        poolModel: fr.poolModel,
-        poolRidge: fr.poolRidge,
-        priceEntries: Array.from(fr.priceById.entries()),
-        actualEntries: Array.from(fr.actualById.entries()),
-      }));
-      fs.writeFileSync(cacheFile, JSON.stringify(payload));
-    } catch {
-      // non-fatal if cache write fails
+  const loadCachedFrames = (seasonLabel: string, seasonSlug: '2425' | '2526', csv: any, priorsCount: number): ReplayFrame[] | null => {
+    if (!useCache) return null;
+    const cacheFile = frameCacheFile(seasonLabel, seasonSlug, csv, priorsCount);
+    if (!fs.existsSync(cacheFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    if (!Array.isArray(raw)) {
+      throw new Error(`Corrupt replay frame cache (expected array): ${cacheFile}. Re-run with --no-cache.`);
     }
+    return raw.map((fr: any) => ({
+      gw: fr.gw,
+      poolModel: fr.poolModel,
+      poolRidge: fr.poolRidge,
+      priceById: new Map<number, number>(fr.priceEntries),
+      actualById: new Map<number, { pts: number; mins: number }>(fr.actualEntries),
+    }));
+  };
+
+  const saveCachedFrames = (seasonLabel: string, seasonSlug: '2425' | '2526', csv: any, priorsCount: number, frames: ReplayFrame[]) => {
+    const cacheFile = frameCacheFile(seasonLabel, seasonSlug, csv, priorsCount);
+    const payload = frames.map((fr) => ({
+      gw: fr.gw,
+      poolModel: fr.poolModel,
+      poolRidge: fr.poolRidge,
+      priceEntries: Array.from(fr.priceById.entries()),
+      actualEntries: Array.from(fr.actualById.entries()),
+    }));
+    fs.writeFileSync(cacheFile, JSON.stringify(payload));
   };
 
   for (const s of seasons) {
-    if (seasonFilter && !s.label.includes(seasonFilter)) continue;
     console.log(`\n## ${s.label} (GW4–${s.csv.maxGW})`);
     const tf0 = Date.now();
-    let frames = loadCachedFrames(s.label, s.csv, s.priorsById.size);
+    let frames = loadCachedFrames(s.label, s.slug, s.csv, s.priorsById.size);
     if (frames) {
       console.log(`Loaded ${frames.length} cached frames in ${((Date.now() - tf0) / 1000).toFixed(2)}s`);
     } else {
@@ -1505,9 +1605,16 @@ async function main() {
         priorsById: s.priorsById,
         defConDispersions: DEFAULT_DEFCON_DISPERSION,
         priorStrengths: s.priorStrengths,
+        seasonSlug: s.slug,
+        codeByEl: s.csv.codeByEl,
+        mode: 'v6',
+        cacheDir,
+        minutesModelPath: path.join(cacheDir, `ml-minutes-eval${s.slug}.json`),
+        horizonMinutesModelPath: path.join(cacheDir, `ml-horizon-eval${s.slug}.json`),
+        residualsModelPath: path.join(cacheDir, `ml-residuals-eval${s.slug}.json`),
       });
-      saveCachedFrames(s.label, s.csv, s.priorsById.size, frames);
-      console.log(`Built & cached ${frames.length} frames in ${((Date.now() - tf0) / 1000).toFixed(1)}s`);
+      saveCachedFrames(s.label, s.slug, s.csv, s.priorsById.size, frames);
+      console.log(`Built & cached ${frames.length} v6 frames in ${((Date.now() - tf0) / 1000).toFixed(1)}s`);
     }
     for (const withChips of chipModes) {
       console.log(`\n### ${withChips ? 'WITH CHIPS (WC/FH/BB/TC, GW19 & GW38 expiry)' : 'NO CHIPS (Pure Transfers + Captaincy)'}`);
@@ -1569,4 +1676,6 @@ async function main() {
   }
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  main().catch((e) => { console.error(e); process.exit(1); });
+}
