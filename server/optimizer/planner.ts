@@ -461,6 +461,7 @@ export async function planGameweekDecision(
     const halfEndGw = opts.nextGwNumber <= 19 ? 19 : 38;
     let week0Chip: FplChipName | null = null;
     let week0ChipGain: number | null = null;
+    let week0ChipHits = 0;
     let week0ChipMoves: TransferMove[] = [];
     let week0ChipSquad: PlayerPrediction[] | null = null;
     let week0ChipBank: number | null = null;
@@ -499,25 +500,12 @@ export async function planGameweekDecision(
           const w0Chip = wp0?.chipPlayed ?? sched[0].chip;
 
           const chipMoves: TransferMove[] = [];
-          const chipTargetIds =
-            wp0?.chipPlayed === 'wildcard'
-              ? wp0.squadIds
-              : wp0?.chipPlayed === 'freehit'
-                ? (wp0.fhSquadIds ?? [])
-                : [];
-          if (
-            wp0 &&
-            chipTargetIds.length > 0 &&
-            (wp0.chipPlayed === 'wildcard' || wp0.chipPlayed === 'freehit')
-          ) {
-            const rationale = wp0.chipPlayed === 'freehit' ? 'Free Hit swap' : 'Wildcard swap';
-            const chipIds = new Set(chipTargetIds);
-            const ownedIds = new Set(opts.squadPlayers.map((p) => p.id));
-            const outList = opts.squadPlayers.filter((p) => !chipIds.has(p.id));
-            const inList = chipTargetIds
-              .filter((id) => !ownedIds.has(id))
-              .map((id) => playerById.get(id))
-              .filter((p): p is PlayerPrediction => Boolean(p));
+          const pairMovesByPos = (
+            outList: PlayerPrediction[],
+            inListSrc: PlayerPrediction[],
+            rationale: string,
+          ) => {
+            const inList = [...inListSrc];
             for (const outP of outList) {
               const idx = inList.findIndex((p) => p.position === outP.position);
               if (idx >= 0) {
@@ -533,6 +521,34 @@ export async function planGameweekDecision(
                 });
               }
             }
+          };
+
+          if (wp0 && (wp0.chipPlayed === 'wildcard' || wp0.chipPlayed === 'freehit')) {
+            const chipTargetIds =
+              wp0.chipPlayed === 'wildcard' ? wp0.squadIds : (wp0.fhSquadIds ?? []);
+            if (chipTargetIds.length > 0) {
+              const rationale = wp0.chipPlayed === 'freehit' ? 'Free Hit swap' : 'Wildcard swap';
+              const chipIds = new Set(chipTargetIds);
+              const ownedIds = new Set(opts.squadPlayers.map((p) => p.id));
+              const outList = opts.squadPlayers.filter((p) => !chipIds.has(p.id));
+              const inList = chipTargetIds
+                .filter((id) => !ownedIds.has(id))
+                .map((id) => playerById.get(id))
+                .filter((p): p is PlayerPrediction => Boolean(p));
+              pairMovesByPos(outList, inList, rationale);
+            }
+          } else if (wp0 && wp0.buys.length > 0) {
+            const outList = wp0.sells
+              .map((id) => playerById.get(id))
+              .filter((p): p is PlayerPrediction => Boolean(p));
+            const inList = wp0.buys
+              .map((id) => playerById.get(id))
+              .filter((p): p is PlayerPrediction => Boolean(p));
+            pairMovesByPos(
+              outList,
+              inList,
+              wp0.chipPlayed ? `Chip-week transfer (${wp0.chipPlayed})` : 'Chip-plan week-0 transfer',
+            );
           }
 
           milpChipPlans.push({
@@ -567,6 +583,7 @@ export async function planGameweekDecision(
               if (candSq.length === 15 && validateSquadLegality(candSq, candBank).isLegal) {
                 week0Chip = 'wildcard';
                 week0ChipGain = gain;
+                week0ChipHits = 0;
                 week0ChipMoves = chipMoves;
                 week0ChipSquad = candSq;
                 week0ChipBank = candBank;
@@ -582,6 +599,7 @@ export async function planGameweekDecision(
               if (candSq.length === 15 && validateSquadLegality(candSq, opts.bank).isLegal) {
                 week0Chip = 'freehit';
                 week0ChipGain = gain;
+                week0ChipHits = 0;
                 week0ChipMoves = chipMoves;
                 week0ChipSquad = candSq;
                 week0ChipBank = opts.bank;
@@ -591,12 +609,48 @@ export async function planGameweekDecision(
                 );
               }
             } else {
-              // 'bboost' or 'tcaptain' — exact shipped behavior (no week-0 moves applied)
-              week0Chip = wp0.chipPlayed;
-              week0ChipGain = gain;
-              week0ChipMoves = [];
-              week0ChipSquad = opts.squadPlayers;
-              week0ChipBank = opts.bank;
+              // 'bboost' or 'tcaptain': preserve and legally apply any week-0 transfers (Finding #1 fix)
+              if (wp0.buys.length > 0) {
+                const sellSet = new Set(wp0.sells);
+                const candSq = opts.squadPlayers.filter((p) => !sellSet.has(p.id));
+                let candBankTenths = bankTenths;
+                for (const sId of wp0.sells) {
+                  const sp = playerById.get(sId);
+                  candBankTenths += sellingPricesTenths.get(sId) ?? (sp ? toTenths(sp.price) : 0);
+                }
+                for (const bId of wp0.buys) {
+                  const bp = playerById.get(bId);
+                  if (!bp) continue;
+                  candSq.push(bp);
+                  candBankTenths -= toTenths(bp.price);
+                }
+                const candBank = fromTenths(candBankTenths);
+                if (candBankTenths >= 0 && candSq.length === 15 && validateSquadLegality(candSq, candBank).isLegal) {
+                  week0Chip = wp0.chipPlayed;
+                  week0ChipGain = gain;
+                  week0ChipHits = Math.max(0, wp0.hits);
+                  week0ChipMoves = chipMoves;
+                  week0ChipSquad = candSq;
+                  week0ChipBank = candBank;
+                } else {
+                  console.error(
+                    `[planner] joint_chips ${wp0.chipPlayed} week-0 transfers produced invalid squad at GW${opts.nextGwNumber} (len=${candSq.length}, bankTenths=${candBankTenths}); keeping current squad with chip.`,
+                  );
+                  week0Chip = wp0.chipPlayed;
+                  week0ChipGain = gain;
+                  week0ChipHits = 0;
+                  week0ChipMoves = [];
+                  week0ChipSquad = opts.squadPlayers;
+                  week0ChipBank = opts.bank;
+                }
+              } else {
+                week0Chip = wp0.chipPlayed;
+                week0ChipGain = gain;
+                week0ChipHits = 0;
+                week0ChipMoves = [];
+                week0ChipSquad = opts.squadPlayers;
+                week0ChipBank = opts.bank;
+              }
             }
           }
         }
@@ -613,7 +667,7 @@ export async function planGameweekDecision(
       action = {
         chip: week0Chip,
         moves: week0ChipMoves,
-        hits: 0,
+        hits: week0ChipHits,
         newSquad: week0ChipSquad,
         newBank: week0ChipBank ?? opts.bank,
         gainVsRoll: bestPkg.gainVsRoll,

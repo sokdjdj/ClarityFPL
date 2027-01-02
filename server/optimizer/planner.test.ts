@@ -306,6 +306,38 @@ test('Phase 1: fallback path returns heuristic_fallback cleanly when pool cannot
   assert.equal(res.action.chip, null);
 });
 
+test('Phase 2 Finding #1: tcaptain/bboost chip plans preserve and apply week-0 transfers', async () => {
+  const { squad, allPlayers } = buildCompactMilpPool();
+  // GW19 expiry with only tcaptain available, 2 FTs, and huge clear upgrade (#23 for #8)
+  const highs = await getHighsInstance();
+  const res = await planGameweekDecision({
+    squadPlayers: squad,
+    allPlayers,
+    bank: 3.0,
+    freeTransfers: 2,
+    nextGwNumber: 19,
+    availableChips: ['tcaptain'],
+    useWorker: false,
+    highsInstance: highs,
+    includeSensitivity: false,
+    seed: 19,
+  });
+  assert.equal(res.action.chip, 'tcaptain', 'TC should trigger at GW19 expiry');
+  assert.ok(
+    res.action.moves.length >= 1,
+    `Expected week-0 moves to be preserved on TC week, got ${res.action.moves.length}`,
+  );
+  assert.ok(
+    res.milpChipPlans[0]?.moves.length === res.action.moves.length,
+    'milpChipPlans[0].moves must match action.moves on TC week',
+  );
+  assert.equal(validateSquadLegality(res.action.newSquad, res.action.newBank).isLegal, true);
+  assert.ok(
+    res.action.newSquad.some((p) => res.action.moves.some((m) => m.inPlayer.id === p.id)),
+    'Bought player(s) must be present in action.newSquad after TC week',
+  );
+});
+
 test('Phase 1: buildDiverseStartingSquads creates 12 legal, deterministic, pairwise-distinct squads', () => {
   const { allPlayers } = buildSyntheticPool();
   // Add a few extra players across positions so 12 distinct <=£100m squads are achievable
