@@ -35,10 +35,10 @@ import { runMilpSensitivityCached, solveMilpCached } from './worker';
 export const CANONICAL_PLANNER_DEFAULTS = Object.freeze({
   horizonGWs: 6,
   maxAlternatives: 10,
-  maxPoolSize: 150,
-  timeLimitSec: 10,
-  chipMaxPoolSize: 110,
-  chipTimeLimitSec: 6,
+  maxPoolSize: 120,
+  timeLimitSec: 5,
+  chipMaxPoolSize: 120,
+  chipTimeLimitSec: 5,
   discount: 0.9,
   bankValuePerMillion: 0.1,
   hitMargin: 2.0,
@@ -317,8 +317,8 @@ export async function planGameweekDecision(
   const maxAlternatives = opts.maxAlternatives ?? D.maxAlternatives;
   const maxPoolSize = opts.maxPoolSize ?? D.maxPoolSize;
   const timeLimitSec = opts.timeLimitSec ?? D.timeLimitSec;
-  const chipMaxPoolSize = opts.chipMaxPoolSize ?? D.chipMaxPoolSize;
-  const chipTimeLimitSec = opts.chipTimeLimitSec ?? Math.min(D.chipTimeLimitSec, timeLimitSec);
+  const chipMaxPoolSize = opts.chipMaxPoolSize ?? maxPoolSize;
+  const chipTimeLimitSec = opts.chipTimeLimitSec ?? timeLimitSec;
   const useWorker = opts.useWorker ?? true;
 
   const bankTenths = Math.max(0, toTenths(opts.bank));

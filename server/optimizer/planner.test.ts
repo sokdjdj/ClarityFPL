@@ -143,13 +143,13 @@ function emptyBaseRec(): SquadRecommendation {
   } as unknown as SquadRecommendation;
 }
 
-test('Phase 1: CANONICAL_PLANNER_DEFAULTS matches live shipped MILP settings', () => {
+test('Phase 1 & Finding #3: CANONICAL_PLANNER_DEFAULTS uses identical pool (120) and time limit (5s) for normal and chip MILP', () => {
   assert.equal(CANONICAL_PLANNER_DEFAULTS.horizonGWs, 6);
-  assert.equal(CANONICAL_PLANNER_DEFAULTS.maxPoolSize, 150);
+  assert.equal(CANONICAL_PLANNER_DEFAULTS.maxPoolSize, 120);
   assert.equal(CANONICAL_PLANNER_DEFAULTS.maxAlternatives, 10);
-  assert.equal(CANONICAL_PLANNER_DEFAULTS.timeLimitSec, 10);
-  assert.equal(CANONICAL_PLANNER_DEFAULTS.chipMaxPoolSize, 110);
-  assert.equal(CANONICAL_PLANNER_DEFAULTS.chipTimeLimitSec, 6);
+  assert.equal(CANONICAL_PLANNER_DEFAULTS.timeLimitSec, 5);
+  assert.equal(CANONICAL_PLANNER_DEFAULTS.chipMaxPoolSize, CANONICAL_PLANNER_DEFAULTS.maxPoolSize);
+  assert.equal(CANONICAL_PLANNER_DEFAULTS.chipTimeLimitSec, CANONICAL_PLANNER_DEFAULTS.timeLimitSec);
   assert.equal(CANONICAL_PLANNER_DEFAULTS.discount, 0.9);
   assert.equal(CANONICAL_PLANNER_DEFAULTS.bankValuePerMillion, 0.1);
   assert.equal(CANONICAL_PLANNER_DEFAULTS.hitMargin, 2.0);

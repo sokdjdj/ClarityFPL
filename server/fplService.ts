@@ -2142,7 +2142,6 @@ export async function getManagerProfile(
     lastFreeHitGw: effective.lastFreeHitGw,
     dataTimestamp: dash.lastSyncedAt,
     useWorker: true,
-    timeLimitSec: 10,
     includeShadowCash: false,
   });
 
@@ -2790,7 +2789,6 @@ export async function analyzeCustomSquad(
     availableChips: options?.availableChips,
     dataTimestamp: dash.lastSyncedAt,
     useWorker: true,
-    timeLimitSec: 8,
     includeShadowCash: false,
     scenarioKey,
   });

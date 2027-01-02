@@ -559,7 +559,7 @@ export function solveFplMilpWithInstance(highs: Highs, params: MilpParams): Milp
 
       const iterStart = Date.now();
       model.options.set('mip_rel_gap', iter === 0 ? 0.001 : 0.003);
-      model.options.set('time_limit', iter === 0 ? Math.min(remainingSec, timeLimitSec * 0.55) : Math.min(remainingSec, 4.0));
+      model.options.set('time_limit', iter === 0 ? Math.min(remainingSec, timeLimitSec * 0.6) : Math.min(remainingSec, 1.5));
 
       const runRes = model.run();
       const rawGap = Number(model.info.get('mip_gap') ?? NaN);
