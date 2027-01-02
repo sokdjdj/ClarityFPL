@@ -15,8 +15,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+      - run: npm ci
       - name: Capture immutable pre-deadline snapshot (T-90m window, write-once)
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
@@ -29,7 +32,7 @@ jobs:
             cp -n /tmp/snapshots-wt/snapshots/gw*-predictions-predeadline-*.json snapshots/ 2>/dev/null || true
             cp -n /tmp/snapshots-wt/snapshots/manifest.json snapshots/ 2>/dev/null || true
           fi
-          bun run snapshot:gw -- --only-within-hours 1.5
+          npm run snapshot:gw -- --only-within-hours 1.5
       - name: Persist new snapshot to snapshots branch (write-once)
         if: success()
         run: |

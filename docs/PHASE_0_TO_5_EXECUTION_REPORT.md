@@ -39,7 +39,7 @@ Claim labels used throughout: **`[verified]`** (directly observed in code/output
 
 ## 2. Phase 2 Baseline Comparison (`season_ewma` vs `recent_5` vs Baselines)
 
-### `eval-harness.ts` Walk-Forward Baseline (`Playable`, summed per-GW) `[verified]` `[season-variance unquantified]`
+### `eval-harness.ts` Walk-Forward Baseline (`Playable`, per-fixture rows — DGW fixtures scored separately) `[verified]` `[season-variance unquantified]`
 
 | Season | Window | `h1` RMSE | Ridge `h1` | Last-5 `h1` | `h1` Bias | `h1` Slope | `h1` CRPS | `[p10,p90]` | `cum1_5` RMSE | `cum1_5` Bias | `cum1_5` Slope |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -14,6 +14,7 @@ import {
 } from './server/fplService';
 import type { FplChipName } from './server/transferSolver';
 import { generateScoutingBrief, streamAnalystReply } from './server/aiService';
+import { createRateLimiter, getClientIp, isAdminAuthorized, requireAppToken } from './server/security';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,6 +30,9 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  const aiRateLimiter = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 15, keyPrefix: 'ai' });
+  const refreshRateLimiter = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 3, keyPrefix: 'refresh' });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
@@ -36,7 +40,14 @@ async function startServer() {
   app.get('/api/fpl/dashboard', async (req, res) => {
     try {
       const window = parseWindow(req.query.window);
-      const retrain = req.query.retrain === 'true';
+      let retrain = req.query.retrain === 'true';
+      if (retrain) {
+        if (!isAdminAuthorized(req)) {
+          retrain = false; // Silently serve cached data when unauthorized
+        } else if (!refreshRateLimiter.check(getClientIp(req)).allowed) {
+          retrain = false; // Protect free-tier Odds API credits & CPU from rapid retrain loops
+        }
+      }
       const payload = await getDashboardPayload(window, retrain);
       res.json(payload);
     } catch (err: any) {
@@ -63,7 +74,8 @@ async function startServer() {
       if (!urlOrId || typeof urlOrId !== 'string') {
         return res.status(400).json({ error: 'Please provide an FPL Manager ID or entry URL.' });
       }
-      const data = await getManagerProfile(urlOrId, parseWindow(window), Boolean(forceRefresh));
+      const wantsForce = Boolean(forceRefresh) && isAdminAuthorized(req) && refreshRateLimiter.check(getClientIp(req)).allowed;
+      const data = await getManagerProfile(urlOrId, parseWindow(window), wantsForce);
       res.json(data);
     } catch (err: any) {
       res.status(400).json({ error: err?.message ?? 'Failed to load FPL manager profile.' });
@@ -135,7 +147,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/brief', async (req, res) => {
+  app.post('/api/ai/brief', requireAppToken, aiRateLimiter.middleware, async (req, res) => {
     try {
       const window = parseWindow(req.body?.window);
       const brief = await generateScoutingBrief(window);
@@ -145,7 +157,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/chat/stream', async (req, res) => {
+  app.post('/api/ai/chat/stream', requireAppToken, aiRateLimiter.middleware, async (req, res) => {
     const { question, history, window, managerContext } = req.body ?? {};
     if (!question || typeof question !== 'string' || !question.trim()) {
       return res.status(400).json({ error: 'Please enter a question for the analyst.' });

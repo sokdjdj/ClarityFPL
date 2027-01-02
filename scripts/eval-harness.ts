@@ -385,6 +385,12 @@ function evaluateSeason(params: {
   const rules = FPL_2026_27_RULES;
   const seasonSlug: '2425' | '2526' = seasonLabel === '2024/25' ? '2425' : '2526';
   const availArchive = disableAvail ? null : loadAvailabilityArchive(seasonSlug, useAvail48h ? '48h' : 'near');
+  if (!disableAvail && !availArchive) {
+    throw new Error(
+      `Missing pre-deadline availability archive for ${seasonLabel} (.cache/fplcache-avail-${seasonSlug}${useAvail48h ? '-48h' : ''}.json). ` +
+        `Rebuild it with: python3 ml/fetch_fplcache.py (or pass --no-avail explicitly for an unflagged run).`,
+    );
+  }
   const gbdtTag = seasonLabel === '2024/25' ? 'eval2425' : 'eval2526';
   const gbdtMinPath = minutesFileOverride
     ? minutesFileOverride.replace('{tag}', gbdtTag)
@@ -396,8 +402,26 @@ function evaluateSeason(params: {
     ? residualsFileOverride.replace('{tag}', gbdtTag)
     : path.join(CACHE, `ml-residuals-${gbdtTag}.json`);
   const gbdtMin = useGbdtMinutes ? loadGbdtMinutesModel(gbdtMinPath) : null;
+  if (useGbdtMinutes && !gbdtMin) {
+    throw new Error(
+      `Missing out-of-season GBDT minutes model: ${gbdtMinPath}. ` +
+        `Rebuild with: npx tsx scripts/export-ml-dataset.ts --out-suffix -v6 && python3 ml/train_models.py --feature-set setA --dataset-tag v6 --out-tag setA --minutes-only`,
+    );
+  }
   const gbdtHz = useGbdtHorizonMinutes ? loadGbdtHorizonMinutesModel(gbdtHzPath) : null;
+  if (useGbdtHorizonMinutes && !gbdtHz) {
+    throw new Error(
+      `Missing out-of-season GBDT horizon minutes model: ${gbdtHzPath}. ` +
+        `Rebuild with: npx tsx scripts/export-horizon-minutes.ts && python3 ml/train_horizon_minutes.py --alpha 0.75 --buckets h56`,
+    );
+  }
   const gbdtRes = useGbdtResiduals ? loadGbdtResidualsModel(gbdtResPath) : null;
+  if (useGbdtResiduals && !gbdtRes) {
+    throw new Error(
+      `Missing out-of-season GBDT residual model: ${gbdtResPath}. ` +
+        `Rebuild with: npx tsx scripts/export-ml-dataset.ts --out-suffix -v6-res && python3 ml/train_models.py --dataset-tag v6-res --out-tag v6res --residuals-only`,
+    );
+  }
   const fsIdx = gbdtMin || gbdtHz || gbdtRes ? buildFeatureStoreIndex(allMatches, fixtures) : null;
 
   const byPlayer = new Map<number, HistoricalPlayerMatch[]>();
@@ -744,6 +768,48 @@ function evaluateSeason(params: {
       );
       horizons[pop][`h${h}`] = summarizeGroup(sub);
     }
+    // Also report h1 summed per (deadlineGW, playerId) so DGW fixtures are combined into a single FPL gameweek score
+    const h1PopRows = (samplesByH.get(1) ?? []).filter((r) =>
+      pop === 'Playable' ? r.isPlayable : pop === 'AllAvailable' ? r.isAllAvailable : true,
+    );
+    const sumMap = new Map<string, { gw: number; pred: number; last5: number; ridge: number; actual: number }>();
+    for (const r of h1PopRows) {
+      const key = `${r.deadlineGW}:${r.playerId}`;
+      const rp = ridgePredsBySample.get(r) ?? r.last5;
+      const cur = sumMap.get(key);
+      if (cur) {
+        cur.pred += r.pred;
+        cur.last5 += r.last5;
+        cur.ridge += rp;
+        cur.actual += r.actual;
+      } else {
+        sumMap.set(key, { gw: r.deadlineGW, pred: r.pred, last5: r.last5, ridge: rp, actual: r.actual });
+      }
+    }
+    const sRows = Array.from(sumMap.values());
+    const sByGw = new Map<number, { sqM: number[]; sqL5: number[]; sqR: number[] }>();
+    for (const sr of sRows) {
+      const g = sByGw.get(sr.gw) ?? { sqM: [], sqL5: [], sqR: [] };
+      g.sqM.push((sr.pred - sr.actual) ** 2);
+      g.sqL5.push((sr.last5 - sr.actual) ** 2);
+      g.sqR.push((sr.ridge - sr.actual) ** 2);
+      sByGw.set(sr.gw, g);
+    }
+    const sGwList = Array.from(sByGw.values());
+    horizons[pop].h1_gw_sum = {
+      n: sRows.length,
+      rmse: r4(rmseOf(sRows.map((x) => x.pred), sRows.map((x) => x.actual))),
+      rmseLast5: r4(rmseOf(sRows.map((x) => x.last5), sRows.map((x) => x.actual))),
+      rmseRidge: r4(rmseOf(sRows.map((x) => x.ridge), sRows.map((x) => x.actual))),
+      ciVsLast5: pairedGwBootstrapRmseDiff(sGwList.map((g) => ({ sqErrA: g.sqM, sqErrB: g.sqL5 }))),
+      ciVsRidge: pairedGwBootstrapRmseDiff(sGwList.map((g) => ({ sqErrA: g.sqM, sqErrB: g.sqR }))),
+      bias: r3(mean(sRows.map((x) => x.pred)) - mean(sRows.map((x) => x.actual))),
+      slope: calSlope(sRows.map((x) => x.pred), sRows.map((x) => x.actual)),
+      spearman: spearmanCorrelation(sRows.map((x) => x.pred), sRows.map((x) => x.actual)),
+      gwStats: Array.from(sByGw.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([gw, g]) => ({ gw, n: g.sqM.length, sumSq: g.sqM.reduce((s, v) => s + v, 0), sqErrs: g.sqM.map((v) => Number(v.toFixed(4))) })),
+    };
     const cSub = cum15.filter((c) =>
       pop === 'Playable' ? c.isPlayable : pop === 'AllAvailable' ? c.isAllAvailable : true,
     );
@@ -1085,11 +1151,12 @@ function buildMarkdown(report: any): string {
     const s = report[key];
     if (!s) continue;
     lines.push(`## ${s.season} (${s.runtimeSec}s — ${s.reconstructionStatus})`, '');
-    lines.push('### Multi-Horizon RMSE (`Playable` pre-deadline observable)');
+    lines.push('### Multi-Horizon RMSE (`Playable` — `h1..h6` are per-fixture rows; `h1_gw_sum` sums DGW fixtures per player-GW)');
     lines.push('| Horizon | n | Model RMSE | Ridge RMSE | Last-5 RMSE | 95% CI vs Ridge | Bias | Slope |');
     lines.push('| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |');
-    for (const h of ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'cum1_5']) {
+    for (const h of ['h1', 'h1_gw_sum', 'h2', 'h3', 'h4', 'h5', 'h6', 'cum1_5']) {
       const r = s.horizons.Playable[h];
+      if (!r) continue;
       lines.push(`| ${h} | ${r.n} | ${r.rmse} | ${r.rmseRidge} | ${r.rmseLast5} | [${r.ciVsRidge[0]}, ${r.ciVsRidge[1]}] | ${r.bias} | ${r.slope} |`);
     }
     lines.push('', '### Oracle-Minutes & h=1 Distributional (`Playable`)');

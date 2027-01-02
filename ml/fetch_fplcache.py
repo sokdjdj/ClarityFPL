@@ -20,18 +20,30 @@ import json
 import lzma
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import urllib.request
 from typing import Dict, List, Optional, Tuple
 
 COMMIT = "d6f7bacdabb7f86683a05e2250b97272c3f2e575"
 REPO = "Randdalf/fplcache"
-GH_BIN = "/Users/jiawei/.gemini/config/plugins/github/skills/github/scripts/gh"
+GH_BIN = shutil.which("gh")
 CACHE_DIR = os.path.join(os.getcwd(), ".cache")
 RAW_DIR = os.path.join(CACHE_DIR, "fplcache-raw")
 LOCAL_REPO_DIR = os.path.join(CACHE_DIR, "fplcache-repo")
 TREE_PATH = os.path.join(CACHE_DIR, "fplcache-tree-d6f7bac.json")
+
+
+def _http_get_bytes(url: str, timeout: int = 30) -> bytes:
+    headers = {"User-Agent": "ClarityFPL/6.2 (+availability-loader)"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
 
 PATH_RE = re.compile(r"^cache/(\d{4})/(\d{1,2})/(\d{1,2})/(\d{4})\.json\.xz$")
 
@@ -57,9 +69,12 @@ def sha256_file(path: str) -> str:
 def load_tree_snapshots() -> List[Tuple[dt.datetime, str]]:
     if not os.path.exists(TREE_PATH):
         os.makedirs(CACHE_DIR, exist_ok=True)
-        out = subprocess.check_output(
-            [GH_BIN, "api", f"repos/{REPO}/git/trees/{COMMIT}?recursive=1"]
-        )
+        if GH_BIN:
+            out = subprocess.check_output(
+                [GH_BIN, "api", f"repos/{REPO}/git/trees/{COMMIT}?recursive=1"]
+            )
+        else:
+            out = _http_get_bytes(f"https://api.github.com/repos/{REPO}/git/trees/{COMMIT}?recursive=1")
         with open(TREE_PATH, "wb") as f:
             f.write(out)
     with open(TREE_PATH, "r") as f:
@@ -94,15 +109,18 @@ def fetch_and_parse_snapshot(snap_path: str) -> dict:
             raw = f.read()
     else:
         os.makedirs(RAW_DIR, exist_ok=True)
-        raw = subprocess.check_output(
-            [
-                GH_BIN,
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                f"repos/{REPO}/contents/{snap_path}?ref={COMMIT}",
-            ]
-        )
+        if GH_BIN:
+            raw = subprocess.check_output(
+                [
+                    GH_BIN,
+                    "api",
+                    "-H",
+                    "Accept: application/vnd.github.raw",
+                    f"repos/{REPO}/contents/{snap_path}?ref={COMMIT}",
+                ]
+            )
+        else:
+            raw = _http_get_bytes(f"https://raw.githubusercontent.com/{REPO}/{COMMIT}/{snap_path}")
         tmp = local_xz + ".tmp"
         with open(tmp, "wb") as f:
             f.write(raw)
