@@ -21,6 +21,8 @@ interface SerializedSensitivityResult {
   drawsCompleted: number;
   drawsRequested: number;
   elapsedMs: number;
+  horizonGWs: number;
+  poolSize: number;
   actionRobustnessEntries: Array<[string, number]>;
   captainRobustnessEntries: Array<[number, number]>;
 }
@@ -107,6 +109,8 @@ function deserializeSensitivity(ser: SerializedSensitivityResult): MilpSensitivi
     drawsCompleted: ser.drawsCompleted,
     drawsRequested: ser.drawsRequested,
     elapsedMs: ser.elapsedMs,
+    horizonGWs: ser.horizonGWs,
+    poolSize: ser.poolSize,
     actionRobustnessPct,
     captainRobustnessPct,
     isActionFragile: (week0Key: string, gainVsRoll?: number) => {
@@ -123,6 +127,8 @@ function serializeSensitivity(res: MilpSensitivityResult): SerializedSensitivity
     drawsCompleted: res.drawsCompleted,
     drawsRequested: res.drawsRequested,
     elapsedMs: res.elapsedMs,
+    horizonGWs: res.horizonGWs,
+    poolSize: res.poolSize,
     actionRobustnessEntries: Array.from(res.actionRobustnessPct.entries()),
     captainRobustnessEntries: Array.from(res.captainRobustnessPct.entries()),
   };
@@ -254,14 +260,14 @@ export async function runMilpSensitivityCached(
     bankTenths: params.bankTenths,
     freeTransfers: params.freeTransfers,
     sellingPricesTenths: params.sellingPricesTenths,
-    horizonGWs: params.horizonGWs ?? 4,
+    horizonGWs: params.horizonGWs ?? 6,
     discount: params.discount ?? 0.9,
     bankValuePerMillion: params.bankValuePerMillion ?? 0.1,
     dataTimestamp,
     mode: 'sensitivity',
     scenarioKey,
   });
-  const key = `${baseKey}:${opts?.draws ?? 50}:${opts?.seed ?? 20270101}:${opts?.maxPoolSize ?? 60}`;
+  const key = `${baseKey}:${opts?.draws ?? 50}:${opts?.seed ?? 20270101}:${opts?.maxPoolSize ?? params.maxPoolSize ?? 120}`;
   const cached = sensitivityCache.get(key);
   if (cached && cached.expiresAt >= Date.now()) {
     return deserializeSensitivity(cached.result);

@@ -85,3 +85,28 @@ test('Audit Fix: runMilpSensitivityCached offloads sensitivity cleanly and cache
     Array.from(inProc.actionRobustnessPct.entries()),
   );
 });
+
+test('Phase 2 Finding #5: runMilpSensitivityAnalysis respects full horizonGWs=6 and maxPoolSize=120 without clamping', async () => {
+  const { buildMilpCandidatePool } = await import('./candidatePool');
+  const highs = await getHighsInstance();
+  const squad = baseSquad();
+  const extras = Array.from({ length: 85 }, (_, i) =>
+    mk(200 + i, (['DEF', 'MID', 'FWD', 'GKP'][i % 4]) as Position, (i % 20) + 1, 5.0 + (i % 5) * 0.5, 3.0 + (i % 7) * 0.4),
+  );
+  const pool = [...squad, ...extras];
+  const expectedPoolSize = buildMilpCandidatePool({
+    squadPlayers: squad,
+    allPlayers: pool,
+    horizonGWs: 6,
+    discount: 0.9,
+    maxPoolSize: 120,
+  }).candidates.length;
+  const res = runMilpSensitivityAnalysis(
+    highs,
+    { squadPlayers: squad, allPlayers: pool, bankTenths: 5, freeTransfers: 1, horizonGWs: 6 },
+    { draws: 5, maxPoolSize: 120, maxTotalMs: 5000, seed: 77 },
+  );
+  assert.equal(res.horizonGWs, 6, 'Sensitivity must use horizonGWs=6 without clamping to 4');
+  assert.equal(res.poolSize, expectedPoolSize, 'Sensitivity must match exact candidate pool at maxPoolSize=120');
+  assert.ok(res.poolSize > 60, `Sensitivity must not clamp pool to 60 (got ${res.poolSize})`);
+});
