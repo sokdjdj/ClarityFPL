@@ -392,13 +392,20 @@ def train_and_eval_residuals(dataset_suffix: str, out_tag: str, write_prod: bool
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--feature-set", default="setA", choices=["base", "setA", "setB"])
-    ap.add_argument("--dataset-suffix", default="-v6")
+    ap.add_argument("--dataset-tag", default="", help="Dataset tag without leading dash, e.g. v6 or v6-48h")
+    ap.add_argument("--dataset-suffix", default="", help="Legacy suffix including dash (e.g. --dataset-suffix=-v6)")
     ap.add_argument("--out-tag", default="setA")
     ap.add_argument("--minutes-only", action="store_true")
     ap.add_argument("--residuals-only", action="store_true")
     ap.add_argument("--write-prod", action="store_true")
     args = ap.parse_args()
+    if args.dataset_tag:
+        ds_suffix = args.dataset_tag if args.dataset_tag.startswith("-") else f"-{args.dataset_tag}"
+    elif args.dataset_suffix:
+        ds_suffix = args.dataset_suffix
+    else:
+        ds_suffix = "-v6"
     if not args.residuals_only:
-        train_and_eval_minutes(args.dataset_suffix, args.feature_set, args.out_tag, args.write_prod)
+        train_and_eval_minutes(ds_suffix, args.feature_set, args.out_tag, args.write_prod)
     if not args.minutes_only:
-        train_and_eval_residuals(args.dataset_suffix, args.out_tag, args.write_prod)
+        train_and_eval_residuals(ds_suffix, args.out_tag, args.write_prod)

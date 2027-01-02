@@ -823,9 +823,23 @@ function buildSeasonFrames(params: {
   const rules = FPL_2026_27_RULES;
   const useAvail = mode !== 'legacy_frames' && seasonSlug !== undefined;
   const availArchive = useAvail ? loadAvailabilityArchive(seasonSlug!, 'near') : null;
+  if (useAvail && !availArchive) {
+    throw new Error(
+      `Missing pre-deadline availability archive (.cache/fplcache-avail-${seasonSlug}.json). Run: python3 ml/fetch_fplcache.py`,
+    );
+  }
   const gbdtMin = mode !== 'legacy_frames' && minutesModelPath ? loadGbdtMinutesModel(minutesModelPath) : null;
+  if (mode !== 'legacy_frames' && minutesModelPath && !gbdtMin) {
+    throw new Error(`Missing requested minutes model for replay: ${minutesModelPath}`);
+  }
   const gbdtHz = mode === 'v6' && horizonMinutesModelPath ? loadGbdtHorizonMinutesModel(horizonMinutesModelPath) : null;
+  if (mode === 'v6' && horizonMinutesModelPath && !gbdtHz) {
+    throw new Error(`Missing requested horizon minutes model for replay: ${horizonMinutesModelPath}`);
+  }
   const gbdtRes = mode !== 'legacy_frames' && residualsModelPath ? loadGbdtResidualsModel(residualsModelPath) : null;
+  if (mode !== 'legacy_frames' && residualsModelPath && !gbdtRes) {
+    throw new Error(`Missing requested residual model for replay: ${residualsModelPath}`);
+  }
   const fsIdx = gbdtMin || gbdtHz || gbdtRes ? buildFeatureStoreIndex(allMatches, fixtures) : null;
   let availHits = 0;
   let availLookups = 0;
